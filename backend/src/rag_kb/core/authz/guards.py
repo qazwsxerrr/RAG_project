@@ -1,10 +1,10 @@
 """src/rag_kb/core/authz/guards.py —— 知识库、文档、流水线对象级守卫与 L3/L4 强审计。
 
-全部对象级权限校验均直接复用 sql_filters.py 单一事实源 (SSOT) 谓词执行主键点查，杜绝内存版与 SQL 版规则漂移。
+全部对象级权限校验均直接复用 sql_filters.py 逐授权单元单一事实源 (SSOT) 谓词执行主键点查，杜绝内存版与 SQL 版规则漂移。
 """
 
 import uuid
-from typing import Any, Dict, Optional, Tuple
+from typing import Any, Dict, Optional, Sequence, Tuple
 from fastapi import HTTPException, status
 from sqlalchemy import and_, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -14,7 +14,7 @@ from rag_kb.core.authz.sql_filters import (
     build_document_access_condition,
     build_kb_access_condition,
 )
-from rag_kb.core.constants import ACTION_TO_PERMISSION
+from rag_kb.core.constants import KB_ACL_ACTIONS
 from rag_kb.core.logging.audit import (
     AuditWriteError,
     record_denial_audit,
@@ -23,19 +23,39 @@ from rag_kb.core.logging.audit import (
 from rag_kb.db.models import Document, KnowledgeBase
 
 
-def _describe_kb_denial_reason(ctx: EffectiveAuthzContext, kb: KnowledgeBase, action_upper: str) -> str:
+def _require_valid_acl_action(action: str) -> str:
+    act = str(action or "").strip()
+    if act not in KB_ACL_ACTIONS:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"不支持的资源操作权限点: {action}，仅支持 {sorted(KB_ACL_ACTIONS)}",
+        )
+    return act
+
+
+def _describe_kb_denial_reason(
+    ctx: EffectiveAuthzContext,
+    kb: KnowledgeBase,
+    action_perm: str,
+    required_extra_perms: Optional[Sequence[str]] = None,
+) -> str:
     if not ctx.is_active:
         return "员工账号未启用"
     if kb.tenant_id != ctx.tenant_id:
         return "跨租户知识库访问被拒绝"
     if kb.status != "ACTIVE":
         return f"知识库当前状态为 {kb.status}，不可访问"
-    if action_upper not in (ctx.scope_by_action or {}):
-        req_perm = ACTION_TO_PERMISSION.get(action_upper, action_upper)
-        return f"当前有效角色未授予 [{req_perm}] 操作权限"
-    if int(ctx.effective_clearance) < int(kb.min_classification_level):
-        return f"访问密级不足：需要 L{kb.min_classification_level}，当前有效访问等级为 L{ctx.effective_clearance}"
-    return "未命中知识库可见域或被显式 DENY 拒绝策略拦截"
+    matching_units = [
+        u for u in ctx.units_for_action(action_perm)
+        if not required_extra_perms or all(u.has_permission(p) for p in required_extra_perms)
+    ]
+    if not matching_units:
+        extra_str = f" + {list(required_extra_perms)}" if required_extra_perms else ""
+        return f"没有任何有效授权单元同时具备 [{action_perm}{extra_str}] 操作权限"
+    max_unit_clearance = max(min(int(u.effective_clearance), int(ctx.user_clearance_ceiling)) for u in matching_units)
+    if max_unit_clearance < int(kb.min_classification_level):
+        return f"访问密级不足：需要 L{kb.min_classification_level}，当前匹配授权单元最高有效密级为 L{max_unit_clearance}"
+    return "未命中任何授权单元的知识库可见域/ACL 例外，或被全局优先 DENY 拒绝策略拦截"
 
 
 async def assert_kb_access(
@@ -44,26 +64,31 @@ async def assert_kb_access(
     kb: Optional[KnowledgeBase],
     action: str,
     audit_denial: bool = True,
+    required_extra_perms: Optional[Sequence[str]] = None,
 ) -> KnowledgeBase:
     """直接复用 sql_filters.build_kb_access_condition 主键点查 AllowKB(user, action, kb)"""
     if kb is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="【资源不存在】指定的知识库不存在")
 
-    action_upper = str(action).upper().strip()
+    action_perm = _require_valid_acl_action(action)
     hit = (
         await db.execute(
             select(KnowledgeBase.id).where(
                 KnowledgeBase.id == kb.id,
-                build_kb_access_condition(ctx=ctx, action=action_upper),
+                build_kb_access_condition(
+                    ctx=ctx,
+                    action=action_perm,
+                    required_extra_perms=required_extra_perms,
+                ),
             )
         )
     ).scalar_one_or_none()
 
     if hit is None:
-        reason = _describe_kb_denial_reason(ctx, kb, action_upper)
+        reason = _describe_kb_denial_reason(ctx, kb, action_perm, required_extra_perms=required_extra_perms)
         if audit_denial:
             await record_denial_audit(
-                action=f"AUTHZ_KB_{action_upper}_DENIED",
+                action=f"AUTHZ_KB_{action_perm}_DENIED",
                 resource_id=str(kb.id),
                 error_msg=reason,
                 details={
@@ -71,9 +96,12 @@ async def assert_kb_access(
                     "kb_name": kb.name,
                     "kb_visibility": kb.visibility,
                     "kb_min_level": kb.min_classification_level,
-                    "action": action_upper,
-                    "user_clearance": ctx.effective_clearance,
-                    "user_dept_paths": ctx.dept_paths,
+                    "action": action_perm,
+                    "user_clearance_ceiling": ctx.user_clearance_ceiling,
+                    "assignments": [
+                        {"assignment_id": u.assignment_id, "role_code": u.role_code, "scope": u.scope, "department_path": u.department_path}
+                        for u in ctx.role_assignments
+                    ],
                     "user_roles": ctx.roles,
                 },
                 tenant_id=ctx.tenant_id,
@@ -81,7 +109,7 @@ async def assert_kb_access(
             )
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
-            detail=f"【越权访问拦截】无权对知识库执行 {action_upper} 操作：{reason}",
+            detail=f"【越权访问拦截】无权对知识库执行 {action_perm} 操作：{reason}",
         )
     return kb
 
@@ -93,16 +121,17 @@ async def assert_doc_access(
     action: str,
     expected_kb_id: Optional[uuid.UUID] = None,
     audit_denial: bool = True,
+    required_extra_perms: Optional[Sequence[str]] = None,
 ) -> Tuple[KnowledgeBase, int]:
     """直接复用 sql_filters.build_document_access_condition 主键点查 AllowDoc(user, action, kb, doc)"""
     if doc is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="【资源不存在】未找到指定的文档")
 
-    action_upper = str(action).upper().strip()
+    action_perm = _require_valid_acl_action(action)
     if doc.tenant_id != ctx.tenant_id:
         if audit_denial:
             await record_denial_audit(
-                action=f"AUTHZ_DOC_{action_upper}_DENIED",
+                action=f"AUTHZ_DOC_{action_perm}_DENIED",
                 resource_id=str(doc.id),
                 error_msg="跨租户文档访问被拦截",
                 details={"doc_id": str(doc.id), "doc_tenant_id": doc.tenant_id},
@@ -114,7 +143,7 @@ async def assert_doc_access(
     if expected_kb_id is not None and doc.kb_id != expected_kb_id:
         if audit_denial:
             await record_denial_audit(
-                action=f"AUTHZ_DOC_{action_upper}_DENIED",
+                action=f"AUTHZ_DOC_{action_perm}_DENIED",
                 resource_id=str(doc.id),
                 error_msg="对象所属知识库与请求上下文不匹配",
                 details={"doc_id": str(doc.id), "real_kb_id": str(doc.kb_id), "expected_kb_id": str(expected_kb_id)},
@@ -134,7 +163,11 @@ async def assert_doc_access(
             )
             .where(
                 Document.id == doc.id,
-                build_document_access_condition(ctx=ctx, action=action_upper),
+                build_document_access_condition(
+                    ctx=ctx,
+                    action=action_perm,
+                    required_extra_perms=required_extra_perms,
+                ),
             )
         )
     ).first()
@@ -148,21 +181,31 @@ async def assert_doc_access(
         if kb is None:
             raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="【安全拦截】文档所属知识库不存在或跨租户不一致")
         eff_level = max(int(kb.min_classification_level), int(doc.classification_level))
+        matching_units = [
+            u for u in ctx.units_for_action(action_perm)
+            if not required_extra_perms or all(u.has_permission(p) for p in required_extra_perms)
+        ]
+        max_clr = (
+            max(min(int(u.effective_clearance), int(ctx.user_clearance_ceiling)) for u in matching_units)
+            if matching_units
+            else 0
+        )
         reason = (
-            f"单文档密级不足：文档生效密级为 L{eff_level}，当前有效访问等级为 L{ctx.effective_clearance}"
-            if int(ctx.effective_clearance) < eff_level
-            else _describe_kb_denial_reason(ctx, kb, action_upper)
+            f"单文档密级不足：文档生效密级为 L{eff_level}，当前匹配授权单元最高有效密级为 L{max_clr}"
+            if matching_units and max_clr < eff_level
+            else _describe_kb_denial_reason(ctx, kb, action_perm, required_extra_perms=required_extra_perms)
         )
         if audit_denial:
             await record_denial_audit(
-                action=f"AUTHZ_DOC_{action_upper}_DENIED",
+                action=f"AUTHZ_DOC_{action_perm}_DENIED",
                 resource_id=str(doc.id),
                 error_msg=reason,
                 details={
                     "doc_id": str(doc.id),
                     "kb_id": str(kb.id),
                     "effective_doc_level": eff_level,
-                    "user_clearance": ctx.effective_clearance,
+                    "user_clearance_ceiling": ctx.user_clearance_ceiling,
+                    "assignment_ids": [u.assignment_id for u in ctx.role_assignments],
                 },
                 tenant_id=ctx.tenant_id,
                 user_id=ctx.user_id,
@@ -180,6 +223,7 @@ async def assert_pipeline_state_access(
     audit_denial: bool = True,
 ) -> Tuple[KnowledgeBase, int]:
     """对内存态在途入库流水线执行鉴权：若数据库已存在文档行，统一以数据库当前归属与密级为单一事实源"""
+    action_perm = _require_valid_acl_action(action)
     raw_doc_id = state.get("doc_id")
     if raw_doc_id:
         try:
@@ -190,7 +234,7 @@ async def assert_pipeline_state_access(
             db_doc = await db.get(Document, doc_uuid)
             if db_doc is not None:
                 kb, effective_level = await assert_doc_access(
-                    db, ctx, db_doc, action, audit_denial=audit_denial
+                    db, ctx, db_doc, action_perm, audit_denial=audit_denial
                 )
                 state["tenant_id"] = db_doc.tenant_id
                 state["kb_id"] = str(db_doc.kb_id)
@@ -201,7 +245,7 @@ async def assert_pipeline_state_access(
     if state_tenant and state_tenant != ctx.tenant_id:
         if audit_denial:
             await record_denial_audit(
-                action=f"AUTHZ_PIPELINE_{str(action).upper()}_DENIED",
+                action=f"AUTHZ_PIPELINE_{action_perm}_DENIED",
                 resource_id=str(state.get("doc_id") or ""),
                 error_msg="跨租户流水线访问被拦截",
                 details={"state_tenant": state_tenant},
@@ -221,18 +265,28 @@ async def assert_pipeline_state_access(
     kb = (
         await db.execute(select(KnowledgeBase).where(KnowledgeBase.tenant_id == ctx.tenant_id, KnowledgeBase.id == kb_uuid))
     ).scalar_one_or_none()
-    await assert_kb_access(db, ctx, kb, action, audit_denial=audit_denial)
+    await assert_kb_access(db, ctx, kb, action_perm, audit_denial=audit_denial)
 
     doc_lvl = int(state.get("classification_level") or kb.default_doc_level)
     effective_level = max(int(kb.min_classification_level), doc_lvl)
-    if int(ctx.effective_clearance) < effective_level:
-        reason = f"流水线文档生效密级 L{effective_level} 高于当前访问等级 L{ctx.effective_clearance}"
+    matching_units = ctx.units_for_action(action_perm)
+    max_clr = (
+        max(min(int(u.effective_clearance), int(ctx.user_clearance_ceiling)) for u in matching_units)
+        if matching_units
+        else 0
+    )
+    if max_clr < effective_level:
+        reason = f"流水线文档生效密级 L{effective_level} 高于当前匹配授权单元最高有效密级 L{max_clr}"
         if audit_denial:
             await record_denial_audit(
-                action=f"AUTHZ_PIPELINE_{str(action).upper()}_DENIED",
+                action=f"AUTHZ_PIPELINE_{action_perm}_DENIED",
                 resource_id=str(state.get("doc_id") or ""),
                 error_msg=reason,
-                details={"kb_id": str(kb.id), "effective_doc_level": effective_level, "user_clearance": ctx.effective_clearance},
+                details={
+                    "kb_id": str(kb.id),
+                    "effective_doc_level": effective_level,
+                    "user_clearance_ceiling": ctx.user_clearance_ceiling,
+                },
                 tenant_id=ctx.tenant_id,
                 user_id=ctx.user_id,
             )
@@ -255,8 +309,9 @@ async def audit_high_classification_read(
     details = {
         "kb_id": str(kb_id),
         "effective_doc_level": int(effective_level),
-        "user_clearance": ctx.effective_clearance,
+        "user_clearance_ceiling": ctx.user_clearance_ceiling,
         "username": ctx.username,
+        "assignment_ids": [u.assignment_id for u in ctx.role_assignments],
     }
     if extra_details:
         details.update(extra_details)

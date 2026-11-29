@@ -1,34 +1,27 @@
 import { defineStore } from 'pinia';
 import { ref } from 'vue';
-import { fetchToken, logout as apiLogout, type UserProfile } from '../api/auth';
-import type { DataScope, KbAction } from '../types/authz';
+import { fetchMyProfile, fetchToken, logout as apiLogout, type UserProfile } from '../api/auth';
 
 export const PERMISSIONS = {
-  ALL: '*',
   KB_RETRIEVE: 'kb:retrieve',
   DOC_UPLOAD: 'doc:upload',
-  DOC_DELETE: 'doc:delete',
   DOC_REVIEW: 'doc:review',
-  SYSTEM_ADMIN: 'system:admin',
+  DOC_DELETE: 'doc:delete',
   KB_MANAGE: 'kb:manage',
-  KB_GRANT: 'kb:grant',
-  SECURITY_CLASSIFY: 'security:classify',
-  SECURITY_DECLASSIFY: 'security:declassify',
+  DOC_CLASSIFY: 'doc:classify',
+  SYSTEM_ADMIN: 'system:admin',
 } as const;
 
 export const GOVERNANCE_PERMISSIONS = [
   PERMISSIONS.KB_MANAGE,
-  PERMISSIONS.KB_GRANT,
   PERMISSIONS.SYSTEM_ADMIN,
 ] as const;
 
-/** 解析 JWT 载荷信息 */
 export function parseJwtPayload(token: string): Record<string, any> | null {
   try {
     const parts = token.split('.');
     if (parts.length !== 3) return null;
-    const base64Url = parts[1];
-    const base64 = base64Url.replace(/-/g, '+').replace(/_/g, '/');
+    const base64 = parts[1].replace(/-/g, '+').replace(/_/g, '/');
     const jsonPayload = decodeURIComponent(
       atob(base64)
         .split('')
@@ -45,8 +38,7 @@ export function isTokenExpired(token: string, offsetSeconds = 60): boolean {
   if (!token || !token.trim()) return true;
   const payload = parseJwtPayload(token);
   if (!payload || !payload.exp) return true;
-  const now = Math.floor(Date.now() / 1000);
-  return payload.exp <= now + offsetSeconds;
+  return payload.exp <= Math.floor(Date.now() / 1000) + offsetSeconds;
 }
 
 let refreshPromise: Promise<string> | null = null;
@@ -92,7 +84,6 @@ function extractAuthErrorInfo(err: any): { status: number | null; message: strin
 }
 
 export const useAuthStore = defineStore('auth', () => {
-  // 业务 JWT 仅存在 Pinia 内存态，严禁持久化落 localStorage
   const token = ref<string>('');
   const currentUser = ref<UserProfile | null>(null);
   const interceptAlert = ref<string>('');
@@ -103,7 +94,7 @@ export const useAuthStore = defineStore('auth', () => {
     try {
       sessionStorage.removeItem(SSO_LOOP_STORAGE_KEY);
     } catch {
-      // ignore storage access errors
+      // ignore
     }
   };
 
@@ -111,7 +102,6 @@ export const useAuthStore = defineStore('auth', () => {
     if (options?.redirectPath && options.redirectPath !== '/auth/callback') {
       sessionStorage.setItem('rag_auth_redirect', options.redirectPath);
     }
-
     const recent = readRecentSsoRedirects();
     if (recent.length >= SSO_MAX_REDIRECTS_IN_WINDOW) {
       authError.value = {
@@ -119,23 +109,19 @@ export const useAuthStore = defineStore('auth', () => {
         message: '检测到连续 SSO 登录重定向循环，已自动停止跳转。请点击“重新登录 / 切换账号”或检查浏览器 Cookie 与鉴权服务状态。',
         isLoopBlocked: true,
       };
-      console.error('[RBAC] 检测到 SSO 重定向循环，已熔断自动跳转');
       return false;
     }
-
     try {
       sessionStorage.setItem(SSO_LOOP_STORAGE_KEY, JSON.stringify([...recent, Date.now()]));
     } catch {
-      // ignore storage access errors
+      // ignore
     }
     window.location.href = '/oauth2/authorization/corp-sso';
     return true;
   };
 
   const refreshToken = async (options?: RefreshTokenOptions): Promise<string> => {
-    if (refreshPromise) {
-      return refreshPromise;
-    }
+    if (refreshPromise) return refreshPromise;
 
     const shouldRedirectOn401 =
       options?.redirectOnUnauthorized !== false &&
@@ -144,62 +130,48 @@ export const useAuthStore = defineStore('auth', () => {
     refreshPromise = (async () => {
       try {
         const resp = await fetchToken();
-        if (resp && resp.access_token) {
-          token.value = resp.access_token;
-          isPermissionDenied.value = false;
-          authError.value = null;
-          clearSsoLoopGuard();
-          const payload = parseJwtPayload(resp.access_token);
-          if (!payload || !payload.sub) {
-            throw new Error('鉴权中心返回的 JWT 载荷缺少必要身份字段');
-          }
-          const rawDeptPaths = Array.isArray(payload.dept_paths) ? payload.dept_paths.map(String) : [];
-          const primaryDept = typeof payload.dept_path === 'string' ? payload.dept_path : (rawDeptPaths[0] || '');
-          const rawScopeMap =
-            payload.scope_by_action && typeof payload.scope_by_action === 'object'
-              ? (payload.scope_by_action as Partial<Record<KbAction, DataScope>>)
-              : {};
-          const rawDeptPathsByAction =
-            payload.dept_paths_by_action && typeof payload.dept_paths_by_action === 'object'
-              ? (payload.dept_paths_by_action as Partial<Record<KbAction, string[]>>)
-              : {};
-
-          currentUser.value = {
-            user_id: String(payload.sub),
-            tenant_id: String(payload.tenant_id || 'default_tenant'),
-            username: String(payload.username || ''),
-            dept_path: primaryDept,
-            dept_paths: rawDeptPaths,
-            dept_paths_by_action: rawDeptPathsByAction,
-            scope_by_action: rawScopeMap,
-            position_code: String(payload.position_code || 'STAFF'),
-            clearance_level: Number(payload.clearance_level ?? 2),
-            authz_ver: Number(payload.authz_ver ?? 1),
-            policy_epoch: Number(payload.policy_epoch ?? 1),
-            roles: Array.isArray(payload.roles) ? payload.roles.map(String) : [],
-            perms: Array.isArray(payload.perms) ? payload.perms.map(String) : [],
-            is_to_c: Boolean(payload.is_to_c),
-            cv: Number(payload.cv ?? 1),
-          };
-          return resp.access_token;
+        if (!resp?.access_token) {
+          throw new Error('鉴权中心未返回有效 access_token');
         }
-        throw new Error('鉴权中心未返回有效 access_token');
+        const profile = await fetchMyProfile(resp.access_token);
+        if (!profile || !profile.user_id) {
+          throw new Error('权限服务返回的实时权限上下文缺少必要身份字段');
+        }
+        const ceiling = Number(profile.user_clearance_ceiling ?? profile.effective_clearance ?? 1);
+        const deptPaths = Array.isArray(profile.dept_paths) ? profile.dept_paths.map(String) : [];
+
+        token.value = resp.access_token;
+        isPermissionDenied.value = false;
+        authError.value = null;
+        clearSsoLoopGuard();
+        currentUser.value = {
+          user_id: String(profile.user_id),
+          tenant_id: String(profile.tenant_id || 'default_tenant'),
+          username: String(profile.username || ''),
+          dept_path: profile.dept_path || deptPaths[0] || '',
+          dept_paths: deptPaths,
+          position_code: String(profile.position_code || ''),
+          user_clearance_ceiling: ceiling,
+          effective_clearance: ceiling,
+          clearance_level: ceiling,
+          role_assignments: Array.isArray(profile.role_assignments) ? profile.role_assignments : [],
+          authz_ver: Number(profile.authz_ver ?? 1),
+          policy_epoch: Number(profile.policy_epoch ?? 1),
+          roles: Array.isArray(profile.roles) ? profile.roles.map(String) : [],
+          perms: Array.isArray(profile.perms) ? profile.perms.map(String) : [],
+          is_to_c: Boolean(profile.is_to_c),
+          cv: Number(profile.cv ?? 1),
+        };
+        return resp.access_token;
       } catch (err: any) {
         const { status, message } = extractAuthErrorInfo(err);
         authError.value = { status, message };
-        // 仅当明确为 401/403 认证或授权失效时清空内存态登录信息；
-        // 网络超时 (status === null) 或 5xx 临时故障保留当前用户视图，避免清空侧边栏与菜单。
         if (status === 401 || status === 403) {
           token.value = '';
           currentUser.value = null;
         }
-        // 仅当明确为 401 会话缺失/失效且不在回调页时才跳向 SSO；
-        // 403/5xx/网络异常绝不静默跳回 SSO，避免在 IdP 已登录态下触发毫秒级死循环。
         if (shouldRedirectOn401 && status === 401) {
-          console.warn('[RBAC] 会话已失效 (401)，重定向至企业 IdP SSO...');
           redirectToSso({ redirectPath: window.location.pathname + window.location.search });
-        } else {
-          console.error(`[RBAC] 换票失败 (status=${status ?? 'network'}):`, message);
         }
         throw err;
       } finally {
@@ -227,24 +199,41 @@ export const useAuthStore = defineStore('auth', () => {
       localStorage.removeItem('rag_active_session_id');
       sessionStorage.removeItem('rag_auth_redirect');
       clearSsoLoopGuard();
-      if (rpLogoutUrl) {
-        window.location.href = rpLogoutUrl;
-      } else {
-        window.location.href = '/oauth2/authorization/corp-sso';
-      }
+      window.location.href = rpLogoutUrl || '/oauth2/authorization/corp-sso';
     }
   };
 
   const hasPermission = (perm: string): boolean => {
-    const perms = currentUser.value?.perms || [];
-    return perms.includes(PERMISSIONS.ALL) || perms.includes(perm);
+    const units = currentUser.value?.role_assignments || [];
+    if (units.length > 0) {
+      return units.some((u) => u.status === 'ACTIVE' && u.permissions.includes(perm));
+    }
+    return (currentUser.value?.perms || []).includes(perm);
   };
 
-  const hasAnyPermission = (permsToCheck: readonly string[]): boolean => {
-    return permsToCheck.some((p) => hasPermission(p));
-  };
+  const hasAnyPermission = (permsToCheck: readonly string[]): boolean =>
+    permsToCheck.some((p) => hasPermission(p));
 
   const canAccessGovernance = (): boolean => hasAnyPermission(GOVERNANCE_PERMISSIONS);
+
+  const isOrgWideKbOperator = (): boolean => {
+    const units = currentUser.value?.role_assignments || [];
+    return units.some(
+      (u) => u.status === 'ACTIVE' && u.scope === 'ORG' && u.permissions.includes(PERMISSIONS.KB_MANAGE)
+    );
+  };
+
+  const manageableDeptPrefixes = (): string[] => {
+    const units = currentUser.value?.role_assignments || [];
+    const prefixes: string[] = [];
+    for (const u of units) {
+      if (u.status !== 'ACTIVE' || !u.permissions.includes(PERMISSIONS.KB_MANAGE)) continue;
+      if (u.scope === 'DEPARTMENT' && u.department_path && !prefixes.includes(u.department_path)) {
+        prefixes.push(u.department_path);
+      }
+    }
+    return prefixes;
+  };
 
   return {
     token,
@@ -255,6 +244,8 @@ export const useAuthStore = defineStore('auth', () => {
     hasPermission,
     hasAnyPermission,
     canAccessGovernance,
+    isOrgWideKbOperator,
+    manageableDeptPrefixes,
     refreshToken,
     logout,
     redirectToSso,

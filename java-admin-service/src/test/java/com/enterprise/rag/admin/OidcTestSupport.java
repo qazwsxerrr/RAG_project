@@ -2,7 +2,6 @@ package com.enterprise.rag.admin;
 
 import com.enterprise.rag.admin.config.JwtConfig;
 import com.enterprise.rag.admin.config.SecurityConfig;
-import com.enterprise.rag.admin.identity.PermissionResolver;
 import com.enterprise.rag.admin.identity.RedisRevocationSync;
 import com.enterprise.rag.admin.identity.UserMappingService;
 import com.enterprise.rag.admin.mapper.IdentityMapper;
@@ -70,7 +69,6 @@ final class OidcTestSupport implements AutoCloseable {
     RedisRevocationSync redisRevocationSync;
     IdentityMapper identityMapper;
     UserMappingService userMappingService;
-    PermissionResolver permissionResolver;
     ClientRegistration corpSsoRegistration;
     OAuth2AuthorizedClientRepository authorizedClientRepository;
     OAuth2AuthorizedClientManager authorizedClientManager;
@@ -94,7 +92,6 @@ final class OidcTestSupport implements AutoCloseable {
         try {
             this.identityMapper = new IdentityMapper(this.jdbcTemplate);
             this.userMappingService = new UserMappingService(this.identityMapper, this.redisRevocationSync);
-            this.permissionResolver = new PermissionResolver(this.identityMapper);
 
             // 3. 绑定真实 Keycloak OIDC Provider 与 Spring Security 标准组件
             this.corpSsoRegistration = ClientRegistration.withRegistrationId("corp-sso")
@@ -125,7 +122,6 @@ final class OidcTestSupport implements AutoCloseable {
 
             this.authController = new AuthController(
                     userMappingService,
-                    permissionResolver,
                     jwtEncoder,
                     rsaKey,
                     publicJwkSet,

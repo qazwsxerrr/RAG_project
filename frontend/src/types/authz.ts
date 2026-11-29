@@ -1,9 +1,38 @@
-export type DataScope = 'CUSTOM_ACL' | 'DEPT_AND_SUB' | 'ALL_ORG';
-export type KbAction = 'READ' | 'UPLOAD' | 'REVIEW' | 'DELETE' | 'MANAGE';
+export type Scope = 'ACL_ONLY' | 'DEPARTMENT' | 'ORG';
+export type KbAction = 'kb:retrieve' | 'doc:upload' | 'doc:review' | 'doc:delete' | 'kb:manage';
 export type KbVisibility = 'PUBLIC' | 'DEPARTMENT' | 'RESTRICTED';
+
+export const SCOPE_LABELS: Record<Scope, string> = {
+  ORG: '全公司 (ORG)',
+  DEPARTMENT: '部门及下级 (DEPARTMENT)',
+  ACL_ONLY: '仅指定库例外 (ACL_ONLY)',
+};
+
+export const KB_ACTION_LABELS: Record<KbAction, string> = {
+  'kb:retrieve': '查阅与检索',
+  'doc:upload': '上传入库',
+  'doc:review': '人工审核',
+  'doc:delete': '删除文档',
+  'kb:manage': '管理与授权',
+};
+
 export type KbSourceType = 'PUBLIC' | 'DEPARTMENT' | 'SHARED_ACL';
 export type GrantSubjectType = 'USER' | 'DEPARTMENT' | 'ROLE';
 export type GrantEffect = 'ALLOW' | 'DENY';
+
+export interface RoleAuthorizationUnit {
+  assignment_id: string;
+  role_code: string;
+  role_name?: string;
+  scope: Scope;
+  department_id?: string | null;
+  department_path?: string | null;
+  position_code: string;
+  effective_clearance: number;
+  permissions: string[];
+  status: string;
+  expires_at?: string | null;
+}
 
 export interface AccessibleKnowledgeBase {
   id: string;
@@ -43,8 +72,9 @@ export interface AdminPosition {
   positionName: string;
   rankOrder: number;
   defaultClearanceLevel: number;
-  minAllowedClearance: number;
-  maxAllowedClearance: number;
+  minClearance: number;
+  maxClearance: number;
+  isLocked: boolean;
   description?: string | null;
   updatedAt?: string;
 }
@@ -53,14 +83,31 @@ export interface AdminRole {
   tenantId: string;
   roleCode: string;
   roleName: string;
-  dataScope: DataScope;
+  maxScope: Scope;
+  permissions: string[];
   permissionsJson: string;
-  allowedPositions: string[];
-  allowedDeptPrefixes: string[];
-  primaryDeptOnly: boolean;
+  allowedPositions?: string[] | null;
 }
 
-/** 从企业 IdP/HR 同步到本地影子表的只读员工摘要 */
+export interface AdminUserRoleAssignment {
+  assignmentId: string;
+  userId: string;
+  roleCode: string;
+  roleName?: string | null;
+  scope: Scope;
+  departmentId?: string | null;
+  departmentPath?: string | null;
+  positionCode: string;
+  effectiveClearance: number;
+  permissions: string[];
+  source: string;
+  status: 'ACTIVE' | 'REVOKED' | 'SUSPENDED';
+  expiresAt?: string | null;
+  reason?: string | null;
+  grantedBy?: string | null;
+  createdAt?: string;
+}
+
 export interface AdminUserSummary {
   userId: string;
   tenantId: string;
@@ -69,10 +116,12 @@ export interface AdminUserSummary {
   isActive: boolean;
   positionCode: string;
   positionName: string;
+  userClearanceCeiling: number;
   effectiveClearanceLevel: number;
   authzVersion: number;
   primaryDeptPath: string;
   effectiveDeptPaths: string[];
+  roleAssignments: AdminUserRoleAssignment[];
   lastLoginAt?: string | null;
   createdAt?: string;
 }

@@ -329,7 +329,7 @@ const handlePreviewDoc = async (doc: DocumentItem) => {
 const loadAccessibleKbs = async () => {
   loadingKbs.value = true;
   try {
-    accessibleKbs.value = await accessControlApi.listAccessibleKnowledgeBases('READ');
+    accessibleKbs.value = await accessControlApi.listAccessibleKnowledgeBases('kb:retrieve');
   } catch (e: any) {
     console.warn('获取可见知识库目录失败:', e);
     loadError.value = e?.message || '获取可见知识库目录失败';

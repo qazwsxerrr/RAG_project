@@ -14,7 +14,7 @@ from sqlalchemy import select, desc, delete, func
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from rag_kb.core.authz import EffectiveAuthzContext, assert_doc_access
-from rag_kb.core.constants import KbAction
+from rag_kb.core.constants import Permissions
 from rag_kb.db.session import AsyncSessionLocal
 from rag_kb.db.models import ChatSession, ChatMessage, Document
 
@@ -174,7 +174,7 @@ async def _is_assistant_message_authorized(
         if doc is None or not doc.is_active:
             return False
         try:
-            await assert_doc_access(db, ctx, doc, KbAction.READ.value, audit_denial=False)
+            await assert_doc_access(db, ctx, doc, Permissions.KB_RETRIEVE.value, audit_denial=False)
         except HTTPException:
             return False
     return True

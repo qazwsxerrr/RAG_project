@@ -215,8 +215,8 @@
             <span class="px-1.5 py-0.5 rounded bg-indigo-50 text-indigo-600 font-medium truncate">
               {{ formatPositionLabel(authStore.currentUser.position_code) }}
             </span>
-            <span class="truncate text-slate-400" :title="formatRolesTooltip(authStore.currentUser.roles)">
-              {{ formatRolesShort(authStore.currentUser.roles, authStore.currentUser.position_code) }}
+            <span class="truncate text-slate-400" :title="formatAssignmentsTooltip(authStore.currentUser.role_assignments, authStore.currentUser.roles)">
+              {{ formatAssignmentsShort(authStore.currentUser.role_assignments, authStore.currentUser.roles, authStore.currentUser.position_code) }}
             </span>
           </div>
           <div class="flex items-center justify-between gap-2">
@@ -327,12 +327,10 @@ const ROLE_LABEL_MAP: Record<string, string> = {
   admin: '系统管理员',
   security_admin: '安全合规管理员',
   dept_manager: '部门经理',
-  dept_reviewer: '部门审核员',
-  developer: '研发人员',
+  developer: '研发工程师',
   accountant: '财务人员',
   executive: '公司高管',
   employee: '普通员工',
-  c_user: '普通员工',
 };
 
 const formatPositionLabel = (code?: string): string => {
@@ -340,16 +338,35 @@ const formatPositionLabel = (code?: string): string => {
   return POSITION_LABEL_MAP[key] || key;
 };
 
-const formatRolesShort = (roles?: string[], positionCode?: string): string => {
+const formatAssignmentsShort = (
+  units?: Array<{ role_code: string; role_name?: string; scope?: string; department_path?: string | null }>,
+  roles?: string[],
+  positionCode?: string
+): string => {
+  if (units && units.length > 0) {
+    const labels = units.map((u) => {
+      const deptPart = u.department_path ? u.department_path.split('/').filter(Boolean).pop() : '';
+      const rolePart = u.role_name || ROLE_LABEL_MAP[u.role_code] || u.role_code;
+      return deptPart ? `${deptPart}·${rolePart}` : rolePart;
+    });
+    return labels.slice(0, 2).join(' / ');
+  }
   if (!roles || roles.length === 0) return '员工';
   const posLabel = formatPositionLabel(positionCode);
   const mapped = [...new Set(roles.map((r) => ROLE_LABEL_MAP[r] || r))];
   const filtered = mapped.filter((label) => label !== posLabel);
-  const display = filtered.length > 0 ? filtered : mapped;
-  return display.slice(0, 2).join(' · ');
+  return (filtered.length > 0 ? filtered : mapped).slice(0, 2).join(' · ');
 };
 
-const formatRolesTooltip = (roles?: string[]): string => {
+const formatAssignmentsTooltip = (
+  units?: Array<{ role_code: string; role_name?: string; scope?: string; department_path?: string | null; effective_clearance?: number }>,
+  roles?: string[]
+): string => {
+  if (units && units.length > 0) {
+    return units
+      .map((u) => `${u.role_name || ROLE_LABEL_MAP[u.role_code] || u.role_code}(${u.department_path || (u.scope === 'ORG' ? '全公司' : '仅ACL')}·L${u.effective_clearance ?? '?'})`)
+      .join(' | ');
+  }
   if (!roles || roles.length === 0) return '员工';
   return roles.map((r) => ROLE_LABEL_MAP[r] || r).join('、');
 };

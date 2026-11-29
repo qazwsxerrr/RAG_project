@@ -15,7 +15,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from rag_kb.core.authz.guards import assert_doc_access
 from rag_kb.core.authz.models import EffectiveAuthzContext
-from rag_kb.core.constants import KbAction
+from rag_kb.core.constants import Permissions
 from rag_kb.db.models import Document
 from rag_kb.utils.embedding import embedding_service
 
@@ -197,7 +197,7 @@ async def render_duplicate_warning_for_viewer(
 
     try:
         _, eff_level = await assert_doc_access(
-            db, viewer_ctx, matched_doc, KbAction.READ.value, audit_denial=False
+            db, viewer_ctx, matched_doc, Permissions.KB_RETRIEVE.value, audit_denial=False
         )
     except HTTPException:
         return rendered

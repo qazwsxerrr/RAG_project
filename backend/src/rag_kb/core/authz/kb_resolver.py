@@ -15,7 +15,7 @@ from rag_kb.core.authz.sql_filters import (
     build_kb_access_condition,
     build_kb_source_type_expr,
 )
-from rag_kb.core.constants import KbAction
+from rag_kb.core.constants import KB_ACL_ACTIONS, Permissions
 from rag_kb.core.logging.audit import record_denial_audit
 from rag_kb.db.models import KnowledgeBase
 
@@ -23,30 +23,42 @@ from rag_kb.db.models import KnowledgeBase
 async def list_accessible_kbs(
     db: AsyncSession,
     ctx: EffectiveAuthzContext,
-    action: str = KbAction.READ.value,
+    action: str = Permissions.KB_RETRIEVE.value,
 ) -> List[AccessibleKnowledgeBase]:
     """单条 SQL 返回当前员工对指定动作有权访问的全部知识库及逐库五动作能力矩阵"""
-    action_upper = str(action).upper().strip()
+    action_perm = str(action or "").strip()
+    if action_perm not in KB_ACL_ACTIONS:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"不支持的 action 参数: {action}，仅支持 {sorted(KB_ACL_ACTIONS)}",
+        )
     stmt = (
         select(
             KnowledgeBase,
-            build_kb_source_type_expr(ctx, action_upper).label("source_type"),
-            build_kb_access_condition(ctx, KbAction.READ.value).label("can_read"),
-            build_kb_access_condition(ctx, KbAction.UPLOAD.value).label("can_upload"),
-            build_kb_access_condition(ctx, KbAction.REVIEW.value).label("can_review"),
-            build_kb_access_condition(ctx, KbAction.DELETE.value).label("can_delete"),
-            build_kb_access_condition(ctx, KbAction.MANAGE.value).label("can_manage"),
+            build_kb_source_type_expr(ctx, action_perm).label("source_type"),
+            build_kb_access_condition(ctx, Permissions.KB_RETRIEVE.value).label("can_read"),
+            build_kb_access_condition(ctx, Permissions.DOC_UPLOAD.value).label("can_upload"),
+            build_kb_access_condition(ctx, Permissions.DOC_REVIEW.value).label("can_review"),
+            build_kb_access_condition(ctx, Permissions.DOC_DELETE.value).label("can_delete"),
+            build_kb_access_condition(ctx, Permissions.KB_MANAGE.value).label("can_manage"),
         )
-        .where(build_kb_access_condition(ctx, action_upper))
+        .where(build_kb_access_condition(ctx, action_perm))
         .order_by(KnowledgeBase.visibility.asc(), KnowledgeBase.name.asc())
     )
     rows = (await db.execute(stmt)).all()
 
+    upload_units = ctx.units_for_action(Permissions.DOC_UPLOAD.value)
+    max_upload_clearance = (
+        max(min(int(u.effective_clearance), int(ctx.user_clearance_ceiling)) for u in upload_units)
+        if upload_units
+        else 0
+    )
+
     results: List[AccessibleKnowledgeBase] = []
     for kb, source_type, can_read, can_upload, can_review, can_delete, can_manage in rows:
         allowed_levels: List[int] = []
-        if can_upload:
-            upper = min(int(kb.max_doc_level), int(ctx.effective_clearance))
+        if can_upload and max_upload_clearance >= 1:
+            upper = min(int(kb.max_doc_level), max_upload_clearance)
             if upper >= int(kb.min_classification_level):
                 allowed_levels = list(range(int(kb.min_classification_level), upper + 1))
 
@@ -79,10 +91,16 @@ def validate_doc_classification_on_write(
             status_code=status.HTTP_403_FORBIDDEN,
             detail=f"【密级边界拦截】文档密级 L{level} 不在目标知识库 [{kb.name}] 允许区间 [L{kb.min_classification_level}, L{kb.max_doc_level}] 内",
         )
-    if level > int(ctx.effective_clearance):
+    upload_units = ctx.units_for_action(Permissions.DOC_UPLOAD.value)
+    max_upload_clearance = (
+        max(min(int(u.effective_clearance), int(ctx.user_clearance_ceiling)) for u in upload_units)
+        if upload_units
+        else 0
+    )
+    if level > max_upload_clearance:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
-            detail=f"【密级边界拦截】拟上传文档密级 L{level} 超出您当前的访问等级上限 L{ctx.effective_clearance}",
+            detail=f"【密级边界拦截】拟上传文档密级 L{level} 超出您当前上传授权单元的有效密级上限 L{max_upload_clearance}",
         )
     return level
 
@@ -93,7 +111,7 @@ async def resolve_authorized_target_kb(
     kb_id: Optional[str] = None,
     classification_level: Optional[int] = None,
 ) -> Tuple[KnowledgeBase, int]:
-    """解析上传目标知识库并强制执行 AllowKB(UPLOAD) + 定密边界校验"""
+    """解析上传目标知识库并强制执行 AllowKB(doc:upload) + 定密边界校验"""
     target_kb: Optional[KnowledgeBase] = None
 
     if kb_id and str(kb_id).strip():
@@ -109,9 +127,9 @@ async def resolve_authorized_target_kb(
         if target_kb is None:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="指定的知识库不存在或不属于当前租户")
     else:
-        uploadable = await list_accessible_kbs(db, ctx, action=KbAction.UPLOAD.value)
+        uploadable = await list_accessible_kbs(db, ctx, action=Permissions.DOC_UPLOAD.value)
         if not uploadable:
-            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="【越权访问拦截】您当前没有任何具备 UPLOAD 权限的知识库")
+            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="【越权访问拦截】您当前没有任何具备 doc:upload 权限的知识库")
         primary_dept_kbs = [
             item.kb
             for item in uploadable
@@ -126,7 +144,7 @@ async def resolve_authorized_target_kb(
             )
         target_kb = primary_dept_kbs[0]
 
-    await assert_kb_access(db, ctx, target_kb, KbAction.UPLOAD.value, audit_denial=True)
+    await assert_kb_access(db, ctx, target_kb, Permissions.DOC_UPLOAD.value, audit_denial=True)
     validated_level = validate_doc_classification_on_write(ctx, target_kb, classification_level)
     return target_kb, validated_level
 
@@ -135,9 +153,15 @@ async def validate_requested_kb_ids(
     db: AsyncSession,
     ctx: EffectiveAuthzContext,
     raw_kb_ids: Optional[Sequence[str]],
-    action: str = KbAction.READ.value,
+    action: str = Permissions.KB_RETRIEVE.value,
 ) -> Optional[List[uuid.UUID]]:
     """校验检索或列表接口显式传入的 kb_ids，任一无权或跨租户立即 403 并记审计"""
+    action_perm = str(action or "").strip()
+    if action_perm not in KB_ACL_ACTIONS:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"不支持的 action 参数: {action}，仅支持 {sorted(KB_ACL_ACTIONS)}",
+        )
     if not raw_kb_ids:
         return None
 
@@ -166,7 +190,7 @@ async def validate_requested_kb_ids(
         ).scalar_one_or_none()
         if kb is None:
             await record_denial_audit(
-                action=f"AUTHZ_KB_{str(action).upper()}_DENIED",
+                action=f"AUTHZ_KB_{action_perm}_DENIED",
                 resource_id=str(kb_uuid),
                 error_msg="请求的知识库不存在或跨租户越权",
                 details={"requested_kb_id": str(kb_uuid)},
@@ -174,6 +198,6 @@ async def validate_requested_kb_ids(
                 user_id=ctx.user_id,
             )
             raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=f"【越权访问拦截】无权访问指定的知识库: {kb_uuid}")
-        await assert_kb_access(db, ctx, kb, action, audit_denial=True)
+        await assert_kb_access(db, ctx, kb, action_perm, audit_denial=True)
 
     return parsed_ids

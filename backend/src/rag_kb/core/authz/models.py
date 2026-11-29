@@ -1,18 +1,39 @@
-"""src/rag_kb/core/authz/models.py —— 权限上下文模型与路径规范化工具。
-
-策略判定单一事实源 (SSOT) 位于 sql_filters.py，本模块仅保存数据结构与路径工具，不再维护内存版重复判定逻辑。
-"""
+"""src/rag_kb/core/authz/models.py —— 极简带范围 RBAC 授权单元与权限上下文模型。"""
 
 from dataclasses import dataclass
 from typing import Any, Dict, List, Optional
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, computed_field
 
-from rag_kb.core.constants import Permissions
+from rag_kb.core.constants import KB_ACL_ACTIONS, Permissions
 from rag_kb.db.models import KnowledgeBase
 
 
+class RoleAuthorizationUnit(BaseModel):
+    """单个有效的「角色 + 范围」直接授权单元"""
+
+    assignment_id: str
+    role_code: str
+    role_name: str = ""
+    scope: str  # ACL_ONLY | DEPARTMENT | ORG
+    department_id: Optional[str] = None
+    department_path: Optional[str] = None
+    position_code: str = ""
+    effective_clearance: int = 1
+    permissions: List[str] = Field(default_factory=list)
+    status: str = "ACTIVE"
+    expires_at: Optional[str] = None
+
+    def has_permission(self, permission: Any) -> bool:
+        perm_val = permission.value if isinstance(permission, Permissions) else str(permission)
+        return perm_val in self.permissions
+
+    def has_action(self, action: str) -> bool:
+        act = str(action or "").strip()
+        return act in KB_ACL_ACTIONS and self.has_permission(act)
+
+
 class EffectiveAuthzContext(BaseModel):
-    """经 PostgreSQL 实时核验与策略字典重算后的当前用户有效权限上下文 (cv=1)"""
+    """经 PostgreSQL 实时核验后的员工有效权限上下文 (cv=1)"""
 
     user_id: str
     tenant_id: str = "default_tenant"
@@ -20,13 +41,12 @@ class EffectiveAuthzContext(BaseModel):
     is_active: bool = True
     dept_path: str = ""
     dept_paths: List[str] = Field(default_factory=list)
-    dept_paths_by_action: Dict[str, List[str]] = Field(default_factory=dict)
     dept_ids: List[str] = Field(default_factory=list)
+    position_code: str = ""
+    user_clearance_ceiling: int = 1
+    role_assignments: List[RoleAuthorizationUnit] = Field(default_factory=list)
     roles: List[str] = Field(default_factory=list)
     perms: List[str] = Field(default_factory=list)
-    scope_by_action: Dict[str, str] = Field(default_factory=dict)
-    position_code: str = "STAFF"
-    effective_clearance: int = 2
     authz_ver: int = 1
     policy_epoch: int = 1
     is_to_c: bool = False
@@ -34,22 +54,27 @@ class EffectiveAuthzContext(BaseModel):
     token_iat_ms: int = 0
     token_exp: int = 0
     delegated_agent_id: Optional[str] = None
-    nearest_expiry_ts: Optional[float] = None
 
-    def has_permission(self, permission: str) -> bool:
+    @computed_field
+    @property
+    def effective_clearance(self) -> int:
+        return int(self.user_clearance_ceiling)
+
+    def has_permission(self, permission: Any) -> bool:
         perm_val = permission.value if isinstance(permission, Permissions) else str(permission)
-        return Permissions.ALL.value in self.perms or perm_val in self.perms
+        return any(u.status == "ACTIVE" and u.has_permission(perm_val) for u in self.role_assignments)
 
-    def scope_for_action(self, action: str) -> Optional[str]:
-        return self.scope_by_action.get(str(action).upper().strip())
+    def units_for_action(self, action: str) -> List[RoleAuthorizationUnit]:
+        act = str(action or "").strip()
+        if act not in KB_ACL_ACTIONS:
+            return []
+        return [u for u in self.role_assignments if u.status == "ACTIVE" and u.has_action(act)]
 
     def to_ticket_snapshot(self) -> Dict[str, Any]:
         return {
             "user_id": self.user_id,
             "tenant_id": self.tenant_id,
             "username": self.username,
-            "roles": list(self.roles),
-            "dept_paths_by_action": {str(k): list(v) for k, v in (self.dept_paths_by_action or {}).items()},
             "authz_ver": self.authz_ver,
             "policy_epoch": self.policy_epoch,
             "cv": 1,
@@ -91,7 +116,6 @@ def is_path_under_prefix(path: Optional[str], prefix: Optional[str]) -> bool:
 
 
 def format_kb_full_path(dept_path: Optional[str], kb_name: Optional[str]) -> str:
-    """构造「部门路径/知识库名称」逻辑归属全路径（如 '/总公司/研发中心/技术部/项目A'）"""
     norm_dept = normalize_dept_path(dept_path)
     clean_kb = str(kb_name or "").strip().strip("/")
     if norm_dept and clean_kb:

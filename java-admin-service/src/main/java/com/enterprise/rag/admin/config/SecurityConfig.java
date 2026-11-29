@@ -134,7 +134,7 @@ public class SecurityConfig {
                         .requestMatchers("/oauth2/**", "/login/oauth2/**").permitAll()
                         .requestMatchers("/api/admin/internal/**").permitAll()
                         .requestMatchers("/api/admin/auth/logout").permitAll()
-                        .requestMatchers("/api/admin/auth/token", "/api/admin/users/me").authenticated()
+                        .requestMatchers("/api/admin/auth/token").authenticated()
                         .anyRequest().denyAll()
                 );
 

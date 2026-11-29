@@ -37,7 +37,7 @@ from rag_kb.core.authz import (
     validate_requested_kb_ids,
 )
 from rag_kb.core.config import settings
-from rag_kb.core.constants import IngestStatus, KbAction, Permissions, STEP_NAMES
+from rag_kb.core.constants import IngestStatus, Permissions, STEP_NAMES
 from rag_kb.core.llm import llm_gateway
 from rag_kb.core.logging.audit import record_audit_log
 from rag_kb.core.logging.context import get_request_id
@@ -345,7 +345,7 @@ async def build_core_document_status_snapshot(
     """文档 11 步流水线状态快照单一事实源（强制执行对象级 KB + 密级鉴权，剥离 raw_oss_url）"""
     mem_state = pipeline_manager.get_state(doc_id)
     if mem_state is not None:
-        kb, eff_level = await assert_pipeline_state_access(db, user, mem_state, KbAction.READ.value)
+        kb, eff_level = await assert_pipeline_state_access(db, user, mem_state, Permissions.KB_RETRIEVE.value)
         snapshot = pipeline_manager.to_snapshot(doc_id)
     else:
         snapshot = None
@@ -393,7 +393,7 @@ async def build_core_document_status_snapshot(
     doc = (await db.execute(select(Document).where(Document.id == doc_uuid))).scalar_one_or_none()
     if not doc:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"未找到文档 {doc_id}")
-    kb, eff_level = await assert_doc_access(db, user, doc, KbAction.READ.value)
+    kb, eff_level = await assert_doc_access(db, user, doc, Permissions.KB_RETRIEVE.value)
 
     db_reviews = (
         await db.execute(select(DocumentReviewItem).where(DocumentReviewItem.document_id == doc_uuid))
@@ -568,7 +568,7 @@ async def rag_hybrid_search(
         raise PromptSecurityError(f"【安全合规拦截】{err_msg}")
 
     async with AsyncSessionLocal() as db:
-        authorized_kb_ids = await validate_requested_kb_ids(db, caller.user, kb_ids, action=KbAction.READ.value)
+        authorized_kb_ids = await validate_requested_kb_ids(db, caller.user, kb_ids, action=Permissions.KB_RETRIEVE.value)
 
     final_state, _, citations_raw, retrieve_ms = await execute_core_hybrid_retrieval(
         query=query.strip(),

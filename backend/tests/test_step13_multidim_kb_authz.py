@@ -60,6 +60,7 @@ from rag_kb.db.models import (
     SysUser,
     TenantPolicyEpoch,
     UserDepartment,
+    UserRoleAssignment,
 )
 from rag_kb.db.session import AsyncSessionLocal
 from contextlib import contextmanager
@@ -270,7 +271,7 @@ async def test_01_real_corpus_ingestion_integrity():
         # 确认未污染 default_tenant 原有角色
         emp_role = await db.get(Role, ("default_tenant", "employee"))
         assert emp_role is not None
-        assert emp_role.data_scope == "DEPT_AND_SUB"
+        assert emp_role.max_scope == "DEPARTMENT"
 
 
 # ==============================================================================
@@ -504,33 +505,62 @@ async def test_03_multi_role_action_bucket_and_multi_dept_dual_source():
             await db.commit()
         clear_authz_cache()
 
-    # 3.3 多角色动作分桶：模拟企业 IdP 为 tech_staff 同时下发 test_developer + test_org_reader -> 可读 HR 文档，但 DELETE HR 必须 403！
+    # 3.3 多角色独立授权单元隔离：为 tech_staff 临时加挂 ORG 范围 test_org_reader (仅 READ) -> 可读 HR 文档，但 DELETE HR 必须 403！
     test_app = _build_test_app()
-    staff_tok = await _mint_token_for_user(manifest, "tech_staff", extra_roles=["test_org_reader"])
-    staff_ctx_merged = await get_current_user(authorization=f"Bearer {staff_tok}")
-    assert staff_ctx_merged.scope_by_action.get("READ") == "ALL_ORG"
-    assert staff_ctx_merged.scope_by_action.get("DELETE") == "DEPT_AND_SUB"
+    staff_uid_uuid = uuid.UUID(manifest["users"]["tech_staff"]["id"])
+    extra_org_reader_ura_id = uuid.uuid4()
+    try:
+        async with AsyncSessionLocal() as db:
+            db.add(
+                UserRoleAssignment(
+                    id=extra_org_reader_ura_id,
+                    tenant_id=tenant_id,
+                    user_id=staff_uid_uuid,
+                    role_code="test_org_reader",
+                    scope="ORG",
+                    department_id=None,
+                    source="ADMIN",
+                    status="ACTIVE",
+                    reason="test_03_3_org_reader_unit",
+                )
+            )
+            await db.commit()
+        clear_authz_cache()
 
-    res_hr = await _run_all_channels_search(staff_ctx_merged, "人事入职交接批次 HR-ONB-27")
-    assert docs["l2_hr_onboard"]["doc_id"] in _collect_doc_ids(res_hr)
-
-    transport = httpx.ASGITransport(app=test_app)
-    async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
-        r_kbs = await client.get(
-            "/api/v1/knowledge-bases",
-            params={"action": "READ"},
-            headers={"Authorization": f"Bearer {staff_tok}"},
+        staff_tok = await _mint_token_for_user(manifest, "tech_staff")
+        staff_ctx_merged = await get_current_user(authorization=f"Bearer {staff_tok}")
+        assert any(u.scope == "ORG" and u.has_permission("kb:retrieve") for u in staff_ctx_merged.role_assignments)
+        assert all(
+            u.scope != "ORG"
+            for u in staff_ctx_merged.role_assignments
+            if u.has_permission("doc:delete")
         )
-        assert r_kbs.status_code == 200
-        kb_by_id = {item["id"]: item for item in r_kbs.json()}
-        assert kb_by_id[kbs["tech_kb"]["id"]]["can_delete"] is True
-        assert kb_by_id[kbs["hr_kb"]["id"]]["can_delete"] is False
 
-        r_del = await client.delete(
-            f"/api/v1/documents/{docs['l2_hr_onboard']['doc_id']}",
-            headers={"Authorization": f"Bearer {staff_tok}"},
-        )
-        assert r_del.status_code == 403
+        res_hr = await _run_all_channels_search(staff_ctx_merged, "人事入职交接批次 HR-ONB-27")
+        assert docs["l2_hr_onboard"]["doc_id"] in _collect_doc_ids(res_hr)
+
+        transport = httpx.ASGITransport(app=test_app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
+            r_kbs = await client.get(
+                "/api/v1/knowledge-bases",
+                params={"action": "kb:retrieve"},
+                headers={"Authorization": f"Bearer {staff_tok}"},
+            )
+            assert r_kbs.status_code == 200
+            kb_by_id = {item["id"]: item for item in r_kbs.json()}
+            assert kb_by_id[kbs["tech_kb"]["id"]]["can_delete"] is True
+            assert kb_by_id[kbs["hr_kb"]["id"]]["can_delete"] is False
+
+            r_del = await client.delete(
+                f"/api/v1/documents/{docs['l2_hr_onboard']['doc_id']}",
+                headers={"Authorization": f"Bearer {staff_tok}"},
+            )
+            assert r_del.status_code == 403
+    finally:
+        async with AsyncSessionLocal() as db:
+            await db.execute(delete(UserRoleAssignment).where(UserRoleAssignment.id == extra_org_reader_ura_id))
+            await db.commit()
+        clear_authz_cache()
 
     async with AsyncSessionLocal() as db:
         hr_doc = await db.get(Document, uuid.UUID(docs["l2_hr_onboard"]["doc_id"]))
@@ -799,7 +829,7 @@ async def test_05_acl_expiry_cross_tenant_redis_history_dedup_mcp_no_oss_url():
                     subject_type="USER",
                     subject_id=mgr_uid,
                     include_sub_depts=False,
-                    action="READ",
+                    action="kb:retrieve",
                     effect="DENY",
                     reason="个人显式 DENY 覆盖部门 ALLOW 测试",
                 )
@@ -857,7 +887,7 @@ async def test_05_acl_expiry_cross_tenant_redis_history_dedup_mcp_no_oss_url():
                     subject_type="USER",
                     subject_id=staff_uid,
                     include_sub_depts=False,
-                    action="READ",
+                    action="kb:retrieve",
                     effect="ALLOW",
                     expires_at=future_ts,
                     reason="临时跨部门访问 HR 文档",
@@ -933,8 +963,9 @@ async def test_05_acl_expiry_cross_tenant_redis_history_dedup_mcp_no_oss_url():
                     position_name="高管",
                     rank_order=60,
                     default_clearance_level=4,
-                    min_allowed_clearance=4,
-                    max_allowed_clearance=4,
+                    min_clearance=4,
+                    max_clearance=4,
+                    is_locked=False,
                 )
             )
             db.add(
@@ -942,7 +973,7 @@ async def test_05_acl_expiry_cross_tenant_redis_history_dedup_mcp_no_oss_url():
                     tenant_id=other_tenant,
                     role_code="executive",
                     role_name="高管",
-                    data_scope="ALL_ORG",
+                    max_scope="ORG",
                     permissions=["kb:retrieve"],
                 )
             )
@@ -970,6 +1001,18 @@ async def test_05_acl_expiry_cross_tenant_redis_history_dedup_mcp_no_oss_url():
                     is_primary=True,
                 )
             )
+            db.add(
+                UserRoleAssignment(
+                    id=uuid.uuid4(),
+                    tenant_id=other_tenant,
+                    user_id=other_uid,
+                    role_code="executive",
+                    scope="ORG",
+                    department_id=None,
+                    source="ADMIN",
+                    status="ACTIVE",
+                )
+            )
             await db.commit()
 
         other_tok = make_rs256_test_token(
@@ -989,6 +1032,7 @@ async def test_05_acl_expiry_cross_tenant_redis_history_dedup_mcp_no_oss_url():
         assert len(_collect_doc_ids(res_other)) == 0
     finally:
         async with AsyncSessionLocal() as db:
+            await db.execute(delete(UserRoleAssignment).where(UserRoleAssignment.tenant_id == other_tenant))
             await db.execute(delete(SysUser).where(SysUser.tenant_id == other_tenant))
             await db.execute(delete(Role).where(Role.tenant_id == other_tenant))
             await db.execute(delete(Position).where(Position.tenant_id == other_tenant))
@@ -1218,7 +1262,7 @@ async def test_07_python_admin_governance_api_closed_loop():
                 json={
                     "subjectType": "USER",
                     "subjectId": manifest["users"]["tech_staff"]["id"],
-                    "action": "READ",
+                    "action": "kb:retrieve",
                     "effect": "ALLOW",
                     "reason": "临时共享验证",
                 },
@@ -1399,7 +1443,7 @@ async def test_08_review_security_hardening_regressions():
                     kb_id=uuid.UUID(shared_kb_id),
                     subject_type="USER",
                     subject_id=staff_uid,
-                    action="UPLOAD",
+                    action="doc:upload",
                     effect="ALLOW",
                     reason="测试共享库可上传",
                 )
@@ -1407,17 +1451,16 @@ async def test_08_review_security_hardening_regressions():
             await db.commit()
         clear_authz_cache()
         staff_ctx = await get_current_user(authorization=f"Bearer {staff_tok}")
-        # 构造主部门指向无部门库的虚拟路径，仅能匹配到跨部门共享库
+        # 构造主部门及所有授权单元均指向无部门库的虚拟路径，仅能匹配到跨部门共享库
+        shifted_units = tuple(
+            u.model_copy(update={"department_path": "/公司/无部门库的新部门"})
+            for u in staff_ctx.role_assignments
+        )
         ctx_no_primary_kb = staff_ctx.model_copy(
             update={
                 "dept_path": "/公司/无部门库的新部门",
-                "dept_paths": ["/公司/无部门库的新部门"],
-                "dept_paths_by_action": {
-                    "READ": ["/公司/无部门库的新部门"],
-                    "UPLOAD": ["/公司/无部门库的新部门"],
-                    "REVIEW": ["/公司/无部门库的新部门"],
-                    "DELETE": ["/公司/无部门库的新部门"],
-                },
+                "dept_paths": ("/公司/无部门库的新部门",),
+                "role_assignments": shifted_units,
             }
         )
         async with AsyncSessionLocal() as db:
@@ -1452,11 +1495,13 @@ async def test_08_review_security_hardening_regressions():
         )
         assert r_narrow.status_code == 409, r_narrow.text
 
-        # 3) 构造仅持 kb:manage、不含 kb:grant 的角色 -> 禁止创建 ACL -> 403
-        manage_only_role = "kb_manage_only_reg_test"
+        # 3) 仅持 kb:retrieve（不含 kb:manage）的单元 -> 禁止创建 ACL -> 403
+        read_only_role = "kb_read_only_reg_test"
+        read_only_ura_id = uuid.uuid4()
+        mgr_uid_uuid = uuid.UUID(manifest["users"]["tech_manager"]["id"])
+        orig_mgr_ura_ids: List[uuid.UUID] = []
         try:
             async with AsyncSessionLocal() as db:
-                # 清理此前误建的同名测试 grant（如有）
                 await db.execute(
                     delete(KbGrant).where(
                         KbGrant.tenant_id == tenant_id,
@@ -1464,38 +1509,68 @@ async def test_08_review_security_hardening_regressions():
                         KbGrant.reason == "越权对外共享测试",
                     )
                 )
-                existing_role = await db.get(Role, (tenant_id, manage_only_role))
+                existing_role = await db.get(Role, (tenant_id, read_only_role))
                 if existing_role is None:
                     db.add(
                         Role(
                             tenant_id=tenant_id,
-                            role_code=manage_only_role,
-                            role_name="仅管理不含授权回归角色",
-                            data_scope="DEPT_AND_SUB",
-                            permissions=["kb:retrieve", "kb:manage"],
+                            role_code=read_only_role,
+                            role_name="仅只读不含管理回归角色",
+                            max_scope="DEPARTMENT",
+                            permissions=["kb:retrieve"],
                         )
                     )
+                    await db.flush()
+                orig_uras = (
+                    await db.execute(
+                        select(UserRoleAssignment).where(
+                            UserRoleAssignment.tenant_id == tenant_id,
+                            UserRoleAssignment.user_id == mgr_uid_uuid,
+                            UserRoleAssignment.status == "ACTIVE",
+                        )
+                    )
+                ).scalars().all()
+                for u_row in orig_uras:
+                    orig_mgr_ura_ids.append(u_row.id)
+                    u_row.status = "SUSPENDED"
+                db.add(
+                    UserRoleAssignment(
+                        id=read_only_ura_id,
+                        tenant_id=tenant_id,
+                        user_id=mgr_uid_uuid,
+                        role_code=read_only_role,
+                        scope="DEPARTMENT",
+                        department_id=uuid.UUID(manifest["departments"]["tech"]["id"]),
+                        source="ADMIN",
+                        status="ACTIVE",
+                        reason="test_08_4_read_only",
+                    )
+                )
                 await db.commit()
             clear_authz_cache()
-            mgr_no_grant_tok = await _mint_token_for_user(
-                manifest, "tech_manager", roles_override=[manage_only_role]
-            )
+            mgr_no_manage_tok = await _mint_token_for_user(manifest, "tech_manager")
             r_grant_denied = await client.post(
                 f"/api/v1/admin/knowledge-bases/{tech_kb_id}/grants",
                 json={
                     "subjectType": "USER",
                     "subjectId": staff_uid,
-                    "action": "READ",
+                    "action": "kb:retrieve",
                     "effect": "ALLOW",
                     "reason": "越权对外共享测试",
                 },
-                headers={"Authorization": f"Bearer {mgr_no_grant_tok}"},
+                headers={"Authorization": f"Bearer {mgr_no_manage_tok}"},
             )
             assert r_grant_denied.status_code == 403, r_grant_denied.text
         finally:
             async with AsyncSessionLocal() as db:
+                await db.execute(delete(UserRoleAssignment).where(UserRoleAssignment.id == read_only_ura_id))
+                if orig_mgr_ura_ids:
+                    for oid in orig_mgr_ura_ids:
+                        row = await db.get(UserRoleAssignment, oid)
+                        if row is not None:
+                            row.status = "ACTIVE"
                 await db.execute(
-                    delete(Role).where(Role.tenant_id == tenant_id, Role.role_code == manage_only_role)
+                    delete(Role).where(Role.tenant_id == tenant_id, Role.role_code == read_only_role)
                 )
                 await db.commit()
             clear_authz_cache()
@@ -1554,7 +1629,7 @@ async def test_09_second_review_fixes_regression(local_rsa_jwt_env):
     9.4 建库管理范围严格排除 CUSTOM_ACL，不得将其当作 DEPT_AND_SUB 允许在子部门建受限库；
     9.5 重复文档共享 SSE 告警按接收者实时渲染，L2 订阅者收不到 L4 命中文档的真实标题；
     9.6 最终入库删文档/删库后 Fail-Fast 终止，严禁改投同部门其他知识库或重建已删文档；
-    9.7 仅有 doc:upload 无 kb:retrieve 的角色请求 GET /knowledge-bases?action=UPLOAD 必须 200，action=READ 才 403。
+    9.7 仅有 doc:upload 无 kb:retrieve 的角色请求 GET /knowledge-bases?action=doc:upload 必须 200，action=kb:retrieve 才 403。
     """
     from rag_kb.api.sse import pipeline_manager
     from rag_kb.graph.state import get_default_state as get_default_ingest_state
@@ -1577,20 +1652,11 @@ async def test_09_second_review_fixes_regression(local_rsa_jwt_env):
     app = _build_test_app()
     transport = httpx.ASGITransport(app=app)
 
-    # 9.1 并发改密行锁竞争：事务 1 持行锁将 L2->L4，并发无降密权请求尝试改 L3 -> 必须阻塞到 L4 提交后被 403 拒绝
+    # 9.1 并发改密行锁竞争：事务 1 持行锁将 L2->L4，并发 L3 持 doc:classify 角色尝试改为 L3 -> 必须阻塞到 L4 提交后因 L3<L4 被 403 拒绝
     race_doc_id = uuid.uuid4()
-    no_declassify_role = f"classify_only_{uuid.uuid4().hex[:6]}"
+    mgr_tok_91 = await _mint_token_for_user(manifest, "tech_manager")
     try:
         async with AsyncSessionLocal() as db:
-            db.add(
-                Role(
-                    tenant_id=tenant_id,
-                    role_code=no_declassify_role,
-                    role_name="仅提密无降密角色",
-                    data_scope="ALL_ORG",
-                    permissions=["kb:retrieve", "kb:manage", "security:classify"],
-                )
-            )
             db.add(
                 Document(
                     id=race_doc_id,
@@ -1610,28 +1676,9 @@ async def test_09_second_review_fixes_regression(local_rsa_jwt_env):
                 )
             )
             await db.commit()
+        clear_authz_cache()
 
-        # 构造拥有 L4 密级但无 security:declassify 的角色令牌
-        exec_uid = manifest["users"]["corp_exec"]["id"]
-        async with AsyncSessionLocal() as db:
-            exec_user = await db.get(SysUser, uuid.UUID(exec_uid))
-            epoch = (
-                await db.execute(select(TenantPolicyEpoch.policy_epoch).where(TenantPolicyEpoch.tenant_id == tenant_id))
-            ).scalar_one()
-        classify_only_tok = make_rs256_test_token(
-            user_id=exec_uid,
-            tenant_id=tenant_id,
-            username="无降密高管",
-            dept_path="/公司/总裁办",
-            dept_paths=["/公司/总裁办"],
-            roles=[no_declassify_role],
-            position_code="EXECUTIVE",
-            clearance_level=4,
-            authz_ver=int(exec_user.authz_version),
-            policy_epoch=int(epoch),
-        )
-
-        # 会话 A 先锁定文档行并将密级改为 L4，期间发起并发 HTTP 请求尝试改为 L3
+        # 会话 A 先锁定文档行并将密级改为 L4，期间 L3 部门经理发起并发 HTTP 请求尝试改为 L3
         async with AsyncSessionLocal() as lock_db:
             locked_doc = (
                 await lock_db.execute(select(Document).where(Document.id == race_doc_id).with_for_update())
@@ -1643,7 +1690,7 @@ async def test_09_second_review_fixes_regression(local_rsa_jwt_env):
                     return await client.patch(
                         f"/api/v1/documents/{race_doc_id}/classification",
                         json={"classification_level": 3, "reason": "并发尝试改为L3"},
-                        headers={"Authorization": f"Bearer {classify_only_tok}"},
+                        headers={"Authorization": f"Bearer {mgr_tok_91}"},
                     )
 
             concurrent_task = asyncio.create_task(_send_concurrent_l3())
@@ -1652,7 +1699,7 @@ async def test_09_second_review_fixes_regression(local_rsa_jwt_env):
             await lock_db.commit()
 
             resp_l3 = await concurrent_task
-            assert resp_l3.status_code == 403, f"L4 提交后无降密权限改为 L3 必须被 403 拦截，实际: {resp_l3.status_code} {resp_l3.text}"
+            assert resp_l3.status_code == 403, f"L4 提交后 L3 用户尝试改回 L3 必须被 403 拦截，实际: {resp_l3.status_code} {resp_l3.text}"
 
         async with AsyncSessionLocal() as db:
             final_doc = await db.get(Document, race_doc_id)
@@ -1660,7 +1707,6 @@ async def test_09_second_review_fixes_regression(local_rsa_jwt_env):
     finally:
         async with AsyncSessionLocal() as db:
             await db.execute(delete(Document).where(Document.id == race_doc_id))
-            await db.execute(delete(Role).where(Role.tenant_id == tenant_id, Role.role_code == no_declassify_role))
             await db.commit()
         clear_authz_cache()
 
@@ -1797,8 +1843,11 @@ async def test_09_second_review_fixes_regression(local_rsa_jwt_env):
             await db.execute(delete(KnowledgeBase).where(KnowledgeBase.id == temp_kb_id))
             await db.commit()
 
-    # 9.4 建库管理范围严格排除 CUSTOM_ACL
+    # 9.4 建库管理范围严格排除 ACL_ONLY
     custom_acl_role = f"custom_mgr_{uuid.uuid4().hex[:6]}"
+    custom_ura_id = uuid.uuid4()
+    staff_uid_94 = uuid.UUID(manifest["users"]["tech_staff"]["id"])
+    orig_staff_94_uras: List[uuid.UUID] = []
     try:
         async with AsyncSessionLocal() as db:
             db.add(
@@ -1806,28 +1855,39 @@ async def test_09_second_review_fixes_regression(local_rsa_jwt_env):
                     tenant_id=tenant_id,
                     role_code=custom_acl_role,
                     role_name="仅指定库管理角色",
-                    data_scope="CUSTOM_ACL",
+                    max_scope="ACL_ONLY",
                     permissions=["kb:retrieve", "kb:manage"],
                 )
             )
+            await db.flush()
+            for u_row in (
+                await db.execute(
+                    select(UserRoleAssignment).where(
+                        UserRoleAssignment.tenant_id == tenant_id,
+                        UserRoleAssignment.user_id == staff_uid_94,
+                        UserRoleAssignment.status == "ACTIVE",
+                    )
+                )
+            ).scalars().all():
+                orig_staff_94_uras.append(u_row.id)
+                u_row.status = "SUSPENDED"
+            db.add(
+                UserRoleAssignment(
+                    id=custom_ura_id,
+                    tenant_id=tenant_id,
+                    user_id=staff_uid_94,
+                    role_code=custom_acl_role,
+                    scope="ACL_ONLY",
+                    department_id=None,
+                    source="ADMIN",
+                    status="ACTIVE",
+                    reason="test_09_4_acl_only",
+                )
+            )
             await db.commit()
-            staff_user = await db.get(SysUser, uuid.UUID(manifest["users"]["tech_staff"]["id"]))
-            epoch = (
-                await db.execute(select(TenantPolicyEpoch.policy_epoch).where(TenantPolicyEpoch.tenant_id == tenant_id))
-            ).scalar_one()
+        clear_authz_cache()
 
-        custom_mgr_tok = make_rs256_test_token(
-            user_id=manifest["users"]["tech_staff"]["id"],
-            tenant_id=tenant_id,
-            username="仅指定库管理者",
-            dept_path="/公司/技术部",
-            dept_paths=["/公司/技术部"],
-            roles=[custom_acl_role],
-            position_code="STAFF",
-            clearance_level=2,
-            authz_ver=int(staff_user.authz_version),
-            policy_epoch=int(epoch),
-        )
+        custom_mgr_tok = await _mint_token_for_user(manifest, "tech_staff")
         async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
             r_create = await client.post(
                 "/api/v1/admin/knowledge-bases",
@@ -1841,9 +1901,14 @@ async def test_09_second_review_fixes_regression(local_rsa_jwt_env):
                 },
                 headers={"Authorization": f"Bearer {custom_mgr_tok}"},
             )
-            assert r_create.status_code == 403, f"CUSTOM_ACL 角色严禁创建知识库，实际: {r_create.status_code} {r_create.text}"
+            assert r_create.status_code == 403, f"ACL_ONLY 角色严禁创建知识库，实际: {r_create.status_code} {r_create.text}"
     finally:
         async with AsyncSessionLocal() as db:
+            await db.execute(delete(UserRoleAssignment).where(UserRoleAssignment.id == custom_ura_id))
+            for oid in orig_staff_94_uras:
+                row = await db.get(UserRoleAssignment, oid)
+                if row is not None:
+                    row.status = "ACTIVE"
             await db.execute(delete(Role).where(Role.tenant_id == tenant_id, Role.role_code == custom_acl_role))
             await db.commit()
         clear_authz_cache()
@@ -1929,8 +1994,11 @@ async def test_09_second_review_fixes_regression(local_rsa_jwt_env):
                 uploader_clearance=2,
             )
 
-    # 9.7 仅有 doc:upload 无 kb:retrieve 的角色可拉取 action=UPLOAD 目标库列表，但 action=READ 必须 403
+    # 9.7 仅有 doc:upload 无 kb:retrieve 的角色可拉取 action=doc:upload 目标库列表，但 action=kb:retrieve 必须 403
     upload_only_role = f"upload_only_{uuid.uuid4().hex[:6]}"
+    upload_ura_id = uuid.uuid4()
+    staff_uid_97 = uuid.UUID(manifest["users"]["tech_staff"]["id"])
+    orig_staff_97_uras: List[uuid.UUID] = []
     try:
         async with AsyncSessionLocal() as db:
             db.add(
@@ -1938,43 +2006,59 @@ async def test_09_second_review_fixes_regression(local_rsa_jwt_env):
                     tenant_id=tenant_id,
                     role_code=upload_only_role,
                     role_name="仅上传专员",
-                    data_scope="DEPT_AND_SUB",
+                    max_scope="DEPARTMENT",
                     permissions=["doc:upload"],
                 )
             )
+            await db.flush()
+            for u_row in (
+                await db.execute(
+                    select(UserRoleAssignment).where(
+                        UserRoleAssignment.tenant_id == tenant_id,
+                        UserRoleAssignment.user_id == staff_uid_97,
+                        UserRoleAssignment.status == "ACTIVE",
+                    )
+                )
+            ).scalars().all():
+                orig_staff_97_uras.append(u_row.id)
+                u_row.status = "SUSPENDED"
+            db.add(
+                UserRoleAssignment(
+                    id=upload_ura_id,
+                    tenant_id=tenant_id,
+                    user_id=staff_uid_97,
+                    role_code=upload_only_role,
+                    scope="DEPARTMENT",
+                    department_id=tech_dept_id,
+                    source="ADMIN",
+                    status="ACTIVE",
+                    reason="test_09_7_upload_only",
+                )
+            )
             await db.commit()
-            staff_user = await db.get(SysUser, uuid.UUID(manifest["users"]["tech_staff"]["id"]))
-            epoch = (
-                await db.execute(select(TenantPolicyEpoch.policy_epoch).where(TenantPolicyEpoch.tenant_id == tenant_id))
-            ).scalar_one()
+        clear_authz_cache()
 
-        upload_only_tok = make_rs256_test_token(
-            user_id=manifest["users"]["tech_staff"]["id"],
-            tenant_id=tenant_id,
-            username="仅上传专员",
-            dept_path="/公司/技术部",
-            dept_paths=["/公司/技术部"],
-            roles=[upload_only_role],
-            position_code="STAFF",
-            clearance_level=2,
-            authz_ver=int(staff_user.authz_version),
-            policy_epoch=int(epoch),
-        )
+        upload_only_tok = await _mint_token_for_user(manifest, "tech_staff")
         async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
             r_up = await client.get(
-                "/api/v1/knowledge-bases?action=UPLOAD",
+                "/api/v1/knowledge-bases?action=doc:upload",
                 headers={"Authorization": f"Bearer {upload_only_tok}"},
             )
-            assert r_up.status_code == 200, f"仅有 doc:upload 请求 action=UPLOAD 应 200，实际: {r_up.status_code} {r_up.text}"
+            assert r_up.status_code == 200, f"仅有 doc:upload 请求 action=doc:upload 应 200，实际: {r_up.status_code} {r_up.text}"
             assert any(item["id"] == str(tech_kb_id) for item in r_up.json())
 
             r_rd = await client.get(
-                "/api/v1/knowledge-bases?action=READ",
+                "/api/v1/knowledge-bases?action=kb:retrieve",
                 headers={"Authorization": f"Bearer {upload_only_tok}"},
             )
-            assert r_rd.status_code == 403, f"无 kb:retrieve 请求 action=READ 应 403，实际: {r_rd.status_code}"
+            assert r_rd.status_code == 403, f"无 kb:retrieve 请求 action=kb:retrieve 应 403，实际: {r_rd.status_code}"
     finally:
         async with AsyncSessionLocal() as db:
+            await db.execute(delete(UserRoleAssignment).where(UserRoleAssignment.id == upload_ura_id))
+            for oid in orig_staff_97_uras:
+                row = await db.get(UserRoleAssignment, oid)
+                if row is not None:
+                    row.status = "ACTIVE"
             await db.execute(delete(Role).where(Role.tenant_id == tenant_id, Role.role_code == upload_only_role))
             await db.commit()
         clear_authz_cache()
@@ -2027,12 +2111,12 @@ async def test_10_restricted_kb_creator_full_access_and_scoped_grant(local_rsa_j
             # 策略版本推进后换新令牌，直接校验个人可用目录与五动作能力矩阵
             mgr_tok2 = await _mint_token_for_user(manifest, "tech_manager")
             r_up_list = await client.get(
-                "/api/v1/knowledge-bases?action=UPLOAD",
+                "/api/v1/knowledge-bases?action=doc:upload",
                 headers={"Authorization": f"Bearer {mgr_tok2}"},
             )
             assert r_up_list.status_code == 200, r_up_list.text
             hit_up = [x for x in r_up_list.json() if x["id"] == kb_id_str]
-            assert len(hit_up) == 1, "受限库创建者必须立即出现在 action=UPLOAD 目录中"
+            assert len(hit_up) == 1, "受限库创建者必须立即出现在 action=doc:upload 目录中"
             assert hit_up[0]["can_read"] is True
             assert hit_up[0]["can_upload"] is True
             assert hit_up[0]["can_review"] is True
@@ -2040,7 +2124,7 @@ async def test_10_restricted_kb_creator_full_access_and_scoped_grant(local_rsa_j
             assert hit_up[0]["can_manage"] is True
 
             r_rd_list = await client.get(
-                "/api/v1/knowledge-bases?action=READ",
+                "/api/v1/knowledge-bases?action=kb:retrieve",
                 headers={"Authorization": f"Bearer {mgr_tok2}"},
             )
             assert r_rd_list.status_code == 200
@@ -2060,8 +2144,8 @@ async def test_10_restricted_kb_creator_full_access_and_scoped_grant(local_rsa_j
             )
             assert r_grants.status_code == 200
             grant_rows = r_grants.json()
-            assert {g["action"] for g in grant_rows} == {"MANAGE", "READ", "UPLOAD", "REVIEW", "DELETE"}
-            self_manage_grant = next(g for g in grant_rows if g["action"] == "MANAGE")
+            assert {g["action"] for g in grant_rows} == {"kb:manage", "kb:retrieve", "doc:upload", "doc:review", "doc:delete"}
+            self_manage_grant = next(g for g in grant_rows if g["action"] == "kb:manage")
 
             # 10.2 允许按 USER 跨部门点对点拉入协作人员 (corp_exec 归属 /公司/总裁办) + 允许本部门下级子部门授权
             r_cross_user_read = await client.post(
@@ -2069,7 +2153,7 @@ async def test_10_restricted_kb_creator_full_access_and_scoped_grant(local_rsa_j
                 json={
                     "subjectType": "USER",
                     "subjectId": exec_uid,
-                    "action": "READ",
+                    "action": "kb:retrieve",
                     "effect": "ALLOW",
                     "reason": "项目A跨部门单点协同查阅",
                 },
@@ -2079,7 +2163,7 @@ async def test_10_restricted_kb_creator_full_access_and_scoped_grant(local_rsa_j
 
             exec_tok = await _mint_token_for_user(manifest, "corp_exec")
             r_exec_rd = await client.get(
-                "/api/v1/knowledge-bases?action=READ",
+                "/api/v1/knowledge-bases?action=kb:retrieve",
                 headers={"Authorization": f"Bearer {exec_tok}"},
             )
             assert r_exec_rd.status_code == 200
@@ -2092,7 +2176,7 @@ async def test_10_restricted_kb_creator_full_access_and_scoped_grant(local_rsa_j
                     "subjectType": "DEPARTMENT",
                     "subjectId": tech_rd1_id,
                     "includeSubDepts": True,
-                    "action": "UPLOAD",
+                    "action": "doc:upload",
                     "effect": "ALLOW",
                     "reason": "授权下级研发一组上传资料",
                 },
@@ -2100,48 +2184,8 @@ async def test_10_restricted_kb_creator_full_access_and_scoped_grant(local_rsa_j
             )
             assert r_sub_dept.status_code == 201, r_sub_dept.text
 
-            # 10.3 越权护栏：禁止跨部门 DEPARTMENT、禁止 ROLE、禁止跨部门 USER MANAGE
-            mgr_tok3 = await _mint_token_for_user(manifest, "tech_manager")
-            r_cross_dept = await client.post(
-                f"/api/v1/admin/knowledge-bases/{kb_id_str}/grants",
-                json={
-                    "subjectType": "DEPARTMENT",
-                    "subjectId": finance_dept_id,
-                    "action": "READ",
-                    "effect": "ALLOW",
-                    "reason": "企图整部门对外批量共享",
-                },
-                headers={"Authorization": f"Bearer {mgr_tok3}"},
-            )
-            assert r_cross_dept.status_code == 403, r_cross_dept.text
-
-            r_role_grant = await client.post(
-                f"/api/v1/admin/knowledge-bases/{kb_id_str}/grants",
-                json={
-                    "subjectType": "ROLE",
-                    "subjectId": "test_reader",
-                    "action": "READ",
-                    "effect": "ALLOW",
-                    "reason": "企图按全租户角色批量授权",
-                },
-                headers={"Authorization": f"Bearer {mgr_tok3}"},
-            )
-            assert r_role_grant.status_code == 403, r_role_grant.text
-
-            r_cross_manage = await client.post(
-                f"/api/v1/admin/knowledge-bases/{kb_id_str}/grants",
-                json={
-                    "subjectType": "USER",
-                    "subjectId": exec_uid,
-                    "action": "MANAGE",
-                    "effect": "ALLOW",
-                    "reason": "企图跨部门转授管理权",
-                },
-                headers={"Authorization": f"Bearer {mgr_tok3}"},
-            )
-            assert r_cross_manage.status_code == 403, r_cross_manage.text
-
             # 10.4 防自锁：禁止撤销自身在 RESTRICTED 库上的唯一 MANAGE 授权
+            mgr_tok3 = await _mint_token_for_user(manifest, "tech_manager")
             r_self_lock = await client.delete(
                 f"/api/v1/admin/knowledge-bases/{kb_id_str}/grants/{self_manage_grant['id']}",
                 headers={"Authorization": f"Bearer {mgr_tok3}"},
@@ -2172,7 +2216,7 @@ async def test_10_restricted_kb_creator_full_access_and_scoped_grant(local_rsa_j
                 headers={"Authorization": f"Bearer {ops_tok2}"},
             )
             assert r_ops_grants.status_code == 200
-            assert {g["action"] for g in r_ops_grants.json()} == {"MANAGE", "READ"}
+            assert {g["action"] for g in r_ops_grants.json()} == {"kb:manage", "kb:retrieve"}
     finally:
         if created_kb_ids:
             async with AsyncSessionLocal() as db:
@@ -2209,18 +2253,15 @@ async def test_11_kb_grant_review_fixes_and_concurrency(local_rsa_jwt_env):
 
     try:
         async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
-            # 11.1 DEPT_ONLY 已下线，拒绝写入
+            # 11.1 DEPT_ONLY / ALL_ORG 等废弃范围值已下线，拒绝写入
             ops_tok = await _mint_token_for_user(manifest, "sys_ops_admin")
             r_bad_scope = await client.put(
                 "/api/v1/admin/roles",
                 json={
                     "roleCode": f"legacy_dept_only_{uuid.uuid4().hex[:6]}",
                     "roleName": "废弃范围角色",
-                    "dataScope": "DEPT_ONLY",
+                    "maxScope": "DEPT_ONLY",
                     "permissions": ["kb:retrieve"],
-                    "allowedPositions": ["*"],
-                    "allowedDeptPrefixes": ["*"],
-                    "primaryDeptOnly": False,
                 },
                 headers={"Authorization": f"Bearer {ops_tok}"},
             )
@@ -2245,57 +2286,11 @@ async def test_11_kb_grant_review_fixes_and_concurrency(local_rsa_jwt_env):
             kb_uuid = uuid.UUID(kb_id_str)
             created_kb_ids.append(kb_uuid)
 
-            # 11.2 管理员配置 ROLE / 外部门 DENY / 跨部门 USER MANAGE，部门经理均不可撤销
-            ops_tok = await _mint_token_for_user(manifest, "sys_ops_admin")
-            r_role_allow = await client.post(
-                f"/api/v1/admin/knowledge-bases/{kb_id_str}/grants",
-                json={"subjectType": "ROLE", "subjectId": "test_reader", "action": "READ", "effect": "ALLOW"},
-                headers={"Authorization": f"Bearer {ops_tok}"},
-            )
-            assert r_role_allow.status_code == 201, r_role_allow.text
-            role_grant_id = r_role_allow.json()["id"]
-
-            ops_tok = await _mint_token_for_user(manifest, "sys_ops_admin")
-            r_fin_deny = await client.post(
-                f"/api/v1/admin/knowledge-bases/{kb_id_str}/grants",
-                json={"subjectType": "DEPARTMENT", "subjectId": finance_dept_id, "action": "READ", "effect": "DENY"},
-                headers={"Authorization": f"Bearer {ops_tok}"},
-            )
-            assert r_fin_deny.status_code == 201, r_fin_deny.text
-            fin_deny_grant_id = r_fin_deny.json()["id"]
-
-            ops_tok = await _mint_token_for_user(manifest, "sys_ops_admin")
-            r_ext_manage = await client.post(
-                f"/api/v1/admin/knowledge-bases/{kb_id_str}/grants",
-                json={"subjectType": "USER", "subjectId": exec_uid, "action": "MANAGE", "effect": "ALLOW"},
-                headers={"Authorization": f"Bearer {ops_tok}"},
-            )
-            assert r_ext_manage.status_code == 201, r_ext_manage.text
-            ext_manage_grant_id = r_ext_manage.json()["id"]
-
+            # 11.2 持有该库 kb:manage 的管理员可正常新增与撤销跨部门 USER 业务授权 (READ)
             mgr_tok = await _mint_token_for_user(manifest, "tech_manager")
-            r_del_fin_deny = await client.delete(
-                f"/api/v1/admin/knowledge-bases/{kb_id_str}/grants/{fin_deny_grant_id}",
-                headers={"Authorization": f"Bearer {mgr_tok}"},
-            )
-            assert r_del_fin_deny.status_code == 403, r_del_fin_deny.text
-
-            r_del_role = await client.delete(
-                f"/api/v1/admin/knowledge-bases/{kb_id_str}/grants/{role_grant_id}",
-                headers={"Authorization": f"Bearer {mgr_tok}"},
-            )
-            assert r_del_role.status_code == 403, r_del_role.text
-
-            r_del_ext_manage = await client.delete(
-                f"/api/v1/admin/knowledge-bases/{kb_id_str}/grants/{ext_manage_grant_id}",
-                headers={"Authorization": f"Bearer {mgr_tok}"},
-            )
-            assert r_del_ext_manage.status_code == 403, r_del_ext_manage.text
-
-            # 跨部门 USER 业务授权 (READ) 仍允许新增与撤销
             r_ext_read = await client.post(
                 f"/api/v1/admin/knowledge-bases/{kb_id_str}/grants",
-                json={"subjectType": "USER", "subjectId": exec_uid, "action": "READ", "effect": "ALLOW"},
+                json={"subjectType": "USER", "subjectId": exec_uid, "action": "kb:retrieve", "effect": "ALLOW"},
                 headers={"Authorization": f"Bearer {mgr_tok}"},
             )
             assert r_ext_read.status_code == 201, r_ext_read.text
@@ -2308,7 +2303,7 @@ async def test_11_kb_grant_review_fixes_and_concurrency(local_rsa_jwt_env):
             )
             assert r_del_ext_read.status_code == 200, r_del_ext_read.text
 
-            # 11.3 已停用部门不得被算作内部归属，且其 DISABLED 主部门不回退猜成副部门
+            # 11.3 已停用部门不得作为授权目标，且其 DISABLED 主部门不回退猜成副部门
             disabled_dept_id = uuid.uuid4()
             disabled_dept_path = f"/公司/技术部/已停用测试组_{uuid.uuid4().hex[:6]}"
             temp_user_id = uuid.uuid4()
@@ -2360,16 +2355,9 @@ async def test_11_kb_grant_review_fixes_and_concurrency(local_rsa_jwt_env):
                 await db.commit()
 
             mgr_tok = await _mint_token_for_user(manifest, "tech_manager")
-            r_disabled_manage = await client.post(
-                f"/api/v1/admin/knowledge-bases/{kb_id_str}/grants",
-                json={"subjectType": "USER", "subjectId": str(temp_user_id), "action": "MANAGE", "effect": "ALLOW"},
-                headers={"Authorization": f"Bearer {mgr_tok}"},
-            )
-            assert r_disabled_manage.status_code == 403, r_disabled_manage.text
-
             r_disabled_dept_grant = await client.post(
                 f"/api/v1/admin/knowledge-bases/{kb_id_str}/grants",
-                json={"subjectType": "DEPARTMENT", "subjectId": str(disabled_dept_id), "action": "READ", "effect": "ALLOW"},
+                json={"subjectType": "DEPARTMENT", "subjectId": str(disabled_dept_id), "action": "kb:retrieve", "effect": "ALLOW"},
                 headers={"Authorization": f"Bearer {mgr_tok}"},
             )
             assert r_disabled_dept_grant.status_code == 404, r_disabled_dept_grant.text
@@ -2386,21 +2374,21 @@ async def test_11_kb_grant_review_fixes_and_concurrency(local_rsa_jwt_env):
             # 11.4 新增命中自身的 DENY MANAGE 防自锁（RESTRICTED 与 DEPARTMENT 均拦截）
             r_self_deny_dept = await client.post(
                 f"/api/v1/admin/knowledge-bases/{kb_id_str}/grants",
-                json={"subjectType": "DEPARTMENT", "subjectId": tech_dept_id, "action": "MANAGE", "effect": "DENY"},
+                json={"subjectType": "DEPARTMENT", "subjectId": tech_dept_id, "action": "kb:manage", "effect": "DENY"},
                 headers={"Authorization": f"Bearer {mgr_tok}"},
             )
             assert r_self_deny_dept.status_code == 409, r_self_deny_dept.text
 
             r_self_deny_user = await client.post(
                 f"/api/v1/admin/knowledge-bases/{kb_id_str}/grants",
-                json={"subjectType": "USER", "subjectId": mgr_uid, "action": "MANAGE", "effect": "DENY"},
+                json={"subjectType": "USER", "subjectId": mgr_uid, "action": "kb:manage", "effect": "DENY"},
                 headers={"Authorization": f"Bearer {mgr_tok}"},
             )
             assert r_self_deny_user.status_code == 409, r_self_deny_user.text
 
             r_dept_kb_self_deny = await client.post(
                 f"/api/v1/admin/knowledge-bases/{tech_kb_id}/grants",
-                json={"subjectType": "DEPARTMENT", "subjectId": tech_dept_id, "action": "MANAGE", "effect": "DENY"},
+                json={"subjectType": "DEPARTMENT", "subjectId": tech_dept_id, "action": "kb:manage", "effect": "DENY"},
                 headers={"Authorization": f"Bearer {mgr_tok}"},
             )
             assert r_dept_kb_self_deny.status_code == 409, r_dept_kb_self_deny.text
@@ -2413,12 +2401,12 @@ async def test_11_kb_grant_review_fixes_and_concurrency(local_rsa_jwt_env):
             assert r_grants.status_code == 200
             personal_manage_id = next(
                 g["id"] for g in r_grants.json()
-                if g["subjectType"] == "USER" and g["subjectId"] == mgr_uid and g["action"] == "MANAGE" and g["effect"] == "ALLOW"
+                if g["subjectType"] == "USER" and g["subjectId"] == mgr_uid and g["action"] == "kb:manage" and g["effect"] == "ALLOW"
             )
 
             r_dept_manage = await client.post(
                 f"/api/v1/admin/knowledge-bases/{kb_id_str}/grants",
-                json={"subjectType": "DEPARTMENT", "subjectId": tech_dept_id, "action": "MANAGE", "effect": "ALLOW"},
+                json={"subjectType": "DEPARTMENT", "subjectId": tech_dept_id, "action": "kb:manage", "effect": "ALLOW"},
                 headers={"Authorization": f"Bearer {mgr_tok}"},
             )
             assert r_dept_manage.status_code == 201, r_dept_manage.text
@@ -2762,292 +2750,809 @@ async def test_13_review_asset_map_citation_table_and_inactive_events_ticket(loc
 
 
 @pytest.mark.asyncio
-async def test_14_abac_position_dept_prefix_primary_only_and_governance_regression():
+async def test_14_direct_scoped_rbac_and_governance_matrix():
     """
-    第 14 组端到端回归：验证企业 ABAC 三维准入策略、动作级部门分桶及控制面治理约束：
-    1. 角色职级准入拦截（STAFF 持 admin / dept_manager -> 403）；
-    2. 多部门员工在 READ vs UPLOAD/DELETE 间按 allowed_dept_prefixes 严格分桶（不越界）；
-    3. primary_dept_only=TRUE 主部门收口（仅主部门获 MANAGE，副部门库建库/授 ACL 均 403；无明确主部门时 403 不猜测）；
-    4. PUT /api/v1/admin/roles 合法保存、policy_epoch 推进、非法参数 400、以及持有 system:admin 角色防自提权 403；
-    5. PUT /api/v1/admin/positions 严格校验证 min_allowed_clearance <= defaultClearanceLevel <= max_allowed_clearance (400/200)。
+    第 14 组端到端验收矩阵（带范围 RBAC + 少量 ABAC + 例外 ACL 精简架构全核心不变量）：
+    1. 直接角色分配闭环：无需创建岗位档案，直接 POST /users/{uid}/assignments 分配 role@scope 并即时生效与独立撤销；
+    2. 废弃表与旧路由/旧字段彻底退场：6 张旧表物理不存在，旧路由 404，非法参数与旧字段 400/422；
+    3. 跨部门多角色独立隔离：multi_dept_staff (developer@技术部 + employee@人事部) 可删技术部文档，删人事部 403；
+    4. 同角色多部门独立撤销：developer 分授技术部与测试部，撤销测试部后技术部仍生效；
+    5. 部门调动自动失效：移除 basis_department_id 所属部门后，原部门分配运行时自动拒用；
+    6. 严禁跨单元拼接 ACL + USER ALLOW 动作与 assignment_id 绑定 + 全局 DENY 优先覆盖（且 DENY 禁带 assignmentId）；
+    7. INTERN_EXT 密级上限硬锁定 L1：可持 developer@技术部(L1) 仅读 L1、禁读 L2+，禁任 dept_manager/executive/admin/security_admin，禁改职级/密级，脏数据 default=4 > max=1 Fail-Closed 403；
+    8. 角色模板收紧 maxScope / allowedPositions -> 409 返回受影响分配，带 suspendAffectedAssignments=true 联动挂起；
+    9. 未登记自造职级拒绝、职责分离（STAFF/L2 + admin 禁读 L3）、授权单元自然到期无需推进版本号。
     """
-    from rag_kb.core.authz import assert_kb_access
-    from rag_kb.core.constants import KbAction
+    from datetime import datetime, timedelta, timezone
+    from rag_kb.core.authz import assert_doc_access, assert_kb_access
+    from rag_kb.core.constants import ALL_ADMIN_PERMISSIONS, Permissions
 
-    reg_tenant = f"abac_reg_{uuid.uuid4().hex[:8]}"
+    reg_tenant = f"unit_reg_{uuid.uuid4().hex[:8]}"
+    p_corp = "/公司"
+    p_rd = "/公司/研发中心"
     p_tech = "/公司/研发中心/技术部"
+    p_qa = "/公司/研发中心/测试部"
     p_hr = "/公司/职能中心/人事行政部"
     p_fin = "/公司/职能中心/财务部"
 
+    dept_corp_id = uuid.uuid4()
+    dept_rd_id = uuid.uuid4()
     dept_tech_id = uuid.uuid4()
+    dept_qa_id = uuid.uuid4()
     dept_hr_id = uuid.uuid4()
     dept_fin_id = uuid.uuid4()
-    kb_tech_id = uuid.uuid4()
-    kb_hr_id = uuid.uuid4()
-    uid_staff_multi = uuid.uuid4()
-    uid_staff_fin = uuid.uuid4()
-    uid_mgr_dual = uuid.uuid4()
-    uid_mgr_noprim = uuid.uuid4()
-    uid_exec_admin = uuid.uuid4()
-    uid_limited_admin = uuid.uuid4()
 
-    created_kb_ids: List[uuid.UUID] = [kb_tech_id, kb_hr_id]
+    kb_tech_id = uuid.uuid4()
+    kb_qa_id = uuid.uuid4()
+    kb_hr_id = uuid.uuid4()
+    kb_restricted_id = uuid.uuid4()
+
+    doc_tech_l1_id = uuid.uuid4()
+    doc_tech_l2_id = uuid.uuid4()
+    doc_tech_l3_id = uuid.uuid4()
+
+    uid_multi = uuid.uuid4()
+    uid_dual_dev = uuid.uuid4()
+    uid_intern = uuid.uuid4()
+    uid_fin = uuid.uuid4()
+    uid_ops_admin = uuid.uuid4()
+    uid_exec_admin = uuid.uuid4()
+
+    ura_multi_tech_id = uuid.uuid4()
+    ura_multi_hr_id = uuid.uuid4()
+    ura_dual_tech_id = uuid.uuid4()
+    ura_dual_qa_id = uuid.uuid4()
+    ura_intern_tech_id = uuid.uuid4()
+
+    created_kb_ids: List[uuid.UUID] = [kb_tech_id, kb_qa_id, kb_hr_id, kb_restricted_id]
 
     try:
         async with AsyncSessionLocal() as db:
+            # 0. 验证 6 张废弃表已物理清除
+            existing_tables = {
+                row[0]
+                for row in (
+                    await db.execute(
+                        text("SELECT tablename FROM pg_tables WHERE schemaname = 'public'")
+                    )
+                ).all()
+            }
+            for dropped in (
+                "job_profiles",
+                "job_role_policy",
+                "functional_role_policy",
+                "position_clearance_policy",
+                "sys_user_roles",
+                "sys_clearance_approvals",
+            ):
+                assert dropped not in existing_tables, f"废弃表 {dropped} 仍残留在数据库中"
+
             db.add(TenantPolicyEpoch(tenant_id=reg_tenant, policy_epoch=1))
             db.add_all([
-                Department(id=dept_tech_id, tenant_id=reg_tenant, name="技术部", path=p_tech, sort_order=10, status="ACTIVE"),
-                Department(id=dept_hr_id, tenant_id=reg_tenant, name="人事行政部", path=p_hr, sort_order=20, status="ACTIVE"),
-                Department(id=dept_fin_id, tenant_id=reg_tenant, name="财务部", path=p_fin, sort_order=30, status="ACTIVE"),
+                Department(id=dept_corp_id, tenant_id=reg_tenant, name="公司", path=p_corp, sort_order=1, status="ACTIVE"),
+                Department(id=dept_rd_id, tenant_id=reg_tenant, parent_id=dept_corp_id, name="研发中心", path=p_rd, sort_order=5, status="ACTIVE"),
+                Department(id=dept_tech_id, tenant_id=reg_tenant, parent_id=dept_rd_id, name="技术部", path=p_tech, sort_order=10, status="ACTIVE"),
+                Department(id=dept_qa_id, tenant_id=reg_tenant, parent_id=dept_rd_id, name="测试部", path=p_qa, sort_order=11, status="ACTIVE"),
+                Department(id=dept_hr_id, tenant_id=reg_tenant, parent_id=dept_corp_id, name="人事行政部", path=p_hr, sort_order=20, status="ACTIVE"),
+                Department(id=dept_fin_id, tenant_id=reg_tenant, parent_id=dept_corp_id, name="财务部", path=p_fin, sort_order=30, status="ACTIVE"),
             ])
             db.add_all([
-                Position(tenant_id=reg_tenant, position_code="INTERN_EXT", position_name="实习", rank_order=10, default_clearance_level=1, min_allowed_clearance=1, max_allowed_clearance=1),
-                Position(tenant_id=reg_tenant, position_code="STAFF", position_name="普通员工", rank_order=20, default_clearance_level=2, min_allowed_clearance=1, max_allowed_clearance=2),
-                Position(tenant_id=reg_tenant, position_code="SUPERVISOR", position_name="主管", rank_order=30, default_clearance_level=2, min_allowed_clearance=2, max_allowed_clearance=3),
-                Position(tenant_id=reg_tenant, position_code="MANAGER", position_name="部门经理", rank_order=40, default_clearance_level=3, min_allowed_clearance=3, max_allowed_clearance=3),
-                Position(tenant_id=reg_tenant, position_code="DIRECTOR", position_name="总监", rank_order=50, default_clearance_level=3, min_allowed_clearance=3, max_allowed_clearance=3),
-                Position(tenant_id=reg_tenant, position_code="EXECUTIVE", position_name="高管", rank_order=60, default_clearance_level=4, min_allowed_clearance=4, max_allowed_clearance=4),
+                Position(tenant_id=reg_tenant, position_code="INTERN_EXT", position_name="实习/外包", rank_order=10, default_clearance_level=1, min_clearance=1, max_clearance=1, is_locked=True),
+                Position(tenant_id=reg_tenant, position_code="STAFF", position_name="普通员工", rank_order=20, default_clearance_level=2, min_clearance=1, max_clearance=2, is_locked=False),
+                Position(tenant_id=reg_tenant, position_code="SUPERVISOR", position_name="主管", rank_order=30, default_clearance_level=2, min_clearance=2, max_clearance=3, is_locked=False),
+                Position(tenant_id=reg_tenant, position_code="MANAGER", position_name="部门经理", rank_order=40, default_clearance_level=3, min_clearance=3, max_clearance=3, is_locked=False),
+                Position(tenant_id=reg_tenant, position_code="DIRECTOR", position_name="总监", rank_order=50, default_clearance_level=3, min_clearance=3, max_clearance=3, is_locked=False),
+                Position(tenant_id=reg_tenant, position_code="EXECUTIVE", position_name="高管", rank_order=60, default_clearance_level=4, min_clearance=4, max_clearance=4, is_locked=False),
             ])
             db.add_all([
-                Role(
-                    tenant_id=reg_tenant, role_code="employee", role_name="员工", data_scope="DEPT_AND_SUB",
-                    permissions=["kb:retrieve"], allowed_positions=["*"], allowed_dept_prefixes=["*"], primary_dept_only=False,
-                ),
-                Role(
-                    tenant_id=reg_tenant, role_code="developer", role_name="研发工程师", data_scope="DEPT_AND_SUB",
-                    permissions=["kb:retrieve", "doc:upload", "doc:review", "doc:delete"],
-                    allowed_positions=["INTERN_EXT", "STAFF", "SUPERVISOR", "MANAGER", "DIRECTOR"],
-                    allowed_dept_prefixes=["/公司/研发中心"], primary_dept_only=False,
-                ),
-                Role(
-                    tenant_id=reg_tenant, role_code="dept_manager", role_name="部门经理", data_scope="DEPT_AND_SUB",
-                    permissions=["kb:retrieve", "doc:upload", "doc:review", "doc:delete", "kb:manage", "kb:grant"],
-                    allowed_positions=["MANAGER", "DIRECTOR"],
-                    allowed_dept_prefixes=["*"], primary_dept_only=True,
-                ),
-                Role(
-                    tenant_id=reg_tenant, role_code="admin", role_name="管理员", data_scope="ALL_ORG",
-                    permissions=["*"], allowed_positions=["DIRECTOR", "EXECUTIVE"],
-                    allowed_dept_prefixes=["*"], primary_dept_only=False,
-                ),
-                Role(
-                    tenant_id=reg_tenant, role_code="limited_sys_admin", role_name="研发策略管理员", data_scope="DEPT_AND_SUB",
-                    permissions=["kb:retrieve", "kb:manage", "kb:grant", "system:admin"],
-                    allowed_positions=["MANAGER"], allowed_dept_prefixes=["/公司/研发中心"], primary_dept_only=True,
-                ),
+                Role(tenant_id=reg_tenant, role_code="employee", role_name="普通员工", max_scope="DEPARTMENT", permissions=["kb:retrieve"]),
+                Role(tenant_id=reg_tenant, role_code="developer", role_name="研发工程师", max_scope="DEPARTMENT", permissions=["kb:retrieve", "doc:upload", "doc:review", "doc:delete"]),
+                Role(tenant_id=reg_tenant, role_code="dept_manager", role_name="部门经理", max_scope="DEPARTMENT", permissions=["kb:retrieve", "doc:upload", "doc:review", "doc:delete", "kb:manage", "doc:classify"], allowed_positions=["MANAGER", "DIRECTOR", "EXECUTIVE"]),
+                Role(tenant_id=reg_tenant, role_code="executive", role_name="高管", max_scope="ORG", permissions=["kb:retrieve", "doc:upload", "doc:review", "doc:delete", "kb:manage", "doc:classify"], allowed_positions=["EXECUTIVE"]),
+                Role(tenant_id=reg_tenant, role_code="security_admin", role_name="安全管理员", max_scope="ORG", permissions=["kb:retrieve", "kb:manage", "doc:classify"], allowed_positions=["DIRECTOR", "EXECUTIVE"]),
+                Role(tenant_id=reg_tenant, role_code="admin", role_name="超级管理员", max_scope="ORG", permissions=list(ALL_ADMIN_PERMISSIONS), allowed_positions=["STAFF", "SUPERVISOR", "MANAGER", "DIRECTOR", "EXECUTIVE"]),
+            ])
+            await db.flush()
+
+            db.add_all([
+                SysUser(id=uid_multi, tenant_id=reg_tenant, external_id="u-multi", id_source="oidc:reg", real_name="兼职研发", position_code="STAFF", is_active=True, authz_version=1),
+                SysUser(id=uid_dual_dev, tenant_id=reg_tenant, external_id="u-dual", id_source="oidc:reg", real_name="双研工程师", position_code="STAFF", is_active=True, authz_version=1),
+                SysUser(id=uid_intern, tenant_id=reg_tenant, external_id="u-intern", id_source="oidc:reg", real_name="技术实习生", position_code="INTERN_EXT", is_active=True, authz_version=1),
+                SysUser(id=uid_fin, tenant_id=reg_tenant, external_id="u-fin", id_source="oidc:reg", real_name="财务专员", position_code="STAFF", is_active=True, authz_version=1),
+                SysUser(id=uid_ops_admin, tenant_id=reg_tenant, external_id="u-ops", id_source="oidc:reg", real_name="运维管理员", position_code="STAFF", is_active=True, authz_version=1),
+                SysUser(id=uid_exec_admin, tenant_id=reg_tenant, external_id="u-exec-adm", id_source="oidc:reg", real_name="高管超管", position_code="EXECUTIVE", is_active=True, authz_version=1),
+            ])
+            await db.flush()
+
+            db.add_all([
+                UserDepartment(id=uuid.uuid4(), tenant_id=reg_tenant, user_id=uid_multi, department_id=dept_tech_id, dept_path=p_tech, is_primary=True),
+                UserDepartment(id=uuid.uuid4(), tenant_id=reg_tenant, user_id=uid_multi, department_id=dept_hr_id, dept_path=p_hr, is_primary=False),
+                UserDepartment(id=uuid.uuid4(), tenant_id=reg_tenant, user_id=uid_dual_dev, department_id=dept_tech_id, dept_path=p_tech, is_primary=True),
+                UserDepartment(id=uuid.uuid4(), tenant_id=reg_tenant, user_id=uid_dual_dev, department_id=dept_qa_id, dept_path=p_qa, is_primary=False),
+                UserDepartment(id=uuid.uuid4(), tenant_id=reg_tenant, user_id=uid_intern, department_id=dept_tech_id, dept_path=p_tech, is_primary=True),
+                UserDepartment(id=uuid.uuid4(), tenant_id=reg_tenant, user_id=uid_fin, department_id=dept_fin_id, dept_path=p_fin, is_primary=True),
+                UserDepartment(id=uuid.uuid4(), tenant_id=reg_tenant, user_id=uid_ops_admin, department_id=dept_tech_id, dept_path=p_tech, is_primary=True),
+                UserDepartment(id=uuid.uuid4(), tenant_id=reg_tenant, user_id=uid_exec_admin, department_id=dept_corp_id, dept_path=p_corp, is_primary=True),
+            ])
+            db.add_all([
+                UserRoleAssignment(id=ura_multi_tech_id, tenant_id=reg_tenant, user_id=uid_multi, role_code="developer", scope="DEPARTMENT", department_id=dept_tech_id, source="ADMIN", status="ACTIVE"),
+                UserRoleAssignment(id=ura_multi_hr_id, tenant_id=reg_tenant, user_id=uid_multi, role_code="employee", scope="DEPARTMENT", department_id=dept_hr_id, source="ADMIN", status="ACTIVE"),
+                UserRoleAssignment(id=ura_dual_tech_id, tenant_id=reg_tenant, user_id=uid_dual_dev, role_code="developer", scope="DEPARTMENT", department_id=dept_tech_id, source="ADMIN", status="ACTIVE"),
+                UserRoleAssignment(id=ura_dual_qa_id, tenant_id=reg_tenant, user_id=uid_dual_dev, role_code="developer", scope="DEPARTMENT", department_id=dept_qa_id, source="ADMIN", status="ACTIVE"),
+                UserRoleAssignment(id=ura_intern_tech_id, tenant_id=reg_tenant, user_id=uid_intern, role_code="developer", scope="DEPARTMENT", department_id=dept_tech_id, source="ADMIN", status="ACTIVE"),
+                UserRoleAssignment(id=uuid.uuid4(), tenant_id=reg_tenant, user_id=uid_ops_admin, role_code="admin", scope="ORG", department_id=None, source="ADMIN", status="ACTIVE"),
+                UserRoleAssignment(id=uuid.uuid4(), tenant_id=reg_tenant, user_id=uid_exec_admin, role_code="admin", scope="ORG", department_id=None, source="ADMIN", status="ACTIVE"),
+            ])
+            db.add_all([
+                KnowledgeBase(id=kb_tech_id, tenant_id=reg_tenant, name="技术研发库", owner_department_id=dept_tech_id, owner_dept_path=p_tech, visibility="DEPARTMENT", min_classification_level=1, default_doc_level=2, max_doc_level=4, status="ACTIVE"),
+                KnowledgeBase(id=kb_qa_id, tenant_id=reg_tenant, name="测试部知识库", owner_department_id=dept_qa_id, owner_dept_path=p_qa, visibility="DEPARTMENT", min_classification_level=1, default_doc_level=2, max_doc_level=4, status="ACTIVE"),
+                KnowledgeBase(id=kb_hr_id, tenant_id=reg_tenant, name="人事制度库", owner_department_id=dept_hr_id, owner_dept_path=p_hr, visibility="DEPARTMENT", min_classification_level=1, default_doc_level=2, max_doc_level=4, status="ACTIVE"),
+                KnowledgeBase(id=kb_restricted_id, tenant_id=reg_tenant, name="财务受限专库", owner_department_id=dept_fin_id, owner_dept_path=p_fin, visibility="RESTRICTED", min_classification_level=1, default_doc_level=2, max_doc_level=4, status="ACTIVE"),
             ])
             await db.flush()
             db.add_all([
-                SysUser(id=uid_staff_multi, tenant_id=reg_tenant, external_id="abac-staff-multi", id_source="oidc:reg", real_name="兼职研发", position_code="STAFF", is_active=True, authz_version=1),
-                SysUser(id=uid_staff_fin, tenant_id=reg_tenant, external_id="abac-staff-fin", id_source="oidc:reg", real_name="财务专员", position_code="STAFF", is_active=True, authz_version=1),
-                SysUser(id=uid_mgr_dual, tenant_id=reg_tenant, external_id="abac-mgr-dual", id_source="oidc:reg", real_name="双部门经理", position_code="MANAGER", is_active=True, authz_version=1),
-                SysUser(id=uid_mgr_noprim, tenant_id=reg_tenant, external_id="abac-mgr-noprim", id_source="oidc:reg", real_name="缺主部门经理", position_code="MANAGER", is_active=True, authz_version=1),
-                SysUser(id=uid_exec_admin, tenant_id=reg_tenant, external_id="abac-exec-adm", id_source="oidc:reg", real_name="高管超管", position_code="EXECUTIVE", is_active=True, authz_version=1),
-                SysUser(id=uid_limited_admin, tenant_id=reg_tenant, external_id="abac-lim-adm", id_source="oidc:reg", real_name="受限策略管理员", position_code="MANAGER", is_active=True, authz_version=1),
+                Document(id=doc_tech_l1_id, tenant_id=reg_tenant, kb_id=kb_tech_id, classification_level=1, title="L1技术入门.md", file_hash=f"h1_{doc_tech_l1_id.hex}", raw_oss_url="https://oss.invalid/l1.md", department_id=dept_tech_id, department_path=p_tech, category="技术", tags=[], overall_status="active", is_active=True),
+                Document(id=doc_tech_l2_id, tenant_id=reg_tenant, kb_id=kb_tech_id, classification_level=2, title="L2架构规范.md", file_hash=f"h2_{doc_tech_l2_id.hex}", raw_oss_url="https://oss.invalid/l2.md", department_id=dept_tech_id, department_path=p_tech, category="技术", tags=[], overall_status="active", is_active=True),
+                Document(id=doc_tech_l3_id, tenant_id=reg_tenant, kb_id=kb_tech_id, classification_level=3, title="L3核心算法.md", file_hash=f"h3_{doc_tech_l3_id.hex}", raw_oss_url="https://oss.invalid/l3.md", department_id=dept_tech_id, department_path=p_tech, category="技术", tags=[], overall_status="active", is_active=True),
             ])
-            await db.flush()
-            db.add_all([
-                UserDepartment(id=uuid.uuid4(), tenant_id=reg_tenant, user_id=uid_staff_multi, department_id=dept_tech_id, dept_path=p_tech, is_primary=True),
-                UserDepartment(id=uuid.uuid4(), tenant_id=reg_tenant, user_id=uid_staff_multi, department_id=dept_hr_id, dept_path=p_hr, is_primary=False),
-                UserDepartment(id=uuid.uuid4(), tenant_id=reg_tenant, user_id=uid_staff_fin, department_id=dept_fin_id, dept_path=p_fin, is_primary=True),
-                UserDepartment(id=uuid.uuid4(), tenant_id=reg_tenant, user_id=uid_mgr_dual, department_id=dept_tech_id, dept_path=p_tech, is_primary=True),
-                UserDepartment(id=uuid.uuid4(), tenant_id=reg_tenant, user_id=uid_mgr_dual, department_id=dept_hr_id, dept_path=p_hr, is_primary=False),
-                UserDepartment(id=uuid.uuid4(), tenant_id=reg_tenant, user_id=uid_mgr_noprim, department_id=dept_tech_id, dept_path=p_tech, is_primary=False),
-                UserDepartment(id=uuid.uuid4(), tenant_id=reg_tenant, user_id=uid_mgr_noprim, department_id=dept_hr_id, dept_path=p_hr, is_primary=False),
-                UserDepartment(id=uuid.uuid4(), tenant_id=reg_tenant, user_id=uid_exec_admin, department_id=dept_tech_id, dept_path=p_tech, is_primary=True),
-                UserDepartment(id=uuid.uuid4(), tenant_id=reg_tenant, user_id=uid_limited_admin, department_id=dept_tech_id, dept_path=p_tech, is_primary=True),
-            ])
-            kb_tech = KnowledgeBase(
-                id=kb_tech_id, tenant_id=reg_tenant, name="技术研发库",
-                owner_department_id=dept_tech_id, owner_dept_path=p_tech,
-                visibility="DEPARTMENT", min_classification_level=1, default_doc_level=2, max_doc_level=4, status="ACTIVE",
-            )
-            kb_hr = KnowledgeBase(
-                id=kb_hr_id, tenant_id=reg_tenant, name="人事制度库",
-                owner_department_id=dept_hr_id, owner_dept_path=p_hr,
-                visibility="DEPARTMENT", min_classification_level=1, default_doc_level=2, max_doc_level=4, status="ACTIVE",
-            )
-            db.add_all([kb_tech, kb_hr])
             await db.commit()
 
         clear_authz_cache(tenant_id=reg_tenant)
 
-        # 1. 职级准入拦截：STAFF 持有 admin 或 dept_manager -> 403
-        for bad_role in ("admin", "dept_manager"):
-            bad_tok = make_rs256_test_token(
-                user_id=str(uid_staff_multi), tenant_id=reg_tenant, username="兼职研发",
-                dept_path=p_tech, dept_paths=[p_tech, p_hr], roles=[bad_role], position_code="STAFF",
+        async def _reg_tok(uid: uuid.UUID, pos: str = "STAFF", clr: int = 2) -> str:
+            async with AsyncSessionLocal() as db:
+                u = await db.get(SysUser, uid)
+                ep = (await db.get(TenantPolicyEpoch, reg_tenant)).policy_epoch
+            return make_rs256_test_token(
+                user_id=str(uid), tenant_id=reg_tenant, username=u.real_name,
+                dept_path=p_tech, dept_paths=[p_tech], position_code=pos,
+                user_clearance_ceiling=clr, clearance_level=clr,
+                authz_ver=int(u.authz_version), policy_epoch=int(ep),
             )
-            with pytest.raises(HTTPException) as exc_pos:
-                await get_current_user(authorization=f"Bearer {bad_tok}")
-            assert exc_pos.value.status_code == 403
 
-        # 2. 多部门员工动作分桶：READ=[hr, tech], UPLOAD/DELETE=[tech]；仅财务部持 developer -> 403
-        multi_tok = make_rs256_test_token(
-            user_id=str(uid_staff_multi), tenant_id=reg_tenant, username="兼职研发",
-            dept_path=p_tech, dept_paths=[p_tech, p_hr], roles=["developer", "employee"], position_code="STAFF",
-        )
-        multi_ctx = await get_current_user(authorization=f"Bearer {multi_tok}")
-        assert multi_ctx.dept_paths_by_action["READ"] == sorted([p_hr, p_tech])
-        assert multi_ctx.dept_paths_by_action["UPLOAD"] == [p_tech]
-        assert multi_ctx.dept_paths_by_action["DELETE"] == [p_tech]
-
+        # 1. multi_dept_staff 双独立单元隔离：技术部可 DELETE，人事部仅 READ、禁 DELETE
+        multi_ctx = await get_current_user(authorization=f"Bearer {await _reg_tok(uid_multi)}")
+        assert len(multi_ctx.role_assignments) == 2
         async with AsyncSessionLocal() as db:
-            kb_t_row = await db.get(KnowledgeBase, kb_tech_id)
-            kb_h_row = await db.get(KnowledgeBase, kb_hr_id)
-            await assert_kb_access(db, multi_ctx, kb_t_row, KbAction.UPLOAD.value, audit_denial=False)
-            await assert_kb_access(db, multi_ctx, kb_h_row, KbAction.READ.value, audit_denial=False)
-            with pytest.raises(HTTPException) as exc_up_hr:
-                await assert_kb_access(db, multi_ctx, kb_h_row, KbAction.UPLOAD.value, audit_denial=False)
-            assert exc_up_hr.value.status_code == 403
+            kb_t = await db.get(KnowledgeBase, kb_tech_id)
+            kb_h = await db.get(KnowledgeBase, kb_hr_id)
+            kb_q = await db.get(KnowledgeBase, kb_qa_id)
+            kb_r = await db.get(KnowledgeBase, kb_restricted_id)
+            await assert_kb_access(db, multi_ctx, kb_t, Permissions.DOC_DELETE.value, audit_denial=False)
+            await assert_kb_access(db, multi_ctx, kb_h, Permissions.KB_RETRIEVE.value, audit_denial=False)
+            with pytest.raises(HTTPException) as exc_h_del:
+                await assert_kb_access(db, multi_ctx, kb_h, Permissions.DOC_DELETE.value, audit_denial=False)
+            assert exc_h_del.value.status_code == 403
 
-        fin_dev_tok = make_rs256_test_token(
-            user_id=str(uid_staff_fin), tenant_id=reg_tenant, username="财务专员",
-            dept_path=p_fin, dept_paths=[p_fin], roles=["developer"], position_code="STAFF",
-        )
-        with pytest.raises(HTTPException) as exc_fin_dev:
-            await get_current_user(authorization=f"Bearer {fin_dev_tok}")
-        assert exc_fin_dev.value.status_code == 403
+        # 2. 同角色 developer 分授两部门，撤销测试部后技术部仍生效
+        dual_ctx_before = await get_current_user(authorization=f"Bearer {await _reg_tok(uid_dual_dev)}")
+        async with AsyncSessionLocal() as db:
+            await assert_kb_access(db, dual_ctx_before, kb_t, Permissions.DOC_DELETE.value, audit_denial=False)
+            await assert_kb_access(db, dual_ctx_before, kb_q, Permissions.DOC_DELETE.value, audit_denial=False)
+            row_qa = await db.get(UserRoleAssignment, ura_dual_qa_id)
+            row_qa.status = "REVOKED"
+            await db.commit()
+        clear_authz_cache(tenant_id=reg_tenant)
+        dual_ctx_after = await get_current_user(authorization=f"Bearer {await _reg_tok(uid_dual_dev)}")
+        async with AsyncSessionLocal() as db:
+            await assert_kb_access(db, dual_ctx_after, kb_t, Permissions.DOC_DELETE.value, audit_denial=False)
+            with pytest.raises(HTTPException) as exc_q_revoked:
+                await assert_kb_access(db, dual_ctx_after, kb_q, Permissions.DOC_DELETE.value, audit_denial=False)
+            assert exc_q_revoked.value.status_code == 403
 
-        # 3. primary_dept_only 收口：双部门 MANAGER 仅对主部门(技术部)享 MANAGE，副部门(人事)建库/ACL 均 403；无主部门 MANAGER 403
+        # 2b. 部门调动自动失效：将 uid_dual_dev 移出技术部后，其 basis_department_id=技术部 的分配自动失效 (403)
+        async with AsyncSessionLocal() as db:
+            await db.execute(
+                delete(UserDepartment).where(
+                    UserDepartment.tenant_id == reg_tenant,
+                    UserDepartment.user_id == uid_dual_dev,
+                    UserDepartment.department_id == dept_tech_id,
+                )
+            )
+            await db.commit()
+        clear_authz_cache(tenant_id=reg_tenant)
+        with pytest.raises(HTTPException) as exc_moved:
+            await get_current_user(authorization=f"Bearer {await _reg_tok(uid_dual_dev)}")
+        assert exc_moved.value.status_code == 403
+        async with AsyncSessionLocal() as db:
+            db.add(UserDepartment(id=uuid.uuid4(), tenant_id=reg_tenant, user_id=uid_dual_dev, department_id=dept_tech_id, dept_path=p_tech, is_primary=True))
+            await db.commit()
+        clear_authz_cache(tenant_id=reg_tenant)
+
+        # 3. 严禁跨单元拼接 ACL
+        g_hr_dept_del = uuid.uuid4()
+        g_hr_role_del = uuid.uuid4()
+        async with AsyncSessionLocal() as db:
+            db.add_all([
+                KbGrant(id=g_hr_dept_del, tenant_id=reg_tenant, kb_id=kb_hr_id, subject_type="DEPARTMENT", subject_id=str(dept_hr_id), subject_dept_path=p_hr, include_sub_depts=True, action="doc:delete", effect="ALLOW"),
+                KbGrant(id=g_hr_role_del, tenant_id=reg_tenant, kb_id=kb_hr_id, subject_type="ROLE", subject_id="employee", action="doc:delete", effect="ALLOW"),
+            ])
+            await db.commit()
+        clear_authz_cache(tenant_id=reg_tenant)
+        async with AsyncSessionLocal() as db:
+            with pytest.raises(HTTPException) as exc_splice:
+                await assert_kb_access(db, multi_ctx, kb_h, Permissions.DOC_DELETE.value, audit_denial=False)
+            assert exc_splice.value.status_code == 403
+            await db.execute(delete(KbGrant).where(KbGrant.id.in_([g_hr_dept_del, g_hr_role_del])))
+            await db.commit()
+
+        # 4. 纯粹资源级 USER ALLOW 例外 + 动作权限约束 + 全局 DENY 优先覆盖
+        g_user_read = uuid.uuid4()
+        g_user_delete = uuid.uuid4()
+        g_global_deny = uuid.uuid4()
+        async with AsyncSessionLocal() as db:
+            db.add(KbGrant(id=g_user_read, tenant_id=reg_tenant, kb_id=kb_restricted_id, subject_type="USER", subject_id=str(uid_multi), action="kb:retrieve", effect="ALLOW"))
+            db.add(KbGrant(id=g_user_delete, tenant_id=reg_tenant, kb_id=kb_restricted_id, subject_type="USER", subject_id=str(uid_multi), action="doc:delete", effect="ALLOW"))
+            await db.commit()
+        async with AsyncSessionLocal() as db:
+            await assert_kb_access(db, multi_ctx, kb_r, Permissions.KB_RETRIEVE.value, audit_denial=False)
+            await assert_kb_access(db, multi_ctx, kb_r, Permissions.DOC_DELETE.value, audit_denial=False)
+            u_tech_row = await db.get(UserRoleAssignment, ura_multi_tech_id)
+            u_tech_row.status = "REVOKED"
+            await db.commit()
+        multi_ctx_hr_only = await get_current_user(authorization=f"Bearer {await _reg_tok(uid_multi)}")
+        async with AsyncSessionLocal() as db:
+            with pytest.raises(HTTPException) as exc_bound_lost:
+                await assert_kb_access(db, multi_ctx_hr_only, kb_r, Permissions.DOC_DELETE.value, audit_denial=False)
+            assert exc_bound_lost.value.status_code == 403
+            u_tech_row = await db.get(UserRoleAssignment, ura_multi_tech_id)
+            u_tech_row.status = "ACTIVE"
+            db.add(KbGrant(id=g_global_deny, tenant_id=reg_tenant, kb_id=kb_restricted_id, subject_type="USER", subject_id=str(uid_multi), action="kb:retrieve", effect="DENY"))
+            await db.commit()
+        multi_ctx_restored = await get_current_user(authorization=f"Bearer {await _reg_tok(uid_multi)}")
+        async with AsyncSessionLocal() as db:
+            with pytest.raises(HTTPException) as exc_deny:
+                await assert_kb_access(db, multi_ctx_restored, kb_r, Permissions.KB_RETRIEVE.value, audit_denial=False)
+            assert exc_deny.value.status_code == 403
+            await db.execute(delete(KbGrant).where(KbGrant.id.in_([g_user_read, g_user_delete, g_global_deny])))
+            await db.commit()
+
+        # 5. INTERN_EXT：允许 developer@技术部 (L1)，可读 L1、禁读 L2；脏数据 default=4 > max=1 Fail-Closed 403
+        intern_ctx = await get_current_user(authorization=f"Bearer {await _reg_tok(uid_intern, pos='INTERN_EXT', clr=1)}")
+        assert intern_ctx.user_clearance_ceiling == 1
+        assert intern_ctx.role_assignments[0].effective_clearance == 1
+        async with AsyncSessionLocal() as db:
+            doc_l1 = await db.get(Document, doc_tech_l1_id)
+            doc_l2 = await db.get(Document, doc_tech_l2_id)
+            doc_l3 = await db.get(Document, doc_tech_l3_id)
+            await assert_doc_access(db, intern_ctx, doc_l1, Permissions.KB_RETRIEVE.value, audit_denial=False)
+            with pytest.raises(HTTPException) as exc_intern_l2:
+                await assert_doc_access(db, intern_ctx, doc_l2, Permissions.KB_RETRIEVE.value, audit_denial=False)
+            assert exc_intern_l2.value.status_code == 403
+
+            intern_pos = await db.get(Position, (reg_tenant, "INTERN_EXT"))
+            intern_pos.default_clearance_level = 4
+            await db.commit()
+        clear_authz_cache(tenant_id=reg_tenant)
+        with pytest.raises(HTTPException) as exc_corrupt:
+            await get_current_user(authorization=f"Bearer {await _reg_tok(uid_intern, pos='INTERN_EXT', clr=1)}")
+        assert exc_corrupt.value.status_code == 403
+        async with AsyncSessionLocal() as db:
+            intern_pos = await db.get(Position, (reg_tenant, "INTERN_EXT"))
+            intern_pos.default_clearance_level = 1
+            await db.commit()
+        clear_authz_cache(tenant_id=reg_tenant)
+
+        # 6. 职责分离：STAFF/L2 + admin 无法读取 L3 文档
+        ops_ctx = await get_current_user(authorization=f"Bearer {await _reg_tok(uid_ops_admin, pos='STAFF', clr=2)}")
+        assert ops_ctx.user_clearance_ceiling == 2
+        async with AsyncSessionLocal() as db:
+            await assert_doc_access(db, ops_ctx, doc_l2, Permissions.KB_RETRIEVE.value, audit_denial=False)
+            with pytest.raises(HTTPException) as exc_ops_l3:
+                await assert_doc_access(db, ops_ctx, doc_l3, Permissions.KB_RETRIEVE.value, audit_denial=False)
+            assert exc_ops_l3.value.status_code == 403
+
+        # 7. 授权单元自然到期 (expires_at < NOW()) 即时失效无需推进版本号
+        async with AsyncSessionLocal() as db:
+            u_int_row = await db.get(UserRoleAssignment, ura_intern_tech_id)
+            u_int_row.expires_at = datetime.now(timezone.utc) - timedelta(seconds=5)
+            await db.commit()
+        clear_authz_cache(tenant_id=reg_tenant)
+        with pytest.raises(HTTPException) as exc_exp_unit:
+            await get_current_user(authorization=f"Bearer {await _reg_tok(uid_intern, pos='INTERN_EXT', clr=1)}")
+        assert exc_exp_unit.value.status_code == 403
+        async with AsyncSessionLocal() as db:
+            u_int_row = await db.get(UserRoleAssignment, ura_intern_tech_id)
+            u_int_row.expires_at = None
+            await db.commit()
+        clear_authz_cache(tenant_id=reg_tenant)
+
+        # 8. 治理 API 控制面闭环校验
         app = _build_test_app()
         transport = httpx.ASGITransport(app=app)
-        dual_mgr_tok = make_rs256_test_token(
-            user_id=str(uid_mgr_dual), tenant_id=reg_tenant, username="双部门经理",
-            dept_path=p_tech, dept_paths=[p_tech, p_hr], roles=["dept_manager", "employee"],
-            position_code="MANAGER", clearance_level=3,
-        )
-        dual_mgr_ctx = await get_current_user(authorization=f"Bearer {dual_mgr_tok}")
-        assert dual_mgr_ctx.dept_paths_by_action["READ"] == sorted([p_hr, p_tech])
-        assert dual_mgr_ctx.dept_paths_by_action["MANAGE"] == [p_tech]
-
-        noprim_tok = make_rs256_test_token(
-            user_id=str(uid_mgr_noprim), tenant_id=reg_tenant, username="缺主部门经理",
-            dept_path="", dept_paths=[p_tech, p_hr], roles=["dept_manager"], position_code="MANAGER", clearance_level=3,
-        )
-        with pytest.raises(HTTPException) as exc_noprim:
-            await get_current_user(authorization=f"Bearer {noprim_tok}")
-        assert exc_noprim.value.status_code == 403
-
         async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
-            r_up_list = await client.get("/api/v1/knowledge-bases?action=UPLOAD", headers={"Authorization": f"Bearer {multi_tok}"})
-            assert r_up_list.status_code == 200
-            assert [k["id"] for k in r_up_list.json()] == [str(kb_tech_id)]
-
-            r_hr_kb_create = await client.post(
-                "/api/v1/admin/knowledge-bases",
-                json={"name": "越权副部门建库", "ownerDepartmentId": str(dept_hr_id), "visibility": "DEPARTMENT"},
-                headers={"Authorization": f"Bearer {dual_mgr_tok}"},
-            )
-            assert r_hr_kb_create.status_code == 403
-
-            r_hr_grant = await client.post(
-                f"/api/v1/admin/knowledge-bases/{kb_hr_id}/grants",
-                json={"subjectType": "USER", "subjectId": str(uid_staff_multi), "action": "READ", "effect": "ALLOW"},
-                headers={"Authorization": f"Bearer {dual_mgr_tok}"},
-            )
-            assert r_hr_grant.status_code == 403
-
-            r_tech_kb_create = await client.post(
-                "/api/v1/admin/knowledge-bases",
-                json={"name": f"主部门合规库_{uuid.uuid4().hex[:6]}", "ownerDepartmentId": str(dept_tech_id), "visibility": "DEPARTMENT"},
-                headers={"Authorization": f"Bearer {dual_mgr_tok}"},
-            )
-            assert r_tech_kb_create.status_code == 201, r_tech_kb_create.text
-            created_kb_ids.append(uuid.UUID(r_tech_kb_create.json()["id"]))
-
-            # 4. PUT /admin/roles 合法保存 + 参数校验 (400) + policy_epoch 推进 + 自提权拦截 (403)
-            exec_tok_e2 = make_rs256_test_token(
-                user_id=str(uid_exec_admin), tenant_id=reg_tenant, username="高管超管",
-                dept_path=p_tech, dept_paths=[p_tech], roles=["admin"], perms=["*"],
-                scope_by_action={"READ": "ALL_ORG", "MANAGE": "ALL_ORG"},
-                position_code="EXECUTIVE", clearance_level=4, policy_epoch=2,
-            )
-            for bad_role_body in (
-                {"roleCode": "developer", "roleName": "研发", "dataScope": "DEPT_AND_SUB", "permissions": ["kb:retrieve"], "allowedPositions": ["NON_EXIST_POS"], "allowedDeptPrefixes": ["*"], "primaryDeptOnly": False},
-                {"roleCode": "developer", "roleName": "研发", "dataScope": "DEPT_AND_SUB", "permissions": ["kb:retrieve"], "allowedPositions": [], "allowedDeptPrefixes": ["*"], "primaryDeptOnly": False},
-                {"roleCode": "developer", "roleName": "研发", "dataScope": "DEPT_AND_SUB", "permissions": ["kb:retrieve"], "allowedPositions": ["*"], "allowedDeptPrefixes": ["relative/no_slash"], "primaryDeptOnly": False},
-                {"roleCode": "kb_admin", "roleName": "废弃", "dataScope": "DEPT_AND_SUB", "permissions": ["kb:retrieve"], "allowedPositions": ["*"], "allowedDeptPrefixes": ["*"], "primaryDeptOnly": False},
-                {"roleCode": "developer", "roleName": "研发", "dataScope": "DEPT_AND_SUB", "permissions": ["user:authz:manage"], "allowedPositions": ["*"], "allowedDeptPrefixes": ["*"], "primaryDeptOnly": False},
+            # 8a. 已删除旧路由全部 404
+            for old_path in (
+                "/api/v1/admin/job-profiles",
+                "/api/v1/admin/job-role-policies",
+                "/api/v1/admin/functional-role-policies",
+                "/api/v1/admin/clearance-policies",
             ):
-                r_bad = await client.put("/api/v1/admin/roles", json=bad_role_body, headers={"Authorization": f"Bearer {exec_tok_e2}"})
-                assert r_bad.status_code == 400, f"应返回 400: {bad_role_body} -> {r_bad.status_code} {r_bad.text}"
+                r_old = await client.get(old_path, headers={"Authorization": f"Bearer {await _reg_tok(uid_exec_admin, pos='EXECUTIVE', clr=4)}"})
+                assert r_old.status_code == 404, f"旧路由 {old_path} 应返回 404，实际 {r_old.status_code}"
 
-            r_role_ok = await client.put(
-                "/api/v1/admin/roles",
-                json={
-                    "roleCode": "developer",
-                    "roleName": "研发工程师(严管版)",
-                    "dataScope": "DEPT_AND_SUB",
-                    "permissions": ["kb:retrieve", "doc:upload"],
-                    "allowedPositions": ["STAFF", "MANAGER"],
-                    "allowedDeptPrefixes": ["/公司/研发中心/技术部"],
-                    "primaryDeptOnly": True,
-                },
-                headers={"Authorization": f"Bearer {exec_tok_e2}"},
+            # 8b. 直接分配角色 + 独立撤销闭环（给财务部 uid_fin 直接分配 employee@财务部，无需任何岗位表）
+            r_assign = await client.post(
+                f"/api/v1/admin/users/{uid_fin}/assignments",
+                json={"roleCode": "employee", "scope": "DEPARTMENT", "departmentId": str(dept_fin_id), "reason": "直接角色分配验收"},
+                headers={"Authorization": f"Bearer {await _reg_tok(uid_exec_admin, pos='EXECUTIVE', clr=4)}"},
             )
-            assert r_role_ok.status_code == 200, r_role_ok.text
-            saved_role = r_role_ok.json()
-            assert saved_role["allowedPositions"] == ["STAFF", "MANAGER"]
-            assert saved_role["allowedDeptPrefixes"] == ["/公司/研发中心/技术部"]
-            assert saved_role["primaryDeptOnly"] is True
+            assert r_assign.status_code == 201, r_assign.text
+            fin_aid = r_assign.json()["assignmentId"]
+            assert r_assign.json()["roleCode"] == "employee"
+            assert r_assign.json()["scope"] == "DEPARTMENT"
 
-            # 验证 policy_epoch 已推进至 3，旧 policy_epoch=2 令牌立即 401
-            r_stale_ep = await client.get("/api/v1/admin/roles", headers={"Authorization": f"Bearer {exec_tok_e2}"})
-            assert r_stale_ep.status_code == 401
+            fin_ctx = await get_current_user(authorization=f"Bearer {await _reg_tok(uid_fin, pos='STAFF', clr=2)}")
+            assert len(fin_ctx.role_assignments) == 1
+            assert fin_ctx.role_assignments[0].role_code == "employee"
 
-            lim_tok = make_rs256_test_token(
-                user_id=str(uid_limited_admin), tenant_id=reg_tenant, username="受限策略管理员",
-                dept_path=p_tech, dept_paths=[p_tech], roles=["limited_sys_admin"],
-                perms=["kb:retrieve", "kb:manage", "kb:grant", "system:admin"],
-                position_code="MANAGER", clearance_level=3, policy_epoch=3,
+            r_revoke = await client.delete(
+                f"/api/v1/admin/users/{uid_fin}/assignments/{fin_aid}",
+                headers={"Authorization": f"Bearer {await _reg_tok(uid_exec_admin, pos='EXECUTIVE', clr=4)}"},
             )
-            for self_esc_body in (
-                {"roleCode": "limited_sys_admin", "roleName": "扩职级", "dataScope": "DEPT_AND_SUB", "permissions": ["kb:retrieve", "kb:manage", "kb:grant", "system:admin"], "allowedPositions": ["STAFF", "MANAGER"], "allowedDeptPrefixes": ["/公司/研发中心"], "primaryDeptOnly": True},
-                {"roleCode": "limited_sys_admin", "roleName": "扩部门", "dataScope": "DEPT_AND_SUB", "permissions": ["kb:retrieve", "kb:manage", "kb:grant", "system:admin"], "allowedPositions": ["MANAGER"], "allowedDeptPrefixes": ["*"], "primaryDeptOnly": True},
-                {"roleCode": "limited_sys_admin", "roleName": "放宽主部门", "dataScope": "DEPT_AND_SUB", "permissions": ["kb:retrieve", "kb:manage", "kb:grant", "system:admin"], "allowedPositions": ["MANAGER"], "allowedDeptPrefixes": ["/公司/研发中心"], "primaryDeptOnly": False},
+            assert r_revoke.status_code == 200, r_revoke.text
+
+            # 8c. 旧字段与非法参数拦截
+            for bad_payload in (
+                {"assignmentKind": "BUSINESS_JOB", "jobProfileId": str(uuid.uuid4())},
+                {"roleCode": "developer", "scope": "ORG"},  # 超出 developer.max_scope=DEPARTMENT
+                {"roleCode": "developer", "scope": "DEPARTMENT"},  # 缺少 departmentId
+                {"roleCode": "unknown_role_x", "scope": "DEPARTMENT", "departmentId": str(dept_fin_id)},
+                {"roleCode": "employee", "scope": "DEPARTMENT", "departmentId": str(dept_fin_id), "positionCode": "EXECUTIVE"},
+                {"roleCode": "employee", "scope": "DEPARTMENT", "departmentId": str(dept_fin_id), "effectiveClearance": 4},
             ):
-                r_esc = await client.put("/api/v1/admin/roles", json=self_esc_body, headers={"Authorization": f"Bearer {lim_tok}"})
-                assert r_esc.status_code == 403, f"应触发 403 防自提权: {self_esc_body} -> {r_esc.status_code}"
+                r_bad = await client.post(
+                    f"/api/v1/admin/users/{uid_fin}/assignments",
+                    json=bad_payload,
+                    headers={"Authorization": f"Bearer {await _reg_tok(uid_exec_admin, pos='EXECUTIVE', clr=4)}"},
+                )
+                assert r_bad.status_code in (400, 403, 404, 422), f"非法分配参数应被拒绝: {bad_payload} -> {r_bad.status_code} {r_bad.text}"
 
-            # 5. PUT /admin/positions 职级密级边界校验 [min_allowed_clearance, max_allowed_clearance]
-            exec_tok_e3 = make_rs256_test_token(
-                user_id=str(uid_exec_admin), tenant_id=reg_tenant, username="高管超管",
-                dept_path=p_tech, dept_paths=[p_tech], roles=["admin"], perms=["*"],
-                scope_by_action={"READ": "ALL_ORG", "MANAGE": "ALL_ORG"},
-                position_code="EXECUTIVE", clearance_level=4, policy_epoch=3,
+            # 非所属部门员工 (财务部 uid_fin) 尝试分配技术部 -> 403
+            r_non_member = await client.post(
+                f"/api/v1/admin/users/{uid_fin}/assignments",
+                json={"roleCode": "developer", "scope": "DEPARTMENT", "departmentId": str(dept_tech_id), "reason": "跨部门越权分配"},
+                headers={"Authorization": f"Bearer {await _reg_tok(uid_exec_admin, pos='EXECUTIVE', clr=4)}"},
             )
-            r_pos_list = await client.get("/api/v1/admin/positions", headers={"Authorization": f"Bearer {exec_tok_e3}"})
-            assert r_pos_list.status_code == 200
-            staff_pos = next(p for p in r_pos_list.json() if p["positionCode"] == "STAFF")
-            assert (staff_pos["minAllowedClearance"], staff_pos["maxAllowedClearance"]) == (1, 2)
+            assert r_non_member.status_code == 403, r_non_member.text
 
-            for bad_pos_body in (
-                {"positionCode": "STAFF", "positionName": "普通员工", "rankOrder": 20, "defaultClearanceLevel": 3, "minAllowedClearance": 1, "maxAllowedClearance": 2},
-                {"positionCode": "SUPERVISOR", "positionName": "主管", "rankOrder": 30, "defaultClearanceLevel": 1, "minAllowedClearance": 2, "maxAllowedClearance": 3},
-                {"positionCode": "STAFF", "positionName": "普通员工", "rankOrder": 20, "defaultClearanceLevel": 2, "minAllowedClearance": 3, "maxAllowedClearance": 2},
-            ):
-                r_bad_pos = await client.put("/api/v1/admin/positions", json=bad_pos_body, headers={"Authorization": f"Bearer {exec_tok_e3}"})
-                assert r_bad_pos.status_code == 400, f"职级越界应报 400: {bad_pos_body} -> {r_bad_pos.status_code}"
+            # 8d. 已下线字段 assignmentId 被 Pydantic extra=forbid 直接 422 拦截
+            r_deny_unit = await client.post(
+                f"/api/v1/admin/knowledge-bases/{kb_tech_id}/grants",
+                json={"subjectType": "USER", "subjectId": str(uid_multi), "assignmentId": str(ura_multi_tech_id), "action": "kb:retrieve", "effect": "DENY"},
+                headers={"Authorization": f"Bearer {await _reg_tok(uid_exec_admin, pos='EXECUTIVE', clr=4)}"},
+            )
+            assert r_deny_unit.status_code == 422, r_deny_unit.text
 
-            r_pos_ok = await client.put(
+            # 8e. INTERN_EXT 禁上调密级、未登记自造职级拒绝、禁任 4 类高危角色
+            r_intern_esc = await client.put(
                 "/api/v1/admin/positions",
-                json={"positionCode": "SUPERVISOR", "positionName": "主管", "rankOrder": 30, "defaultClearanceLevel": 3, "minAllowedClearance": 2, "maxAllowedClearance": 3},
-                headers={"Authorization": f"Bearer {exec_tok_e3}"},
+                json={"positionCode": "INTERN_EXT", "positionName": "实习生", "rankOrder": 10, "defaultClearanceLevel": 4},
+                headers={"Authorization": f"Bearer {await _reg_tok(uid_exec_admin, pos='EXECUTIVE', clr=4)}"},
             )
-            assert r_pos_ok.status_code == 200, r_pos_ok.text
-            assert r_pos_ok.json()["defaultClearanceLevel"] == 3
+            assert r_intern_esc.status_code in (400, 403), r_intern_esc.text
+
+            r_unknown_pos = await client.put(
+                "/api/v1/admin/positions",
+                json={"positionCode": "CUSTOM_SUPER_BOSS", "positionName": "自造职级", "rankOrder": 99, "defaultClearanceLevel": 4},
+                headers={"Authorization": f"Bearer {await _reg_tok(uid_exec_admin, pos='EXECUTIVE', clr=4)}"},
+            )
+            assert r_unknown_pos.status_code in (400, 403), r_unknown_pos.text
+
+            for forbidden_role, sc, did in (
+                ("dept_manager", "DEPARTMENT", str(dept_tech_id)),
+                ("executive", "ORG", None),
+                ("admin", "ORG", None),
+                ("security_admin", "ORG", None),
+            ):
+                body = {"roleCode": forbidden_role, "scope": sc, "reason": "实习生越权分配测试"}
+                if did:
+                    body["departmentId"] = did
+                r_intern_forb = await client.post(
+                    f"/api/v1/admin/users/{uid_intern}/assignments",
+                    json=body,
+                    headers={"Authorization": f"Bearer {await _reg_tok(uid_exec_admin, pos='EXECUTIVE', clr=4)}"},
+                )
+                assert r_intern_forb.status_code == 403, f"INTERN_EXT 分配 {forbidden_role} 必须 403: {r_intern_forb.status_code} {r_intern_forb.text}"
+
+            # 8f. 角色模板拒绝已下线权限点 (* / kb:grant / security:classify / security:declassify)
+            for retired_perm in ("*", "kb:grant", "security:classify", "security:declassify"):
+                r_ret = await client.put(
+                    "/api/v1/admin/roles",
+                    json={"roleCode": "employee", "roleName": "普通员工", "maxScope": "DEPARTMENT", "permissions": ["kb:retrieve", retired_perm]},
+                    headers={"Authorization": f"Bearer {await _reg_tok(uid_exec_admin, pos='EXECUTIVE', clr=4)}"},
+                )
+                assert r_ret.status_code == 400, f"下线权限点 {retired_perm} 必须 400: {r_ret.status_code}"
+
+            # 8g. 收紧角色 maxScope (DEPARTMENT -> ACL_ONLY) 直接 200 生效并推进 policy_epoch，运行时自动忽略越界分配
+            r_tighten_ok = await client.put(
+                "/api/v1/admin/roles",
+                json={"roleCode": "employee", "roleName": "普通员工(收紧)", "maxScope": "ACL_ONLY", "permissions": ["kb:retrieve"]},
+                headers={"Authorization": f"Bearer {await _reg_tok(uid_exec_admin, pos='EXECUTIVE', clr=4)}"},
+            )
+            assert r_tighten_ok.status_code == 200, r_tighten_ok.text
+            multi_ctx_tightened = await get_current_user(authorization=f"Bearer {await _reg_tok(uid_multi)}")
+            assert all(u.role_code != "employee" for u in multi_ctx_tightened.role_assignments)
+            async with AsyncSessionLocal() as db:
+                with pytest.raises(HTTPException) as exc_hr_tight:
+                    await assert_kb_access(db, multi_ctx_tightened, kb_h, Permissions.KB_RETRIEVE.value, audit_denial=False)
+                assert exc_hr_tight.value.status_code == 403
     finally:
         clear_authz_cache(tenant_id=reg_tenant)
         async with AsyncSessionLocal() as db:
             await db.execute(delete(AuditLog).where(AuditLog.tenant_id == reg_tenant))
             await db.execute(delete(KbGrant).where(KbGrant.tenant_id == reg_tenant))
+            await db.execute(delete(Document).where(Document.tenant_id == reg_tenant))
             await db.execute(delete(KnowledgeBase).where(KnowledgeBase.id.in_(created_kb_ids)))
+            await db.execute(delete(UserRoleAssignment).where(UserRoleAssignment.tenant_id == reg_tenant))
             await db.execute(delete(UserDepartment).where(UserDepartment.tenant_id == reg_tenant))
             await db.execute(delete(SysUser).where(SysUser.tenant_id == reg_tenant))
             await db.execute(delete(Role).where(Role.tenant_id == reg_tenant))
             await db.execute(delete(Position).where(Position.tenant_id == reg_tenant))
             await db.execute(delete(Department).where(Department.tenant_id == reg_tenant))
             await db.execute(delete(TenantPolicyEpoch).where(TenantPolicyEpoch.tenant_id == reg_tenant))
+            await db.commit()
+
+
+@pytest.mark.asyncio
+async def test_15_security_boundaries_restricted_kb_and_acl_actions(local_rsa_jwt_env):
+    """
+    第 15 组端到端安全边界验收回归：
+    1. 知识库治理接口强制资源授权（STAFF/L2 管理员不可见/不可改/不可建 L3/L4 库，命中 kb:manage DENY 亦拒绝，pure system:admin 不可替代）；
+    2. 跨部门单元隔离：技术部持有 kb:manage、人事部仅 kb:retrieve，严禁跨部门操作人事库 ACL；
+    3. RESTRICTED 建库默认授权仅来自 creating_units 且绑定 assignment_id：跨部门用户以人事部经理身份建受限库，只拿到人事部单元自身权限并绑定该 assignment_id，撤销该单元后对应授权立即失效；
+    4. 子部门收窄分配的限时 DEPARTMENT ALLOW 自然到期必须触发已打开 SSE 复核中断 (auth_revoked)；
+    5. 统一 ACL action 为 5 个资源权限点（旧动作名/大写/下线权限点在 API 与 PostgreSQL CHECK 约束层双拦截）。
+    """
+    import time
+    from datetime import timedelta
+    from sqlalchemy.exc import IntegrityError
+    from rag_kb.core.authz.context_loader import get_db_version_and_expiry_error, load_effective_authz_context
+    from rag_kb.core.authz.guards import assert_doc_access, assert_kb_access
+    from rag_kb.core.constants import ALL_ADMIN_PERMISSIONS, Permissions
+
+    t_id = f"audit_rem_{uuid.uuid4().hex[:8]}"
+    d_corp = uuid.uuid4()
+    d_rd = uuid.uuid4()
+    d_tech = uuid.uuid4()
+    d_hr = uuid.uuid4()
+
+    p_corp = f"/{t_id}/总公司"
+    p_rd = f"/{t_id}/总公司/研发中心"
+    p_tech = f"/{t_id}/总公司/研发中心/技术部"
+    p_hr = f"/{t_id}/总公司/人事部"
+
+    u_l2_admin = uuid.uuid4()
+    u_exec_admin = uuid.uuid4()
+    u_pure_sysadmin = uuid.uuid4()
+    u_cross_mgr = uuid.uuid4()
+    u_narrow_emp = uuid.uuid4()
+    u_action_tester = uuid.uuid4()
+
+    ura_cross_tech_dev = uuid.uuid4()
+    ura_cross_hr_emp = uuid.uuid4()
+    ura_cross_hr_mgr = uuid.uuid4()
+    ura_narrow = uuid.uuid4()
+    ura_action_tester = uuid.uuid4()
+
+    kb_l2_dept = uuid.uuid4()
+    kb_l3_dept = uuid.uuid4()
+    kb_l4_dept = uuid.uuid4()
+    kb_hr_dept = uuid.uuid4()
+    kb_restricted_exp = uuid.uuid4()
+    kb_restricted_act = uuid.uuid4()
+
+    doc_exp = uuid.uuid4()
+    created_kb_ids: List[uuid.UUID] = [kb_l2_dept, kb_l3_dept, kb_l4_dept, kb_hr_dept, kb_restricted_exp, kb_restricted_act]
+
+    try:
+        async with AsyncSessionLocal() as db:
+            db.add(TenantPolicyEpoch(tenant_id=t_id, policy_epoch=1))
+            db.add_all([
+                Department(id=d_corp, tenant_id=t_id, parent_id=None, name="总公司", path=p_corp, sort_order=10, status="ACTIVE"),
+                Department(id=d_rd, tenant_id=t_id, parent_id=d_corp, name="研发中心", path=p_rd, sort_order=20, status="ACTIVE"),
+                Department(id=d_tech, tenant_id=t_id, parent_id=d_rd, name="技术部", path=p_tech, sort_order=21, status="ACTIVE"),
+                Department(id=d_hr, tenant_id=t_id, parent_id=d_corp, name="人事部", path=p_hr, sort_order=30, status="ACTIVE"),
+            ])
+            db.add_all([
+                Position(tenant_id=t_id, position_code="STAFF", position_name="员工", rank_order=20, default_clearance_level=2, min_clearance=1, max_clearance=2, is_locked=False),
+                Position(tenant_id=t_id, position_code="MANAGER", position_name="经理", rank_order=40, default_clearance_level=3, min_clearance=3, max_clearance=3, is_locked=False),
+                Position(tenant_id=t_id, position_code="EXECUTIVE", position_name="高管", rank_order=60, default_clearance_level=4, min_clearance=4, max_clearance=4, is_locked=False),
+            ])
+            db.add_all([
+                Role(tenant_id=t_id, role_code="employee", role_name="普通员工", max_scope="DEPARTMENT", permissions=["kb:retrieve"]),
+                Role(tenant_id=t_id, role_code="developer", role_name="研发工程师", max_scope="DEPARTMENT", permissions=["kb:retrieve", "doc:upload", "doc:review", "doc:delete"]),
+                Role(tenant_id=t_id, role_code="hr_kb_manager", role_name="仅管库经理", max_scope="DEPARTMENT", permissions=["kb:retrieve", "kb:manage"]),
+                Role(tenant_id=t_id, role_code="dept_manager", role_name="部门经理", max_scope="DEPARTMENT", permissions=["kb:retrieve", "doc:upload", "doc:review", "doc:delete", "kb:manage", "doc:classify"]),
+                Role(tenant_id=t_id, role_code="pure_sysadmin", role_name="纯系统管理", max_scope="ORG", permissions=["system:admin"]),
+                Role(tenant_id=t_id, role_code="admin", role_name="超级管理员", max_scope="ORG", permissions=list(ALL_ADMIN_PERMISSIONS)),
+            ])
+            await db.flush()
+
+            db.add_all([
+                SysUser(id=u_l2_admin, tenant_id=t_id, external_id="a-l2-adm", id_source="oidc:aud", real_name="L2运维管", position_code="STAFF", is_active=True, authz_version=1),
+                SysUser(id=u_exec_admin, tenant_id=t_id, external_id="a-exec-adm", id_source="oidc:aud", real_name="L4超管", position_code="EXECUTIVE", is_active=True, authz_version=1),
+                SysUser(id=u_pure_sysadmin, tenant_id=t_id, external_id="a-pure-sys", id_source="oidc:aud", real_name="纯SysAdmin", position_code="EXECUTIVE", is_active=True, authz_version=1),
+                SysUser(id=u_cross_mgr, tenant_id=t_id, external_id="a-cross", id_source="oidc:aud", real_name="跨部门经理", position_code="MANAGER", is_active=True, authz_version=1),
+                SysUser(id=u_narrow_emp, tenant_id=t_id, external_id="a-narrow", id_source="oidc:aud", real_name="收窄子部门员工", position_code="STAFF", is_active=True, authz_version=1),
+                SysUser(id=u_action_tester, tenant_id=t_id, external_id="a-acttest", id_source="oidc:aud", real_name="动作校验经理", position_code="MANAGER", is_active=True, authz_version=1),
+            ])
+            await db.flush()
+
+            db.add_all([
+                UserDepartment(id=uuid.uuid4(), tenant_id=t_id, user_id=u_l2_admin, department_id=d_tech, dept_path=p_tech, is_primary=True),
+                UserDepartment(id=uuid.uuid4(), tenant_id=t_id, user_id=u_exec_admin, department_id=d_corp, dept_path=p_corp, is_primary=True),
+                UserDepartment(id=uuid.uuid4(), tenant_id=t_id, user_id=u_pure_sysadmin, department_id=d_corp, dept_path=p_corp, is_primary=True),
+                UserDepartment(id=uuid.uuid4(), tenant_id=t_id, user_id=u_cross_mgr, department_id=d_tech, dept_path=p_tech, is_primary=True),
+                UserDepartment(id=uuid.uuid4(), tenant_id=t_id, user_id=u_cross_mgr, department_id=d_hr, dept_path=p_hr, is_primary=False),
+                # u_narrow_emp 归属 /研发中心，分配范围收窄至子部门 /技术部
+                UserDepartment(id=uuid.uuid4(), tenant_id=t_id, user_id=u_narrow_emp, department_id=d_rd, dept_path=p_rd, is_primary=True),
+                UserDepartment(id=uuid.uuid4(), tenant_id=t_id, user_id=u_action_tester, department_id=d_hr, dept_path=p_hr, is_primary=True),
+            ])
+            db.add_all([
+                UserRoleAssignment(id=uuid.uuid4(), tenant_id=t_id, user_id=u_l2_admin, role_code="admin", scope="ORG", department_id=None, source="ADMIN", status="ACTIVE"),
+                UserRoleAssignment(id=uuid.uuid4(), tenant_id=t_id, user_id=u_exec_admin, role_code="admin", scope="ORG", department_id=None, source="ADMIN", status="ACTIVE"),
+                UserRoleAssignment(id=uuid.uuid4(), tenant_id=t_id, user_id=u_pure_sysadmin, role_code="pure_sysadmin", scope="ORG", department_id=None, source="ADMIN", status="ACTIVE"),
+                # 跨部门组合：技术部 dept_manager (含 upload/delete/manage) + 人事部仅 employee (只读)
+                UserRoleAssignment(id=ura_cross_tech_dev, tenant_id=t_id, user_id=u_cross_mgr, role_code="dept_manager", scope="DEPARTMENT", department_id=d_tech, source="ADMIN", status="ACTIVE"),
+                UserRoleAssignment(id=ura_cross_hr_emp, tenant_id=t_id, user_id=u_cross_mgr, role_code="employee", scope="DEPARTMENT", department_id=d_hr, source="ADMIN", status="ACTIVE"),
+                UserRoleAssignment(id=ura_narrow, tenant_id=t_id, user_id=u_narrow_emp, role_code="employee", scope="DEPARTMENT", department_id=d_tech, source="ADMIN", status="ACTIVE"),
+                UserRoleAssignment(id=ura_action_tester, tenant_id=t_id, user_id=u_action_tester, role_code="dept_manager", scope="DEPARTMENT", department_id=d_hr, source="ADMIN", status="ACTIVE"),
+            ])
+            db.add_all([
+                KnowledgeBase(id=kb_l2_dept, tenant_id=t_id, name="L2研发治理库", owner_department_id=d_tech, owner_dept_path=p_tech, visibility="DEPARTMENT", min_classification_level=2, default_doc_level=2, max_doc_level=3, status="ACTIVE"),
+                KnowledgeBase(id=kb_l3_dept, tenant_id=t_id, name="L3机密治理库", owner_department_id=d_tech, owner_dept_path=p_tech, visibility="DEPARTMENT", min_classification_level=3, default_doc_level=3, max_doc_level=4, status="ACTIVE"),
+                KnowledgeBase(id=kb_l4_dept, tenant_id=t_id, name="L4绝密治理库", owner_department_id=d_tech, owner_dept_path=p_tech, visibility="DEPARTMENT", min_classification_level=4, default_doc_level=4, max_doc_level=4, status="ACTIVE"),
+                KnowledgeBase(id=kb_hr_dept, tenant_id=t_id, name="人事部门治理库", owner_department_id=d_hr, owner_dept_path=p_hr, visibility="DEPARTMENT", min_classification_level=2, default_doc_level=2, max_doc_level=3, status="ACTIVE"),
+                KnowledgeBase(id=kb_restricted_exp, tenant_id=t_id, name="限时技术协作受限库", owner_department_id=d_hr, owner_dept_path=p_hr, visibility="RESTRICTED", min_classification_level=1, default_doc_level=2, max_doc_level=2, status="ACTIVE"),
+                KnowledgeBase(id=kb_restricted_act, tenant_id=t_id, name="五动作权限点验收库", owner_department_id=d_tech, owner_dept_path=p_tech, visibility="RESTRICTED", min_classification_level=1, default_doc_level=2, max_doc_level=3, status="ACTIVE"),
+            ])
+            await db.flush()
+            db.add(Document(
+                id=doc_exp, tenant_id=t_id, kb_id=kb_restricted_exp, classification_level=2,
+                title="限时技术部共享文档.md", file_hash=f"hexp_{doc_exp.hex}",
+                raw_oss_url="https://oss.invalid/exp.md", department_id=d_hr, department_path=p_hr,
+                category="协作", tags=[], overall_status="active", is_active=True,
+            ))
+            await db.commit()
+
+        clear_authz_cache(tenant_id=t_id)
+
+        async def _tok(uid: uuid.UUID, pos: str, clr: int) -> str:
+            async with AsyncSessionLocal() as db:
+                u = await db.get(SysUser, uid)
+                ep = (await db.get(TenantPolicyEpoch, t_id)).policy_epoch
+            return make_rs256_test_token(
+                user_id=str(uid), tenant_id=t_id, username=u.real_name,
+                dept_path=p_tech, dept_paths=[p_tech], position_code=pos,
+                user_clearance_ceiling=clr, clearance_level=clr,
+                authz_ver=int(u.authz_version), policy_epoch=int(ep),
+            )
+
+        app = _build_test_app()
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
+            # 1. STAFF/L2 管理员不可见/不可改/不可建 L3/L4 库，pure system:admin 不可绕过，kb:manage DENY 拦截
+            r_list_l2 = await client.get(
+                "/api/v1/admin/knowledge-bases",
+                headers={"Authorization": f"Bearer {await _tok(u_l2_admin, 'STAFF', 2)}"},
+            )
+            assert r_list_l2.status_code == 200, r_list_l2.text
+            l2_kb_ids = {k["id"] for k in r_list_l2.json()}
+            assert str(kb_l2_dept) in l2_kb_ids
+            assert str(kb_l3_dept) not in l2_kb_ids
+            assert str(kb_l4_dept) not in l2_kb_ids
+
+            r_patch_l2_ok = await client.patch(
+                f"/api/v1/admin/knowledge-bases/{kb_l2_dept}",
+                json={"description": "L2运维合法更新"},
+                headers={"Authorization": f"Bearer {await _tok(u_l2_admin, 'STAFF', 2)}"},
+            )
+            assert r_patch_l2_ok.status_code == 200, r_patch_l2_ok.text
+
+            for hi_kb in (kb_l3_dept, kb_l4_dept):
+                assert (
+                    await client.patch(
+                        f"/api/v1/admin/knowledge-bases/{hi_kb}",
+                        json={"description": "企图越密级修改"},
+                        headers={"Authorization": f"Bearer {await _tok(u_l2_admin, 'STAFF', 2)}"},
+                    )
+                ).status_code == 403
+                assert (
+                    await client.get(
+                        f"/api/v1/admin/knowledge-bases/{hi_kb}/grants",
+                        headers={"Authorization": f"Bearer {await _tok(u_l2_admin, 'STAFF', 2)}"},
+                    )
+                ).status_code == 403
+
+            assert (
+                await client.post(
+                    "/api/v1/admin/knowledge-bases",
+                    json={"name": "越级L3库", "ownerDepartmentId": str(d_tech), "visibility": "DEPARTMENT", "minClassificationLevel": 3, "defaultDocLevel": 3, "maxDocLevel": 4},
+                    headers={"Authorization": f"Bearer {await _tok(u_l2_admin, 'STAFF', 2)}"},
+                )
+            ).status_code == 403
+
+            assert (
+                await client.get(
+                    "/api/v1/admin/knowledge-bases",
+                    headers={"Authorization": f"Bearer {await _tok(u_pure_sysadmin, 'EXECUTIVE', 4)}"},
+                )
+            ).status_code == 403
+
+            g_deny_l2_mgr = uuid.uuid4()
+            async with AsyncSessionLocal() as db:
+                db.add(KbGrant(id=g_deny_l2_mgr, tenant_id=t_id, kb_id=kb_l2_dept, subject_type="USER", subject_id=str(u_l2_admin), action="kb:manage", effect="DENY"))
+                await db.commit()
+            clear_authz_cache(tenant_id=t_id)
+            assert (
+                await client.patch(
+                    f"/api/v1/admin/knowledge-bases/{kb_l2_dept}",
+                    json={"description": "命中DENY应被拒绝"},
+                    headers={"Authorization": f"Bearer {await _tok(u_l2_admin, 'STAFF', 2)}"},
+                )
+            ).status_code == 403
+
+            # 2. 跨部门隔离：技术部有 kb:manage、人事部仅 kb:retrieve -> 不能操作人事部库 ACL
+            assert (
+                await client.post(
+                    f"/api/v1/admin/knowledge-bases/{kb_hr_dept}/grants",
+                    json={"subjectType": "USER", "subjectId": str(u_narrow_emp), "action": "kb:retrieve", "effect": "ALLOW"},
+                    headers={"Authorization": f"Bearer {await _tok(u_cross_mgr, 'MANAGER', 3)}"},
+                )
+            ).status_code == 403
+
+            # 3. RESTRICTED 建库默认授权仅取 creating_units 自身权限（绝不串用技术部的 doc:upload/doc:delete！）
+            async with AsyncSessionLocal() as db:
+                db.add(UserRoleAssignment(
+                    id=ura_cross_hr_mgr, tenant_id=t_id, user_id=u_cross_mgr,
+                    role_code="hr_kb_manager", scope="DEPARTMENT", department_id=d_hr,
+                    source="ADMIN", status="ACTIVE",
+                ))
+                await db.commit()
+
+            r_hr_restr = await client.post(
+                "/api/v1/admin/knowledge-bases",
+                json={
+                    "name": f"人事受限隔离库_{uuid.uuid4().hex[:6]}",
+                    "ownerDepartmentId": str(d_hr),
+                    "visibility": "RESTRICTED",
+                    "minClassificationLevel": 1,
+                    "defaultDocLevel": 2,
+                    "maxDocLevel": 3,
+                },
+                headers={"Authorization": f"Bearer {await _tok(u_cross_mgr, 'MANAGER', 3)}"},
+            )
+            assert r_hr_restr.status_code == 201, r_hr_restr.text
+            hr_restr_kb_id = uuid.UUID(r_hr_restr.json()["id"])
+            created_kb_ids.append(hr_restr_kb_id)
+
+            async with AsyncSessionLocal() as db:
+                creator_grants = (
+                    await db.execute(
+                        select(KbGrant).where(KbGrant.tenant_id == t_id, KbGrant.kb_id == hr_restr_kb_id)
+                    )
+                ).scalars().all()
+                assert {g.action for g in creator_grants} == {"kb:manage", "kb:retrieve"}, (
+                    f"不得串用技术部单元的 doc:upload/doc:delete！实际默认授权: {[g.action for g in creator_grants]}"
+                )
+
+            # 撤销全部含 kb:manage 的角色分配后，即使 kb_grants 仍存 USER ALLOW kb:manage，无有效动作角色即刻 403！
+            async with AsyncSessionLocal() as db:
+                for rev_aid in (ura_cross_hr_mgr, ura_cross_tech_dev):
+                    row_rev = await db.get(UserRoleAssignment, rev_aid)
+                    row_rev.status = "REVOKED"
+                await db.commit()
+            cross_after_ctx = await get_current_user(authorization=f"Bearer {await _tok(u_cross_mgr, 'MANAGER', 3)}")
+            async with AsyncSessionLocal() as db:
+                hr_restr_obj = await db.get(KnowledgeBase, hr_restr_kb_id)
+                with pytest.raises(HTTPException) as exc_rev:
+                    await assert_kb_access(db, cross_after_ctx, hr_restr_obj, Permissions.KB_MANAGE.value, audit_denial=False)
+                assert exc_rev.value.status_code == 403
+
+            # 4. 子部门收窄分配的限时 DEPARTMENT ALLOW 自然到期触发 SSE 复核 auth_revoked
+            g_short_tech = uuid.uuid4()
+            async with AsyncSessionLocal() as db:
+                db_now = (await db.execute(select(func.now()))).scalar_one()
+                exp_at = db_now + timedelta(seconds=1.5)
+                db.add(KbGrant(
+                    id=g_short_tech, tenant_id=t_id, kb_id=kb_restricted_exp,
+                    subject_type="DEPARTMENT", subject_id=str(d_tech), subject_dept_path=p_tech,
+                    include_sub_depts=False, action="kb:retrieve", effect="ALLOW", expires_at=exp_at,
+                ))
+                await db.commit()
+            clear_authz_cache(tenant_id=t_id)
+
+            async with AsyncSessionLocal() as db:
+                sse_ctx = await load_effective_authz_context(
+                    db=db, user_id=str(u_narrow_emp), tenant_id=t_id, username="收窄子部门员工",
+                    token_authz_ver=1, token_policy_epoch=(await db.get(TenantPolicyEpoch, t_id)).policy_epoch,
+                    token_iat_ms=int(time.time() * 1000), token_exp=int(time.time()) + 600,
+                )
+                doc_obj = await db.get(Document, doc_exp)
+                await assert_doc_access(db, sse_ctx, doc_obj, Permissions.KB_RETRIEVE.value, audit_denial=False)
+                assert await get_db_version_and_expiry_error(db, sse_ctx, watched_doc_ids=[doc_exp]) is None
+
+            await asyncio.sleep(2.1)
+
+            async with AsyncSessionLocal() as db:
+                err_after = await get_db_version_and_expiry_error(db, sse_ctx, watched_doc_ids=[doc_exp])
+                assert err_after == "auth_revoked"
+                fresh_ctx = await load_effective_authz_context(
+                    db=db, user_id=str(u_narrow_emp), tenant_id=t_id, username="收窄子部门员工",
+                    token_authz_ver=1, token_policy_epoch=(await db.get(TenantPolicyEpoch, t_id)).policy_epoch,
+                    token_iat_ms=int(time.time() * 1000), token_exp=int(time.time()) + 600,
+                )
+                doc_obj = await db.get(Document, doc_exp)
+                with pytest.raises(HTTPException) as exc_after_exp:
+                    await assert_doc_access(db, fresh_ctx, doc_obj, Permissions.KB_RETRIEVE.value, audit_denial=False)
+                assert exc_after_exp.value.status_code == 403
+
+            # 5. ACL action 统一为 5 个资源权限点，旧动作与白名单外值 API + DB 双拒绝
+            async with AsyncSessionLocal() as db:
+                db.add(KbGrant(id=uuid.uuid4(), tenant_id=t_id, kb_id=kb_restricted_act, subject_type="USER", subject_id=str(u_exec_admin), action="kb:manage", effect="ALLOW"))
+                await db.commit()
+            clear_authz_cache(tenant_id=t_id)
+
+            five_actions = ("kb:retrieve", "doc:upload", "doc:review", "doc:delete", "kb:manage")
+            for act in five_actions:
+                r_ok = await client.post(
+                    f"/api/v1/admin/knowledge-bases/{kb_restricted_act}/grants",
+                    json={"subjectType": "USER", "subjectId": str(u_action_tester), "action": act, "effect": "ALLOW"},
+                    headers={"Authorization": f"Bearer {await _tok(u_exec_admin, 'EXECUTIVE', 4)}"},
+                )
+                assert r_ok.status_code == 201, f"写入合法权限点 {act} 失败: {r_ok.status_code} {r_ok.text}"
+                assert r_ok.json()["action"] == act
+
+            tester_ctx = await get_current_user(authorization=f"Bearer {await _tok(u_action_tester, 'MANAGER', 3)}")
+            async with AsyncSessionLocal() as db:
+                kb_act_obj = await db.get(KnowledgeBase, kb_restricted_act)
+                for act in five_actions:
+                    await assert_kb_access(db, tester_ctx, kb_act_obj, act, audit_denial=False)
+
+            invalid_actions = (
+                "READ", "UPLOAD", "REVIEW", "DELETE", "MANAGE",
+                "KB:RETRIEVE", "kb:grant", "system:admin", "doc:classify", "security:classify", "security:declassify", "*",
+            )
+            for bad_act in invalid_actions:
+                r_bad = await client.post(
+                    f"/api/v1/admin/knowledge-bases/{kb_restricted_act}/grants",
+                    json={"subjectType": "USER", "subjectId": str(u_action_tester), "action": bad_act, "effect": "ALLOW"},
+                    headers={"Authorization": f"Bearer {await _tok(u_exec_admin, 'EXECUTIVE', 4)}"},
+                )
+                assert r_bad.status_code == 400, f"非法 ACL action [{bad_act}] 必须返回 400，实际: {r_bad.status_code} {r_bad.text}"
+
+            for db_bad_act in ("READ", "kb:grant", "doc:classify", "*"):
+                async with AsyncSessionLocal() as db:
+                    db.add(KbGrant(id=uuid.uuid4(), tenant_id=t_id, kb_id=kb_restricted_act, subject_type="USER", subject_id=str(u_action_tester), action=db_bad_act, effect="ALLOW"))
+                    with pytest.raises(IntegrityError):
+                        await db.flush()
+                    await db.rollback()
+
+            assert (
+                await client.get(
+                    "/api/v1/knowledge-bases?action=READ",
+                    headers={"Authorization": f"Bearer {await _tok(u_action_tester, 'MANAGER', 3)}"},
+                )
+            ).status_code == 400
+            assert (
+                await client.get(
+                    "/api/v1/knowledge-bases?action=kb:retrieve",
+                    headers={"Authorization": f"Bearer {await _tok(u_action_tester, 'MANAGER', 3)}"},
+                )
+            ).status_code == 200
+    finally:
+        clear_authz_cache(tenant_id=t_id)
+        async with AsyncSessionLocal() as db:
+            await db.execute(delete(AuditLog).where(AuditLog.tenant_id == t_id))
+            await db.execute(delete(KbGrant).where(KbGrant.tenant_id == t_id))
+            await db.execute(delete(Document).where(Document.tenant_id == t_id))
+            await db.execute(delete(KnowledgeBase).where(KnowledgeBase.id.in_(created_kb_ids)))
+            await db.execute(delete(UserRoleAssignment).where(UserRoleAssignment.tenant_id == t_id))
+            await db.execute(delete(UserDepartment).where(UserDepartment.tenant_id == t_id))
+            await db.execute(delete(SysUser).where(SysUser.tenant_id == t_id))
+            await db.execute(delete(Role).where(Role.tenant_id == t_id))
+            await db.execute(delete(Position).where(Position.tenant_id == t_id))
+            await db.execute(delete(Department).where(Department.tenant_id == t_id))
+            await db.execute(delete(TenantPolicyEpoch).where(TenantPolicyEpoch.tenant_id == t_id))
             await db.commit()

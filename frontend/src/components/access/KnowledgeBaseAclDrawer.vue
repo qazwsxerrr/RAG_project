@@ -20,15 +20,14 @@
 
       <!-- 主体区域 -->
       <div class="flex-1 overflow-y-auto p-6 space-y-6">
-        <!-- 只读提示（无 kb:grant / system:admin 写权限时） -->
         <div
           v-if="!canGrant"
           class="p-3.5 rounded-xl bg-amber-50 border border-amber-200 text-xs text-amber-800"
         >
-          当前账号仅具备本知识库授权规则的只读查看权限，如需新增或撤销访问规则，请联系具备 <span class="font-mono font-semibold">kb:grant</span> 权限的管理员。
+          当前账号仅具备本知识库授权规则的只读查看权限，如需新增或撤销访问规则，请联系具备 <span class="font-mono font-semibold">kb:manage</span> 权限的管理员。
         </div>
 
-        <!-- 新增授权表单（仅具备 kb:grant 或 system:admin 时展示） -->
+        <!-- 新增授权表单 -->
         <div v-if="canGrant" class="p-4 rounded-xl bg-slate-50 border border-slate-200 space-y-4">
           <div class="text-xs font-bold text-slate-800">新增访问规则（禁止优先于允许）</div>
 
@@ -38,9 +37,7 @@
               <select v-model="grantForm.subjectType" class="w-full p-2 rounded-lg border border-slate-200 bg-white outline-none">
                 <option value="DEPARTMENT">部门</option>
                 <option value="USER">指定员工</option>
-                <option value="ROLE" :disabled="!isOrgWideGranter">
-                  角色{{ isOrgWideGranter ? '' : '（需全公司管理员）' }}
-                </option>
+                <option value="ROLE">角色</option>
               </select>
             </div>
 
@@ -52,7 +49,7 @@
                 class="w-full p-2 rounded-lg border border-slate-200 bg-white outline-none"
               >
                 <option value="">请选择部门...</option>
-                <option v-for="d in scopedDepartments" :key="d.id" :value="d.id">{{ d.name }} ({{ d.path }})</option>
+                <option v-for="d in activeDepartments" :key="d.id" :value="d.id">{{ d.name }} ({{ d.path }})</option>
               </select>
               <select
                 v-else-if="grantForm.subjectType === 'USER'"
@@ -77,13 +74,11 @@
             <div class="space-y-1">
               <label class="font-medium text-slate-600">动作权限</label>
               <select v-model="grantForm.action" class="w-full p-2 rounded-lg border border-slate-200 bg-white outline-none">
-                <option value="READ">查阅与检索</option>
-                <option value="UPLOAD">上传入库</option>
-                <option value="REVIEW">人工审核</option>
-                <option value="DELETE">删除文档</option>
-                <option value="MANAGE" :disabled="isCrossDeptUserSelected">
-                  管理与调密{{ isCrossDeptUserSelected ? '（跨部门不可转授）' : '' }}
-                </option>
+                <option value="kb:retrieve">查阅与检索 (kb:retrieve)</option>
+                <option value="doc:upload">上传入库 (doc:upload)</option>
+                <option value="doc:review">人工审核 (doc:review)</option>
+                <option value="doc:delete">删除文档 (doc:delete)</option>
+                <option value="kb:manage">管理与调密 (kb:manage)</option>
               </select>
             </div>
 
@@ -114,19 +109,12 @@
               </label>
             </div>
 
-            <div
-              v-if="isCrossDeptUserSelected"
-              class="sm:col-span-2 p-2.5 rounded-lg bg-indigo-50 border border-indigo-200 text-[11px] text-indigo-800"
-            >
-              跨部门点对点协作：可向该同事授予查阅、上传、审核或删除权限，不支持跨部门转授知识库管理权 (MANAGE)。
-            </div>
-
             <div class="sm:col-span-2 space-y-1">
               <label class="font-medium text-slate-600">授权原因（审计留痕）</label>
               <input
                 v-model="grantForm.reason"
                 type="text"
-                placeholder="例如：业财一体化项目组跨部门联调只读授权"
+                placeholder="例如：跨部门项目组联调只读授权"
                 class="w-full p-2 rounded-lg border border-slate-200 bg-white outline-none"
               />
             </div>
@@ -181,7 +169,10 @@
                       <span v-if="g.reason"> · {{ g.reason }}</span>
                     </div>
                   </td>
-                  <td class="py-2.5 px-3 font-mono text-[11px]">{{ g.action }}</td>
+                  <td class="py-2.5 px-3">
+                    <div class="text-slate-700 font-medium">{{ KB_ACTION_LABELS[g.action] || g.action }}</div>
+                    <div class="font-mono text-[10px] text-slate-400">{{ g.action }}</div>
+                  </td>
                   <td class="py-2.5 px-3">
                     <span
                       class="px-2 py-0.5 rounded text-[11px] font-semibold"
@@ -195,13 +186,11 @@
                   </td>
                   <td v-if="canGrant" class="py-2.5 px-3 text-right">
                     <button
-                      v-if="canRevokeGrant(g)"
                       @click="handleDeleteGrant(g)"
                       class="text-rose-600 hover:text-rose-800 text-xs font-medium cursor-pointer"
                     >
                       撤销
                     </button>
-                    <span v-else class="text-[11px] text-slate-400">仅全公司管理员</span>
                   </td>
                 </tr>
               </tbody>
@@ -214,9 +203,10 @@
 </template>
 
 <script setup lang="ts">
-import { computed, ref, reactive, watch } from 'vue';
+import { computed, reactive, ref, watch } from 'vue';
 import { accessControlApi } from '../../api/accessControl';
-import { useAuthStore, PERMISSIONS } from '../../stores/auth';
+import { PERMISSIONS, useAuthStore } from '../../stores/auth';
+import { KB_ACTION_LABELS } from '../../types/authz';
 import type {
   AdminDepartment,
   AdminKbGrant,
@@ -242,60 +232,8 @@ const emit = defineEmits<{
 }>();
 
 const authStore = useAuthStore();
-const canGrant = computed(() =>
-  authStore.hasAnyPermission([PERMISSIONS.KB_GRANT, PERMISSIONS.SYSTEM_ADMIN])
-);
-const isSystemAdmin = computed(() => authStore.hasPermission(PERMISSIONS.SYSTEM_ADMIN));
-const manageScope = computed(() => authStore.currentUser?.scope_by_action?.MANAGE);
-const isOrgWideGranter = computed(
-  () => isSystemAdmin.value || manageScope.value === 'ALL_ORG'
-);
-
-const isDeptPathUnderPrefix = (path: string, prefix: string): boolean =>
-  path === prefix || path.startsWith(prefix + '/');
-
-const scopedDepartments = computed(() => {
-  const activeDepts = props.departments.filter((d) => d.status === 'ACTIVE');
-  if (isOrgWideGranter.value) return activeDepts;
-  const userDepts = (authStore.currentUser?.dept_paths_by_action?.MANAGE || []).filter(Boolean);
-  if (userDepts.length === 0) return [];
-  if (manageScope.value === 'DEPT_AND_SUB') {
-    return activeDepts.filter((d) => userDepts.some((prefix) => isDeptPathUnderPrefix(d.path, prefix)));
-  }
-  return [];
-});
-
-const isDeptPathInManageScope = (targetPath?: string | null): boolean => {
-  if (isOrgWideGranter.value) return true;
-  if (!targetPath) return false;
-  const userDepts = (authStore.currentUser?.dept_paths_by_action?.MANAGE || []).filter(Boolean);
-  if (userDepts.length === 0) return false;
-  if (manageScope.value === 'DEPT_AND_SUB') {
-    return userDepts.some((prefix) => isDeptPathUnderPrefix(targetPath, prefix));
-  }
-  return false;
-};
-
-const isUserInManageScope = (u: AdminUserSummary): boolean => {
-  if (isOrgWideGranter.value) return true;
-  const targetPaths = (u.effectiveDeptPaths || []).filter(Boolean);
-  if (targetPaths.length === 0) return false;
-  return targetPaths.some((p) => isDeptPathInManageScope(p));
-};
-
-const canRevokeGrant = (g: AdminKbGrant): boolean => {
-  if (isOrgWideGranter.value) return true;
-  if (g.subjectType === 'ROLE') return false;
-  if (g.subjectType === 'DEPARTMENT') {
-    const dept = props.departments.find((d) => d.id === g.subjectId);
-    return isDeptPathInManageScope(dept?.path || g.subjectDeptPath);
-  }
-  if (g.subjectType === 'USER' && g.action === 'MANAGE') {
-    const targetUser = props.users.find((u) => u.userId === g.subjectId);
-    return targetUser ? isUserInManageScope(targetUser) : false;
-  }
-  return true;
-};
+const canGrant = computed(() => authStore.hasPermission(PERMISSIONS.KB_MANAGE));
+const activeDepartments = computed(() => props.departments.filter((d) => d.status === 'ACTIVE'));
 
 const grants = ref<AdminKbGrant[]>([]);
 const loading = ref(false);
@@ -314,26 +252,10 @@ const grantForm = reactive<{
   subjectType: 'DEPARTMENT',
   subjectId: '',
   includeSubDepts: true,
-  action: 'READ',
+  action: 'kb:retrieve',
   effect: 'ALLOW',
   expiresAtLocal: '',
   reason: '',
-});
-
-const selectedTargetUser = computed(
-  () => props.users.find((u) => u.userId === grantForm.subjectId) || null
-);
-const isCrossDeptUserSelected = computed(
-  () =>
-    grantForm.subjectType === 'USER' &&
-    selectedTargetUser.value !== null &&
-    !isUserInManageScope(selectedTargetUser.value)
-);
-
-watch(isCrossDeptUserSelected, (cross) => {
-  if (cross && grantForm.action === 'MANAGE') {
-    grantForm.action = 'READ';
-  }
 });
 
 const loadGrants = async () => {
@@ -389,10 +311,7 @@ const handleAddGrant = async () => {
     await accessControlApi.createKbGrant(props.knowledgeBase.id, {
       subjectType: grantForm.subjectType,
       subjectId: grantForm.subjectId,
-      includeSubDepts:
-        grantForm.subjectType === 'DEPARTMENT'
-          ? grantForm.includeSubDepts
-          : false,
+      includeSubDepts: grantForm.subjectType === 'DEPARTMENT' ? grantForm.includeSubDepts : false,
       action: grantForm.action,
       effect: grantForm.effect,
       expiresAt: grantForm.expiresAtLocal ? new Date(grantForm.expiresAtLocal).toISOString() : null,

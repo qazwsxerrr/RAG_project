@@ -1,9 +1,9 @@
 <template>
   <div class="bg-white border border-slate-200 rounded-2xl p-5 shadow-sm space-y-5">
     <div class="border-b border-slate-100 pb-3">
-      <h3 class="text-sm font-bold text-slate-900">职位等级与默认密级配置</h3>
+      <h3 class="text-sm font-bold text-slate-900">职级与密级上限配置 (sys_positions)</h3>
       <p class="text-xs text-slate-500 mt-0.5">
-        调整职级默认密级后将即时生效于对应职级员工
+        职级决定员工密级上限，仅允许在受控安全区间内调整默认密级，禁止放宽上限或解锁实习生 L1 硬锁
       </p>
     </div>
 
@@ -16,8 +16,9 @@
           <tr>
             <th class="py-2.5 px-4">职级编码</th>
             <th class="py-2.5 px-4">职级名称</th>
+            <th class="py-2.5 px-4">受控密级区间（只读）</th>
             <th class="py-2.5 px-4">排序</th>
-            <th class="py-2.5 px-4">默认访问密级上限</th>
+            <th class="py-2.5 px-4">默认密级上限</th>
             <th class="py-2.5 px-4 text-right">操作</th>
           </tr>
         </thead>
@@ -27,19 +28,31 @@
             <td class="py-2.5 px-4">
               <input v-model="pos.positionName" type="text" class="p-1.5 rounded border border-slate-200 bg-white w-36 outline-none" />
             </td>
+            <td class="py-2.5 px-4 whitespace-nowrap">
+              <div class="flex items-center gap-2">
+                <span class="px-2 py-0.5 rounded bg-slate-100 text-slate-700 font-mono text-[11px]">
+                  [L{{ pos.minClearance }} ~ L{{ pos.maxClearance }}]
+                </span>
+                <span v-if="pos.isLocked" class="px-1.5 py-0.5 rounded bg-amber-50 border border-amber-200 text-amber-700 text-[10px] font-semibold">
+                  硬锁
+                </span>
+              </div>
+            </td>
             <td class="py-2.5 px-4">
               <input v-model.number="pos.rankOrder" type="number" class="p-1.5 rounded border border-slate-200 bg-white w-16 font-mono outline-none" />
             </td>
             <td class="py-2.5 px-4 whitespace-nowrap">
               <div class="flex items-center gap-2.5">
-                <select v-model.number="pos.defaultClearanceLevel" class="p-1.5 rounded border border-slate-200 bg-white min-w-[132px] whitespace-nowrap outline-none">
-                  <option :value="1" :disabled="1 < pos.minAllowedClearance || 1 > pos.maxAllowedClearance">L1 全员公开</option>
-                  <option :value="2" :disabled="2 < pos.minAllowedClearance || 2 > pos.maxAllowedClearance">L2 部门内部</option>
-                  <option :value="3" :disabled="3 < pos.minAllowedClearance || 3 > pos.maxAllowedClearance">L3 管理层机密</option>
-                  <option :value="4" :disabled="4 < pos.minAllowedClearance || 4 > pos.maxAllowedClearance">L4 核心绝密</option>
+                <select
+                  v-model.number="pos.defaultClearanceLevel"
+                  class="p-1.5 rounded border border-slate-200 bg-white min-w-[132px] whitespace-nowrap outline-none"
+                >
+                  <option :value="1" :disabled="isLevelOutOfPolicy(pos, 1)">L1 全员公开</option>
+                  <option :value="2" :disabled="isLevelOutOfPolicy(pos, 2)">L2 部门内部</option>
+                  <option :value="3" :disabled="isLevelOutOfPolicy(pos, 3)">L3 管理层机密</option>
+                  <option :value="4" :disabled="isLevelOutOfPolicy(pos, 4)">L4 核心绝密</option>
                 </select>
                 <ClassificationBadge :level="pos.defaultClearanceLevel" />
-                <span class="text-[11px] text-slate-400 font-mono">[L{{ pos.minAllowedClearance }}~L{{ pos.maxAllowedClearance }}]</span>
               </div>
             </td>
             <td class="py-2.5 px-4 text-right">
@@ -65,13 +78,8 @@ import { accessControlApi } from '../../api/accessControl';
 import type { AdminPosition } from '../../types/authz';
 import ClassificationBadge from '../common/ClassificationBadge.vue';
 
-const props = defineProps<{
-  positions: AdminPosition[];
-}>();
-
-const emit = defineEmits<{
-  (e: 'changed'): void;
-}>();
+const props = defineProps<{ positions: AdminPosition[] }>();
+const emit = defineEmits<{ (e: 'changed'): void }>();
 
 const editablePositions = ref<AdminPosition[]>([]);
 const savingCode = ref('');
@@ -86,6 +94,9 @@ watch(
   { immediate: true, deep: true }
 );
 
+const isLevelOutOfPolicy = (pos: AdminPosition, level: number): boolean =>
+  level < pos.minClearance || level > pos.maxClearance;
+
 const savePosition = async (pos: AdminPosition) => {
   savingCode.value = pos.positionCode;
   errorMsg.value = '';
@@ -96,12 +107,10 @@ const savePosition = async (pos: AdminPosition) => {
       positionName: pos.positionName,
       rankOrder: pos.rankOrder,
       defaultClearanceLevel: pos.defaultClearanceLevel,
-      minAllowedClearance: pos.minAllowedClearance,
-      maxAllowedClearance: pos.maxAllowedClearance,
       description: pos.description || undefined,
       reason: `治理中心调整职级 ${pos.positionCode} 默认密级为 L${pos.defaultClearanceLevel}`,
     });
-    successMsg.value = `职级 ${pos.positionName} 已更新为默认 L${pos.defaultClearanceLevel}，并已广播全租户策略版本更新。`;
+    successMsg.value = `职级 ${pos.positionName} 已更新为默认 L${pos.defaultClearanceLevel}。`;
     emit('changed');
   } catch (err: any) {
     errorMsg.value = err.message || '更新职级密级失败';

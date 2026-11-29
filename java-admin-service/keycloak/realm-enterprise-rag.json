@@ -11,19 +11,6 @@
   "ssoSessionMaxLifespan": 86400,
   "groups": [
     {
-      "name": "roles",
-      "path": "/roles",
-      "subGroups": [
-        { "name": "admin", "path": "/roles/admin" },
-        { "name": "developer", "path": "/roles/developer" },
-        { "name": "accountant", "path": "/roles/accountant" },
-        { "name": "employee", "path": "/roles/employee" },
-        { "name": "security_admin", "path": "/roles/security_admin" },
-        { "name": "dept_manager", "path": "/roles/dept_manager" },
-        { "name": "executive", "path": "/roles/executive" }
-      ]
-    },
-    {
       "name": "corp",
       "path": "/corp",
       "subGroups": [

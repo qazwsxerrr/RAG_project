@@ -1,5 +1,5 @@
 import axios from 'axios';
-import type { DataScope, KbAction } from '../types/authz';
+import type { RoleAuthorizationUnit } from '../types/authz';
 
 export const adminClient = axios.create({
   baseURL: '/api/admin',
@@ -22,10 +22,11 @@ export interface UserProfile {
   username: string;
   dept_path: string;
   dept_paths: string[];
-  dept_paths_by_action: Partial<Record<KbAction, string[]>>;
-  scope_by_action: Partial<Record<KbAction, DataScope>>;
   position_code: string;
+  user_clearance_ceiling: number;
+  effective_clearance?: number;
   clearance_level: number;
+  role_assignments: RoleAuthorizationUnit[];
   authz_ver: number;
   policy_epoch: number;
   roles: string[];
@@ -34,9 +35,21 @@ export interface UserProfile {
   cv: number;
 }
 
-/** 凭会话 Cookie 换取 cv=2 业务 JWT (10min) */
+/** 凭会话 Cookie 向 Java 认证中心换取最小身份 JWT (10min) */
 export async function fetchToken(): Promise<TokenResponse> {
   const resp = await adminClient.post<TokenResponse>('/auth/token');
+  return resp.data;
+}
+
+/** 凭最小身份 JWT 向 Python 权限真源拉取当前登录员工实时权限上下文 */
+export async function fetchMyProfile(accessToken: string): Promise<UserProfile> {
+  const resp = await axios.get<UserProfile>('/api/v1/auth/me', {
+    timeout: 15000,
+    headers: {
+      Authorization: `Bearer ${accessToken}`,
+      'Content-Type': 'application/json',
+    },
+  });
   return resp.data;
 }
 

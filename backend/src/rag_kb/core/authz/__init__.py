@@ -20,6 +20,7 @@ from rag_kb.core.authz.kb_resolver import (
 from rag_kb.core.authz.models import (
     AccessibleKnowledgeBase,
     EffectiveAuthzContext,
+    RoleAuthorizationUnit,
     is_path_under_prefix,
     normalize_dept_path,
 )
@@ -31,6 +32,7 @@ from rag_kb.core.authz.sql_filters import (
 
 __all__ = [
     "EffectiveAuthzContext",
+    "RoleAuthorizationUnit",
     "AccessibleKnowledgeBase",
     "normalize_dept_path",
     "is_path_under_prefix",

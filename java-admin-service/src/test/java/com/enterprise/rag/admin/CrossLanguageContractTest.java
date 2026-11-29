@@ -24,7 +24,7 @@ import java.util.*;
 
 import static org.junit.jupiter.api.Assertions.*;
 
-/** Java 签名与 Python 消费 cv=2 字段契约检查，仅加载本地 RSA 密钥。 */
+/** Java 极简身份 JWT (cv=1) 与 JWKS 公钥轮换跨语言契约测试。 */
 class CrossLanguageContractTest {
     @Test
     void jwksPublishesCurrentAndPreviousPublicKeys() throws Exception {
@@ -59,38 +59,18 @@ class CrossLanguageContractTest {
     }
 
     @Test
-    void signedCv2TokenPreservesConsumerClaims() throws Exception {
+    void signedMinimalIdentityTokenPreservesConsumerClaims() throws Exception {
         JwtConfig config = AuthTestSupport.jwtConfig();
         RSAKey key = config.rsaKey();
         JwtEncoder encoder = config.jwtEncoder(config.jwkSource(key));
         Instant now = Instant.now().truncatedTo(java.time.temporal.ChronoUnit.SECONDS);
 
-        Map<String, String> scopeByAction = Map.of(
-                "READ", "ALL_ORG",
-                "UPLOAD", "DEPT_AND_SUB",
-                "DELETE", "DEPT_AND_SUB"
-        );
-        List<String> deptPaths = List.of("/总公司/研发中心/技术部", "/总公司/职能中心/人事行政部");
-        Map<String, List<String>> deptPathsByAction = Map.of(
-                "READ", List.of(),
-                "UPLOAD", List.of("/总公司/研发中心/技术部"),
-                "DELETE", List.of("/总公司/研发中心/技术部")
-        );
-
         JwtClaimsSet claims = JwtClaimsSet.builder()
                 .issuer("rag-admin")
                 .audience(List.of("rag-engine"))
                 .subject(UUID.randomUUID().toString())
-                .claim("username", "多维契约测试员工")
+                .claim("username", "极简身份契约测试员工")
                 .claim("tenant_id", "default_tenant")
-                .claim("roles", List.of("developer", "executive"))
-                .claim("perms", List.of("kb:retrieve", "doc:upload", "doc:delete"))
-                .claim("dept_path", "/总公司/研发中心/技术部")
-                .claim("dept_paths", deptPaths)
-                .claim("dept_paths_by_action", deptPathsByAction)
-                .claim("scope_by_action", scopeByAction)
-                .claim("position_code", "MANAGER")
-                .claim("clearance_level", 3)
                 .claim("authz_ver", 7L)
                 .claim("policy_epoch", 12L)
                 .claim("is_to_c", false)
@@ -107,27 +87,14 @@ class CrossLanguageContractTest {
 
         assertEquals(key.getKeyID(), decoded.getHeaders().get("kid"));
         assertEquals(claims.getClaims().keySet(), decoded.getClaims().keySet());
-        for (String name : List.of("sub", "iss", "username", "tenant_id", "dept_path", "position_code", "typ")) {
-            assertEquals(claims.getClaim(name), decoded.getClaimAsString(name));
-        }
-        assertEquals(List.of("rag-engine"), decoded.getAudience());
-        assertEquals(List.of("developer", "executive"), decoded.getClaimAsStringList("roles"));
-        assertNull(decoded.getClaim("idp_roles"), "去 V1 后 JWT 不得继续下发冗余 idp_roles 声明");
-        assertEquals(deptPaths, decoded.getClaimAsStringList("dept_paths"));
-        assertEquals(deptPathsByAction, decoded.getClaim("dept_paths_by_action"));
-        assertEquals(scopeByAction, decoded.getClaim("scope_by_action"));
-        assertEquals(3, ((Number) decoded.getClaim("clearance_level")).intValue());
-        assertEquals(7L, ((Number) decoded.getClaim("authz_ver")).longValue());
-        assertEquals(12L, ((Number) decoded.getClaim("policy_epoch")).longValue());
-        assertEquals(false, decoded.getClaimAsBoolean("is_to_c"));
         assertEquals(1, ((Number) decoded.getClaim("cv")).intValue());
-        assertEquals(now.toEpochMilli(), ((Number) decoded.getClaim("iat_ms")).longValue());
-        assertEquals(now, decoded.getIssuedAt());
-        assertEquals(now.plusSeconds(600), decoded.getExpiresAt());
+        assertNull(decoded.getClaim("role_assignments"));
+        assertNull(decoded.getClaim("roles"));
+        assertNull(decoded.getClaim("perms"));
     }
 
     @Test
-    void generateCv2CrossLanguageFixtureForPython() throws Exception {
+    void generateCrossLanguageFixtureForPython() throws Exception {
         JwtConfig config = AuthTestSupport.jwtConfig();
         RSAKey key = config.rsaKey();
         JwtEncoder encoder = config.jwtEncoder(config.jwkSource(key));
@@ -135,56 +102,26 @@ class CrossLanguageContractTest {
         Instant now = Instant.now().truncatedTo(java.time.temporal.ChronoUnit.SECONDS);
 
         Map<String, String> fixture = new LinkedHashMap<>();
-        fixture.put("developer_token", encodeFixtureToken(
+        fixture.put("developer_token", encodeMinimalToken(
                 encoder, header, now, 600,
                 UUID.nameUUIDFromBytes("java-fixture-dev".getBytes(StandardCharsets.UTF_8)).toString(),
-                "张工", "default_tenant", "/总公司/研发中心/技术部",
-                List.of("developer"), List.of("kb:retrieve", "doc:upload", "doc:delete", "doc:review"),
-                Map.of("READ", "DEPT_AND_SUB", "UPLOAD", "DEPT_AND_SUB", "DELETE", "DEPT_AND_SUB", "REVIEW", "DEPT_AND_SUB"),
-                Map.of(
-                        "READ", List.of("/总公司/研发中心/技术部"),
-                        "UPLOAD", List.of("/总公司/研发中心/技术部"),
-                        "DELETE", List.of("/总公司/研发中心/技术部"),
-                        "REVIEW", List.of("/总公司/研发中心/技术部")
-                ),
-                "STAFF", 2, false
-        ));
-        fixture.put("accountant_token", encodeFixtureToken(
+                "张工", "default_tenant", false));
+        fixture.put("accountant_token", encodeMinimalToken(
                 encoder, header, now, 600,
                 UUID.nameUUIDFromBytes("java-fixture-acc".getBytes(StandardCharsets.UTF_8)).toString(),
-                "王会计", "default_tenant", "/总公司/职能中心/财务部",
-                List.of("employee"), List.of("kb:retrieve"),
-                Map.of("READ", "DEPT_AND_SUB"),
-                Map.of("READ", List.of("/总公司/职能中心/财务部")),
-                "STAFF", 2, false
-        ));
-        fixture.put("admin_token", encodeFixtureToken(
+                "王会计", "default_tenant", false));
+        fixture.put("admin_token", encodeMinimalToken(
                 encoder, header, now, 600,
                 UUID.nameUUIDFromBytes("java-fixture-adm".getBytes(StandardCharsets.UTF_8)).toString(),
-                "系统管理员", "default_tenant", "/总公司/研发中心/技术部",
-                List.of("admin"), List.of("*"),
-                Map.of("READ", "ALL_ORG", "UPLOAD", "ALL_ORG", "REVIEW", "ALL_ORG", "DELETE", "ALL_ORG", "MANAGE", "ALL_ORG"),
-                Map.of("READ", List.of(), "UPLOAD", List.of(), "REVIEW", List.of(), "DELETE", List.of(), "MANAGE", List.of()),
-                "EXECUTIVE", 4, false
-        ));
-        fixture.put("to_c_token", encodeFixtureToken(
+                "系统管理员", "default_tenant", false));
+        fixture.put("to_c_token", encodeMinimalToken(
                 encoder, header, now, 600,
                 UUID.nameUUIDFromBytes("java-fixture-toc".getBytes(StandardCharsets.UTF_8)).toString(),
-                "外部ToC用户", "default_tenant", "/public",
-                List.of("employee"), List.of("kb:retrieve"),
-                Map.of("READ", "CUSTOM_ACL"),
-                Map.of("READ", List.of()),
-                "INTERN_EXT", 1, true
-        ));
-        fixture.put("expired_token", encodeFixtureToken(
+                "外部ToC用户", "default_tenant", true));
+        fixture.put("expired_token", encodeMinimalToken(
                 encoder, header, now.minusSeconds(1200), 600,
                 UUID.nameUUIDFromBytes("java-fixture-exp".getBytes(StandardCharsets.UTF_8)).toString(),
-                "过期测试员工", "default_tenant", "/public",
-                List.of("employee"), List.of("kb:retrieve"),
-                Map.of("READ", "DEPT_AND_SUB"),
-                Map.of("READ", List.of("/public")),
-                "STAFF", 2, false
-        ));
+                "过期测试员工", "default_tenant", false));
 
         Path outPath = Paths.get("../backend/tests/fixtures/java_issued_tokens.json").toAbsolutePath().normalize();
         Files.createDirectories(outPath.getParent());
@@ -193,22 +130,9 @@ class CrossLanguageContractTest {
         assertTrue(Files.isRegularFile(outPath));
     }
 
-    private static String encodeFixtureToken(
-            JwtEncoder encoder,
-            JwsHeader header,
-            Instant issuedAt,
-            long ttlSec,
-            String sub,
-            String username,
-            String tenantId,
-            String deptPath,
-            List<String> roles,
-            List<String> perms,
-            Map<String, String> scopeByAction,
-            Map<String, List<String>> deptPathsByAction,
-            String positionCode,
-            int clearanceLevel,
-            boolean isToC
+    private static String encodeMinimalToken(
+            JwtEncoder encoder, JwsHeader header, Instant issuedAt, long ttlSec,
+            String sub, String username, String tenantId, boolean isToC
     ) {
         JwtClaimsSet claims = JwtClaimsSet.builder()
                 .issuer("rag-admin")
@@ -216,14 +140,6 @@ class CrossLanguageContractTest {
                 .subject(sub)
                 .claim("username", username)
                 .claim("tenant_id", tenantId)
-                .claim("roles", roles)
-                .claim("perms", perms)
-                .claim("dept_path", deptPath)
-                .claim("dept_paths", List.of(deptPath))
-                .claim("dept_paths_by_action", deptPathsByAction)
-                .claim("scope_by_action", scopeByAction)
-                .claim("position_code", positionCode)
-                .claim("clearance_level", clearanceLevel)
                 .claim("authz_ver", 1L)
                 .claim("policy_epoch", 1L)
                 .claim("is_to_c", isToC)

@@ -14,7 +14,7 @@ from sqlalchemy.dialects.postgresql import ARRAY
 
 from rag_kb.core.authz.models import format_kb_full_path
 from rag_kb.core.authz.sql_filters import apply_document_authz_join_and_filter
-from rag_kb.core.constants import KbAction
+from rag_kb.core.constants import Permissions
 from rag_kb.db.models import Document, DocumentChunk
 
 
@@ -38,7 +38,7 @@ def apply_filters(
     stmt = apply_document_authz_join_and_filter(
         stmt=stmt,
         ctx=authz_filter_spec,
-        action=KbAction.READ.value,
+        action=Permissions.KB_RETRIEVE.value,
         kb_ids=kb_ids,
     )
 

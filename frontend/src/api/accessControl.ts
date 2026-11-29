@@ -7,20 +7,17 @@ import type {
   AdminKnowledgeBase,
   AdminPosition,
   AdminRole,
+  AdminUserRoleAssignment,
   AdminUserSummary,
-  DataScope,
   GrantEffect,
   GrantSubjectType,
   KbAction,
   KbVisibility,
+  Scope,
 } from '../types/authz';
 
-/**
- * 统一复用 apiClient (/api/v1/*) 对接 Python 单一权限治理与策略决策中心：
- * Java 认证网关仅负责 OIDC 登录与 JWT 签发；所有知识库/ACL/映射治理接口统一走 /api/v1/admin/*。
- */
 export const accessControlApi = {
-  async listAccessibleKnowledgeBases(action: KbAction = 'READ'): Promise<AccessibleKnowledgeBase[]> {
+  async listAccessibleKnowledgeBases(action: KbAction = 'kb:retrieve'): Promise<AccessibleKnowledgeBase[]> {
     return apiClient.get('/knowledge-bases', { params: { action } });
   },
 
@@ -45,27 +42,43 @@ export const accessControlApi = {
     positionName: string;
     rankOrder: number;
     defaultClearanceLevel: number;
-    minAllowedClearance: number;
-    maxAllowedClearance: number;
     description?: string;
     reason?: string;
   }): Promise<AdminPosition> {
     return apiClient.put('/admin/positions', payload);
   },
+
   async listRoles(): Promise<AdminRole[]> {
     return apiClient.get('/admin/roles');
   },
   async upsertRole(payload: {
     roleCode: string;
     roleName: string;
-    dataScope: DataScope;
+    maxScope: Scope;
     permissions: string[];
-    allowedPositions: string[];
-    allowedDeptPrefixes: string[];
-    primaryDeptOnly: boolean;
+    allowedPositions?: string[] | null;
     reason?: string;
   }): Promise<AdminRole> {
     return apiClient.put('/admin/roles', payload);
+  },
+
+  async listUserAssignments(userId: string): Promise<AdminUserRoleAssignment[]> {
+    return apiClient.get(`/admin/users/${userId}/assignments`);
+  },
+  async createUserAssignment(
+    userId: string,
+    payload: {
+      roleCode: string;
+      scope: Scope;
+      departmentId?: string;
+      expiresAt?: string | null;
+      reason?: string;
+    }
+  ): Promise<AdminUserRoleAssignment> {
+    return apiClient.post(`/admin/users/${userId}/assignments`, payload);
+  },
+  async revokeUserAssignment(userId: string, assignmentId: string): Promise<any> {
+    return apiClient.delete(`/admin/users/${userId}/assignments/${assignmentId}`);
   },
 
   async listKnowledgeBases(): Promise<AdminKnowledgeBase[]> {

@@ -14,7 +14,7 @@ from rag_kb.core.authz import (
     validate_requested_kb_ids,
 )
 from rag_kb.core.config import settings
-from rag_kb.core.constants import KbAction, Permissions
+from rag_kb.core.constants import Permissions
 from rag_kb.core.logging.audit import record_audit_log
 from rag_kb.core.rate_limit import (
     enforce_user_rate_limit,
@@ -124,7 +124,7 @@ async def search_endpoint(
     )
 
     # 校验前端传入的 kb_ids（任一无权 kb_id 立即 403 拦截并记录拒绝审计）
-    authorized_kb_ids = await validate_requested_kb_ids(db, user, request.kb_ids, action=KbAction.READ.value)
+    authorized_kb_ids = await validate_requested_kb_ids(db, user, request.kb_ids, action=Permissions.KB_RETRIEVE.value)
 
     is_safe, error_msg = validate_prompt_security(request.query)
     if not is_safe:
@@ -254,7 +254,7 @@ async def chat_endpoint(
         limit=settings.RATE_LIMIT_RETRIEVAL_PER_MINUTE,
     )
 
-    authorized_kb_ids = await validate_requested_kb_ids(db, user, request.kb_ids, action=KbAction.READ.value)
+    authorized_kb_ids = await validate_requested_kb_ids(db, user, request.kb_ids, action=Permissions.KB_RETRIEVE.value)
 
     active_stream_slot = await acquire_chat_stream_slot(tenant_id=user.tenant_id, user_id=user.user_id)
 

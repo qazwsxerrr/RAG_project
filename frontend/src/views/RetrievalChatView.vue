@@ -22,7 +22,7 @@
 
       <!-- 右侧控制区 -->
       <div class="flex items-center flex-wrap sm:flex-nowrap gap-2 text-xs max-w-full py-0.5">
-        <!-- 知识库多选器（由 /api/v1/knowledge-bases?action=READ 实时驱动） -->
+        <!-- 知识库多选器（由 /api/v1/knowledge-bases?action=kb:retrieve 实时驱动） -->
         <div class="relative shrink-0" ref="kbDropdownRef">
           <button
             type="button"
@@ -341,7 +341,7 @@ onMounted(async () => {
   }
 
   try {
-    readableKbs.value = await accessControlApi.listAccessibleKnowledgeBases('READ');
+    readableKbs.value = await accessControlApi.listAccessibleKnowledgeBases('kb:retrieve');
   } catch (err) {
     console.warn('加载授权知识库目录失败:', err);
   }

@@ -72,9 +72,11 @@ from rag_kb.db.models import (
     Department,
     Document,
     KnowledgeBase,
+    Role,
     SysUser,
     TenantPolicyEpoch,
     UserDepartment,
+    UserRoleAssignment,
 )
 from rag_kb.db.session import AsyncSessionLocal
 from rag_kb.utils.oss import oss_service
@@ -146,6 +148,25 @@ async def _ephemeral_db_user(
                 is_primary=True,
             )
         )
+
+        # 按精简后直接角色分配架构：直接落库 user_role_assignments
+        for rc in roles:
+            role_obj = await db.get(Role, (tenant_id, rc))
+            assert role_obj is not None, f"角色模板 {rc} 不存在"
+            scope = "ORG" if str(role_obj.max_scope).upper() == "ORG" else "DEPARTMENT"
+            db.add(
+                UserRoleAssignment(
+                    id=uuid.uuid4(),
+                    tenant_id=tenant_id,
+                    user_id=user_id,
+                    role_code=rc,
+                    scope=scope,
+                    department_id=None if scope == "ORG" else dept.id,
+                    source="ADMIN",
+                    status="ACTIVE",
+                    reason="step8_ephemeral_direct",
+                )
+            )
         await db.commit()
 
     clear_authz_cache()
@@ -210,8 +231,11 @@ async def test_01_valid_cv1_rs256_token_and_db_truth_resolution():
         assert ctx.tenant_id == "default_tenant"
         assert ctx.dept_path == "/总公司/研发中心/技术部"
         assert "/总公司/研发中心/技术部" in ctx.dept_paths
-        assert ctx.dept_paths_by_action.get("READ") == ["/总公司/研发中心/技术部"]
+        assert ctx.user_clearance_ceiling == 2
         assert ctx.effective_clearance == 2
+        assert len(ctx.role_assignments) == 1
+        assert ctx.role_assignments[0].role_code == "developer"
+        assert ctx.role_assignments[0].department_path == "/总公司/研发中心/技术部"
         assert ctx.has_permission("kb:retrieve") is True
         assert ctx.has_permission("doc:upload") is True
         assert ctx.has_permission("system:admin") is False
@@ -260,22 +284,15 @@ async def test_02_invalid_tampered_and_legacy_cv2_jwt_raises_401():
         await get_current_user(authorization=f"Bearer {bool_cv_token}")
     assert exc.value.status_code == 401
 
-    # 缺少 cv=1 必填声明 (如 scope_by_action 或 dept_paths_by_action)
+    # 缺少最小身份 JWT 必填声明 (authz_ver / policy_epoch / tenant_id)
     now_ms = int(time.time() * 1000)
     now = now_ms // 1000
-    missing_claim_payload = {
+    base_payload = {
         "sub": str(uuid.uuid4()),
         "tenant_id": "default_tenant",
         "username": "u1",
-        "dept_path": "/public",
-        "dept_paths": ["/public"],
-        "dept_paths_by_action": {},
-        "position_code": "STAFF",
-        "clearance_level": 2,
         "authz_ver": 1,
         "policy_epoch": 1,
-        "roles": [],
-        "perms": [],
         "is_to_c": False,
         "cv": 1,
         "typ": "access",
@@ -285,20 +302,14 @@ async def test_02_invalid_tampered_and_legacy_cv2_jwt_raises_401():
         "iss": "rag-admin",
         "aud": "rag-engine",
     }
-    missing_token = jwt.encode(missing_claim_payload, PRIVATE_KEY_PEM, algorithm="RS256")
-    with pytest.raises(HTTPException) as exc:
-        await get_current_user(authorization=f"Bearer {missing_token}")
-    assert exc.value.status_code == 401
-    assert "scope_by_action" in exc.value.detail
-
-    missing_dpa_payload = dict(missing_claim_payload)
-    missing_dpa_payload.pop("dept_paths_by_action")
-    missing_dpa_payload["scope_by_action"] = {"READ": "DEPT_AND_SUB"}
-    missing_dpa_token = jwt.encode(missing_dpa_payload, PRIVATE_KEY_PEM, algorithm="RS256")
-    with pytest.raises(HTTPException) as exc:
-        await get_current_user(authorization=f"Bearer {missing_dpa_token}")
-    assert exc.value.status_code == 401
-    assert "dept_paths_by_action" in exc.value.detail
+    for missing_field in ("authz_ver", "policy_epoch", "tenant_id"):
+        bad_payload = dict(base_payload)
+        bad_payload.pop(missing_field)
+        bad_token = jwt.encode(bad_payload, PRIVATE_KEY_PEM, algorithm="RS256")
+        with pytest.raises(HTTPException) as exc:
+            await get_current_user(authorization=f"Bearer {bad_token}")
+        assert exc.value.status_code == 401
+        assert missing_field in exc.value.detail
 
 
 @pytest.mark.asyncio
@@ -364,10 +375,12 @@ async def test_05_auth_me_and_permission_enforcement():
             assert body["cv"] == 1
             assert "idp_roles" not in body
             assert body["position_code"] == "STAFF"
+            assert body["user_clearance_ceiling"] == 2
             assert body["effective_clearance"] == 2
             assert "/总公司/研发中心/技术部" in body["dept_paths"]
-            assert isinstance(body["scope_by_action"], dict)
-            assert isinstance(body["dept_paths_by_action"], dict)
+            assert isinstance(body["role_assignments"], list) and len(body["role_assignments"]) == 1
+            assert "scope_by_action" not in body
+            assert "dept_paths_by_action" not in body
 
             r_del = await client.get("/api/v1/protected-delete", headers={"Authorization": f"Bearer {token}"})
             assert r_del.status_code == 403
@@ -390,40 +403,50 @@ async def test_06_cross_language_java_issued_cv1_tokens_contract():
     assert fixture_path.is_file(), generate_hint
     tokens = json.loads(fixture_path.read_text(encoding="utf-8"))
 
-    # 先校验所有活跃令牌的 cv=1 声明与短有效期 (<= 30 min)
+    # 先校验所有活跃令牌符合精简最小身份 JWT 契约（零膨胀权限字段）与短有效期 (<= 30 min)
     for key_name in ("developer_token", "accountant_token", "admin_token", "to_c_token"):
         unverified = jwt.decode(tokens[key_name], options={"verify_signature": False})
         assert unverified["cv"] == 1, f"{key_name} 必须为 cv=1 契约"
-        assert "idp_roles" not in unverified, f"{key_name} 不得包含已下线的 idp_roles"
+        for stripped_key in (
+            "idp_roles",
+            "scope_by_action",
+            "dept_paths_by_action",
+            "role_assignments",
+            "roles",
+            "perms",
+            "dept_paths",
+            "position_code",
+            "user_clearance_ceiling",
+            "clearance_level",
+        ):
+            assert stripped_key not in unverified, f"{key_name} 不得包含冗余权限字段 {stripped_key}"
         assert 60 <= (int(unverified["exp"]) - int(unverified["iat"])) <= 1800
         assert "iat_ms" in unverified
-        assert "scope_by_action" in unverified
-        assert "dept_paths_by_action" in unverified
-        assert "dept_paths" in unverified
-        assert "position_code" in unverified
-        assert "clearance_level" in unverified
         assert "authz_ver" in unverified
         assert "policy_epoch" in unverified
         assert int(unverified["exp"]) > int(time.time()) + 30, generate_hint
 
-    # 为 fixture 中的真实 user sub 在 DB 中对齐对应用户记录，验证全链路验签 + DB 核验
+    # 为 fixture 中的真实 user sub 在 DB 中对齐对应用户记录与授权单元，验证全链路验签 + DB 单一真源核验
+    fixture_profiles = {
+        "developer_token": ("STAFF", "/总公司/研发中心/技术部", "developer", "DEPARTMENT"),
+        "accountant_token": ("STAFF", "/总公司/职能中心/财务部", "employee", "DEPARTMENT"),
+        "admin_token": ("EXECUTIVE", "/总公司", "admin", "ORG"),
+    }
     created_user_ids: List[uuid.UUID] = []
     async with AsyncSessionLocal() as db:
-        epoch = await db.get(TenantPolicyEpoch, "default_tenant")
-        epoch_val = int(epoch.policy_epoch) if epoch else 1
-
-        for key_name in ("developer_token", "accountant_token", "admin_token"):
+        for key_name, (pos_code, d_path, r_code, scope) in fixture_profiles.items():
             claims = jwt.decode(tokens[key_name], options={"verify_signature": False})
             uid = uuid.UUID(str(claims["sub"]))
+            tid = str(claims["tenant_id"])
             existing = await db.get(SysUser, uid)
             if existing is None:
                 user = SysUser(
                     id=uid,
-                    tenant_id=str(claims["tenant_id"]),
+                    tenant_id=tid,
                     external_id=f"java-fixture-{uid.hex[:8]}",
                     id_source="oidc:java-fixture",
                     real_name=str(claims["username"]),
-                    position_code=str(claims["position_code"]),
+                    position_code=pos_code,
                     authz_version=int(claims["authz_ver"]),
                     is_active=True,
                 )
@@ -431,29 +454,36 @@ async def test_06_cross_language_java_issued_cv1_tokens_contract():
                 await db.flush()
                 dept = (
                     await db.execute(
-                        select(Department).where(
-                            Department.tenant_id == str(claims["tenant_id"]),
-                            Department.path == str(claims["dept_path"]),
-                        )
+                        select(Department).where(Department.tenant_id == tid, Department.path == d_path)
                     )
                 ).scalar_one_or_none()
                 if dept is not None:
                     db.add(
                         UserDepartment(
                             id=uuid.uuid4(),
-                            tenant_id=str(claims["tenant_id"]),
+                            tenant_id=tid,
                             user_id=uid,
                             department_id=dept.id,
                             dept_path=dept.path,
                             is_primary=True,
                         )
                     )
+                db.add(
+                    UserRoleAssignment(
+                        id=uuid.uuid4(),
+                        tenant_id=tid,
+                        user_id=uid,
+                        role_code=r_code,
+                        scope=scope,
+                        department_id=None if scope != "DEPARTMENT" else (dept.id if dept else None),
+                        source="ADMIN",
+                        status="ACTIVE",
+                        reason="java_fixture_contract_test",
+                    )
+                )
                 created_user_ids.append(uid)
             else:
-                # 同步 authz_version 与 policy_epoch 以匹配刚生成的 fixture
                 existing.authz_version = int(claims["authz_ver"])
-            if epoch is not None and int(claims["policy_epoch"]) != epoch_val:
-                pass
         await db.commit()
 
     clear_authz_cache()
@@ -961,31 +991,25 @@ async def test_10_real_oss_range_preview_sliding_ticket_and_channel_monitoring()
 
 
 def test_11_cross_stack_permission_constants_static_alignment():
-    """测试 11: 静态扫描 V1/V2/V5 SQL、Java PermissionResolver、Python Permissions 与前端 PERMISSIONS 字典对齐"""
+    """测试 11: 静态扫描 Python 单一权限真源与前端 PERMISSIONS 精确对齐，确认 Java 侧双轨解析器与旧迁移目录已彻底清除"""
     repo_root = Path(__file__).resolve().parent.parent.parent
-    assert "user:authz:manage" not in KNOWN_PERMISSION_VALUES
+    expected_seven = {
+        "kb:retrieve",
+        "doc:upload",
+        "doc:review",
+        "doc:delete",
+        "kb:manage",
+        "doc:classify",
+        "system:admin",
+    }
+    assert KNOWN_PERMISSION_VALUES == expected_seven
+    for retired in ("*", "kb:grant", "security:classify", "security:declassify", "user:authz:manage"):
+        assert retired not in KNOWN_PERMISSION_VALUES
 
-    for sql_rel in (
-        "java-admin-service/src/main/resources/db/migration/V1__rbac.sql",
-        "java-admin-service/src/main/resources/db/migration/V2__enterprise_multidim_authz.sql",
-    ):
-        sql_text = (repo_root / sql_rel).read_text(encoding="utf-8")
-        sql_perms = set(re.findall(r'"(\*|[a-z]+(?::[a-z_]+)+)"', sql_text))
-        sql_perms.discard("user:authz:manage")
-        assert sql_perms.issubset(KNOWN_PERMISSION_VALUES), f"{sql_rel} 存在未知权限点: {sql_perms - KNOWN_PERMISSION_VALUES}"
-
-    v5_text = (repo_root / "java-admin-service/src/main/resources/db/migration/V5__abac_attribute_constraints.sql").read_text(
-        encoding="utf-8"
-    )
-    assert '"user:authz:manage"' not in v5_text
-
-    java_resolver = (
-        repo_root / "java-admin-service/src/main/java/com/enterprise/rag/admin/identity/PermissionResolver.java"
-    ).read_text(encoding="utf-8")
-    java_perms = set(
-        re.findall(r'"(\*|[a-z]+(?::[a-z_]+)+)"', java_resolver.split("KNOWN_PERMISSIONS")[1].split(";")[0])
-    )
-    assert java_perms == KNOWN_PERMISSION_VALUES
+    # 确认 V1~V7 Flyway 迁移目录与 Java 双轨权限解析器已彻底清除
+    assert not (repo_root / "java-admin-service/src/main/resources/db/migration").exists()
+    assert not (repo_root / "java-admin-service/src/main/java/com/enterprise/rag/admin/identity/PermissionResolver.java").exists()
+    assert not (repo_root / "java-admin-service/src/main/java/com/enterprise/rag/admin/identity/AuthzPolicyQueryDao.java").exists()
 
     fe_auth = (repo_root / "frontend/src/stores/auth.ts").read_text(encoding="utf-8")
     assert "withTokenUrl" not in fe_auth
@@ -993,7 +1017,7 @@ def test_11_cross_stack_permission_constants_static_alignment():
     fe_perms = set(
         re.findall(r"'(\*|[a-z]+(?::[a-z_]+)+)'", fe_auth.split("PERMISSIONS =")[1].split("as const")[0])
     )
-    assert fe_perms == KNOWN_PERMISSION_VALUES
+    assert fe_perms == expected_seven
 
 
 @pytest.mark.asyncio

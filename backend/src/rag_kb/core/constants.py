@@ -1,70 +1,69 @@
-"""src/rag_kb/core/constants.py —— 全局权限点、四档组织范围、L1-L4 密级与入库状态枚举。
+"""src/rag_kb/core/constants.py —— 极简带范围 RBAC + 少量 ABAC 全局常量单一事实源。
 
-作为 Python 与 Java / V2__enterprise_multidim_authz.sql / V4__remove_dept_only_data_scope.sql 对齐的单一事实源：
-1. Permissions: 11 个标准操作权限点；
-2. DataScope: 3 档组织范围（CUSTOM_ACL / DEPT_AND_SUB / ALL_ORG）及优先级权重；
-3. KbAction & ACTION_TO_PERMISSION: 五大资源动作与操作权限点的严格映射；
+跨 Python / Vue 严格对齐：
+1. Permissions: 7 个原子权限点（彻底取消通配符 *、kb:grant 与拆分定密/降密编码）；
+2. KB_ACL_ACTIONS: 单知识库 ACL (kb_grants.action) 允许复用的 5 个资源操作权限点；
+3. Scope: 单一范围枚举（ACL_ONLY < DEPARTMENT < ORG）；
 4. ClassificationLevel: L1-L4 密级枚举与文案；
 5. IngestStatus & STEP_NAMES: 11 步入库流水线状态。
 """
 
 from enum import Enum, IntEnum
-from typing import Dict, List, Set
+from typing import Dict, FrozenSet, List, Set
 
 
 class Permissions(str, Enum):
-    """全局 RBAC 权限点单一事实源（与 V1/V2 SQL 及 Java PermissionResolver 严格对齐）"""
-    ALL = "*"
+    """全局 7 个原子权限点单一事实源（与 Java PermissionResolver & 前端严格对齐）"""
+
     KB_RETRIEVE = "kb:retrieve"
     DOC_UPLOAD = "doc:upload"
-    DOC_DELETE = "doc:delete"
     DOC_REVIEW = "doc:review"
-    SYSTEM_ADMIN = "system:admin"
+    DOC_DELETE = "doc:delete"
     KB_MANAGE = "kb:manage"
-    KB_GRANT = "kb:grant"
-    SECURITY_CLASSIFY = "security:classify"
-    SECURITY_DECLASSIFY = "security:declassify"
+    DOC_CLASSIFY = "doc:classify"
+    SYSTEM_ADMIN = "system:admin"
 
 
 KNOWN_PERMISSION_VALUES: Set[str] = {p.value for p in Permissions}
 
+ALL_ADMIN_PERMISSIONS: List[str] = [p.value for p in Permissions]
 
-class DataScope(str, Enum):
-    """三档组织范围枚举（CUSTOM_ACL / DEPT_AND_SUB / ALL_ORG）"""
-    CUSTOM_ACL = "CUSTOM_ACL"
-    DEPT_AND_SUB = "DEPT_AND_SUB"
-    ALL_ORG = "ALL_ORG"
+# 单知识库 ACL (kb_grants.action) 与资源守卫唯一允许的 5 个资源操作权限点
+KB_ACL_ACTIONS: FrozenSet[str] = frozenset({
+    Permissions.KB_RETRIEVE.value,
+    Permissions.DOC_UPLOAD.value,
+    Permissions.DOC_REVIEW.value,
+    Permissions.DOC_DELETE.value,
+    Permissions.KB_MANAGE.value,
+})
 
 
-DATA_SCOPE_WEIGHTS: Dict[str, int] = {
-    DataScope.CUSTOM_ACL.value: 20,
-    DataScope.DEPT_AND_SUB.value: 40,
-    DataScope.ALL_ORG.value: 50,
+class Scope(str, Enum):
+    """唯一范围枚举（ACL_ONLY < DEPARTMENT < ORG）"""
+
+    ACL_ONLY = "ACL_ONLY"
+    DEPARTMENT = "DEPARTMENT"
+    ORG = "ORG"
+
+
+SCOPE_WEIGHTS: Dict[str, int] = {
+    Scope.ACL_ONLY.value: 10,
+    Scope.DEPARTMENT.value: 20,
+    Scope.ORG.value: 30,
 }
 
-VALID_DATA_SCOPES: Set[str] = set(DATA_SCOPE_WEIGHTS.keys())
+VALID_SCOPES: Set[str] = set(SCOPE_WEIGHTS.keys())
 
 
-class KbAction(str, Enum):
-    """知识库与文档资源动作枚举"""
-    READ = "READ"
-    UPLOAD = "UPLOAD"
-    REVIEW = "REVIEW"
-    DELETE = "DELETE"
-    MANAGE = "MANAGE"
-
-
-ACTION_TO_PERMISSION: Dict[str, str] = {
-    KbAction.READ.value: Permissions.KB_RETRIEVE.value,
-    KbAction.UPLOAD.value: Permissions.DOC_UPLOAD.value,
-    KbAction.REVIEW.value: Permissions.DOC_REVIEW.value,
-    KbAction.DELETE.value: Permissions.DOC_DELETE.value,
-    KbAction.MANAGE.value: Permissions.KB_MANAGE.value,
-}
+def is_scope_within(scope: str, max_scope: str) -> bool:
+    s_w = SCOPE_WEIGHTS.get(str(scope or "").strip().upper(), -1)
+    m_w = SCOPE_WEIGHTS.get(str(max_scope or "").strip().upper(), -1)
+    return s_w > 0 and m_w > 0 and s_w <= m_w
 
 
 class ClassificationLevel(IntEnum):
     """企业文档与知识库 L1-L4 密级"""
+
     L1_PUBLIC = 1
     L2_DEPARTMENT = 2
     L3_CONFIDENTIAL = 3
@@ -110,5 +109,5 @@ STEP_NAMES: List[str] = [
     "表格回填",        # 8
     "切分",            # 9
     "向量化",          # 10
-    "入库"             # 11
+    "入库",            # 11
 ]

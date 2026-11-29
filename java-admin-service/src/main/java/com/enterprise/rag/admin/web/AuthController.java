@@ -1,7 +1,5 @@
 package com.enterprise.rag.admin.web;
 
-import com.enterprise.rag.admin.identity.PermissionResolver;
-import com.enterprise.rag.admin.identity.PermissionResolver.ResolvedPermissions;
 import com.enterprise.rag.admin.identity.RedisRevocationSync;
 import com.enterprise.rag.admin.identity.UserMappingService;
 import com.enterprise.rag.admin.identity.UserMappingService.MappedIdentity;
@@ -52,7 +50,6 @@ public class AuthController {
     private static final Set<String> ALLOWED_SCOPES = Set.of("model:llm", "model:embedding", "model:rerank", "model:vlm");
 
     private final UserMappingService userMappingService;
-    private final PermissionResolver permissionResolver;
     private final JwtEncoder jwtEncoder;
     private final RSAKey rsaKey;
     private final JWKSet publicJwkSet;
@@ -88,7 +85,6 @@ public class AuthController {
 
     public AuthController(
             UserMappingService userMappingService,
-            PermissionResolver permissionResolver,
             JwtEncoder jwtEncoder,
             RSAKey rsaKey,
             JWKSet publicJwkSet,
@@ -98,7 +94,6 @@ public class AuthController {
             RedisRevocationSync redisRevocationSync
     ) {
         this.userMappingService = Objects.requireNonNull(userMappingService, "userMappingService 不能为空");
-        this.permissionResolver = Objects.requireNonNull(permissionResolver, "permissionResolver 不能为空");
         this.jwtEncoder = Objects.requireNonNull(jwtEncoder, "jwtEncoder 不能为空");
         this.rsaKey = Objects.requireNonNull(rsaKey, "rsaKey 不能为空");
         this.publicJwkSet = Objects.requireNonNull(publicJwkSet, "publicJwkSet 不能为空");
@@ -116,7 +111,7 @@ public class AuthController {
     private record RefreshedOidcSession(
             OidcUser oidcUser,
             boolean deptsChangedInIdp,
-            boolean rolesChangedInIdp
+            boolean positionChangedInIdp
     ) {}
 
     private RefreshedOidcSession refreshOidcIdentityStrict(
@@ -156,7 +151,7 @@ public class AuthController {
             }
 
             Set<String> previousIdpDepts = new LinkedHashSet<>(UserMappingService.extractDeptPaths(effectiveOidcUser));
-            Set<String> previousRoles = new LinkedHashSet<>(UserMappingService.extractRoleCodes(effectiveOidcUser));
+            String previousPosition = UserMappingService.extractPositionCode(effectiveOidcUser);
             try {
                 OAuth2AuthorizeRequest authorizeRequest = OAuth2AuthorizeRequest
                         .withClientRegistrationId(effectiveOauthToken.getAuthorizedClientRegistrationId())
@@ -193,8 +188,8 @@ public class AuthController {
 
                 Set<String> latestIdpDepts = new LinkedHashSet<>(UserMappingService.extractDeptPaths(refreshedUser));
                 boolean deptsChanged = !Objects.equals(previousIdpDepts, latestIdpDepts);
-                boolean rolesChanged = !Objects.equals(previousRoles, new LinkedHashSet<>(UserMappingService.extractRoleCodes(refreshedUser)));
-                return new RefreshedOidcSession(refreshedUser, deptsChanged, rolesChanged);
+                boolean positionChanged = !Objects.equals(previousPosition, UserMappingService.extractPositionCode(refreshedUser));
+                return new RefreshedOidcSession(refreshedUser, deptsChanged, positionChanged);
             } catch (ResponseStatusException e) {
                 throw e;
             } catch (OAuth2AuthorizationException | OAuth2AuthenticationException ex) {
@@ -283,7 +278,7 @@ public class AuthController {
     }
 
     /**
-     * 会话换短期 cv=1 业务 JWT（含多部门、按动作范围 scope_by_action、按动作部门集合 dept_paths_by_action、职级、有效密级、双版本号）
+     * 会话换短期 cv=1 极简身份 JWT（仅含身份与双版本号，权限统一由 Python 端按 PostgreSQL 实时解析）
      */
     @PostMapping("/api/admin/auth/token")
     public Map<String, Object> exchangeToken(
@@ -297,7 +292,7 @@ public class AuthController {
 
         Instant now = Instant.now();
         String userIdStr = mapped.user().id().toString();
-        if (refreshed.deptsChangedInIdp() || refreshed.rolesChangedInIdp()
+        if (refreshed.deptsChangedInIdp() || refreshed.positionChangedInIdp()
                 || mapped.idpDepartmentsMutated() || mapped.positionMutated()) {
             redisRevocationSync.markPermissionChanged(userIdStr, System.currentTimeMillis());
         }
@@ -311,14 +306,6 @@ public class AuthController {
                 .subject(userIdStr)
                 .claim("username", mapped.user().realName())
                 .claim("tenant_id", mapped.user().tenantId())
-                .claim("roles", mapped.roleCodes())
-                .claim("perms", new ArrayList<>(mapped.permissions()))
-                .claim("dept_path", mapped.primaryDeptPath())
-                .claim("dept_paths", mapped.effectiveDeptPaths())
-                .claim("dept_paths_by_action", mapped.deptPathsByAction())
-                .claim("scope_by_action", mapped.scopeByAction())
-                .claim("position_code", mapped.user().positionCode())
-                .claim("clearance_level", mapped.effectiveClearance())
                 .claim("authz_ver", mapped.user().authzVersion())
                 .claim("policy_epoch", mapped.policyEpoch())
                 .claim("is_to_c", false)
@@ -340,42 +327,6 @@ public class AuthController {
         resp.put("token_type", "bearer");
         resp.put("expires_in", jwtTtlMinutes * 60L);
         return resp;
-    }
-
-    /**
-     * 回显当前 OIDC 登录员工完整多维权限画像 (cv=1)
-     */
-    @GetMapping("/api/admin/users/me")
-    public Map<String, Object> getMyProfile(
-            @AuthenticationPrincipal OidcUser oidcUser,
-            Authentication authentication,
-            HttpServletRequest request,
-            HttpServletResponse response
-    ) {
-        RefreshedOidcSession refreshed = refreshOidcIdentityStrict(oidcUser, authentication, request, response);
-        MappedIdentity mapped = userMappingService.mapAndProvision(refreshed.oidcUser(), refreshed.deptsChangedInIdp());
-        if (refreshed.deptsChangedInIdp() || refreshed.rolesChangedInIdp()
-                || mapped.idpDepartmentsMutated() || mapped.positionMutated()) {
-            redisRevocationSync.markPermissionChanged(mapped.user().id().toString(), System.currentTimeMillis());
-        }
-
-        Map<String, Object> me = new LinkedHashMap<>();
-        me.put("user_id", mapped.user().id().toString());
-        me.put("tenant_id", mapped.user().tenantId());
-        me.put("username", mapped.user().realName());
-        me.put("dept_path", mapped.primaryDeptPath());
-        me.put("dept_paths", mapped.effectiveDeptPaths());
-        me.put("dept_paths_by_action", mapped.deptPathsByAction());
-        me.put("scope_by_action", mapped.scopeByAction());
-        me.put("position_code", mapped.user().positionCode());
-        me.put("clearance_level", mapped.effectiveClearance());
-        me.put("authz_ver", mapped.user().authzVersion());
-        me.put("policy_epoch", mapped.policyEpoch());
-        me.put("roles", mapped.roleCodes());
-        me.put("perms", mapped.permissions());
-        me.put("is_to_c", false);
-        me.put("cv", 1);
-        return me;
     }
 
     private static String resolveClientOrigin(HttpServletRequest request) {

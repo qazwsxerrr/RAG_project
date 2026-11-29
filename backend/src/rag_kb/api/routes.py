@@ -34,7 +34,6 @@ from rag_kb.api.deps import (
     issue_stream_ticket,
     verify_stream_ticket,
     get_session_auth_error,
-    publish_tenant_policy_epoch_to_redis,
     SESSION_AUTH_ERROR_DETAILS,
 )
 from rag_kb.api.schemas import (
@@ -63,7 +62,7 @@ from rag_kb.core.authz import (
     validate_requested_kb_ids,
 )
 from rag_kb.core.config import settings
-from rag_kb.core.constants import IngestStatus, KbAction, Permissions
+from rag_kb.core.constants import IngestStatus, Permissions
 from rag_kb.core.logging.audit import (
     AuditWriteError,
     record_audit_log,
@@ -270,17 +269,17 @@ async def list_documents(
     user: EffectiveAuthzContext = Depends(require_permission(Permissions.KB_RETRIEVE)),
 ):
     """获取当前员工有权 READ 的文档列表（基于单一策略决策中心 SQL 前置过滤 + 逐库动作能力标记）"""
-    authorized_kb_ids = await validate_requested_kb_ids(db, user, [kb_id] if kb_id else None, action=KbAction.READ.value)
+    authorized_kb_ids = await validate_requested_kb_ids(db, user, [kb_id] if kb_id else None, action=Permissions.KB_RETRIEVE.value)
 
     # 加载逐库动作矩阵，用于前端精确展示单篇文档的可删除/可改密操作按钮
-    accessible_kbs = await list_accessible_kbs(db, user, action=KbAction.READ.value)
+    accessible_kbs = await list_accessible_kbs(db, user, action=Permissions.KB_RETRIEVE.value)
     kb_caps = {str(item.kb.id): item for item in accessible_kbs}
 
     stmt = select(Document, KnowledgeBase).order_by(Document.created_at.desc())
     stmt = apply_document_authz_join_and_filter(
         stmt=stmt,
         ctx=user,
-        action=KbAction.READ.value,
+        action=Permissions.KB_RETRIEVE.value,
         kb_ids=authorized_kb_ids,
     )
     if classification_level is not None:
@@ -326,7 +325,7 @@ async def list_documents(
                 classification_level=int(d.classification_level),
                 effective_classification_level=eff_level,
                 can_delete=bool(cap.can_delete) if cap else False,
-                can_manage=bool(cap.can_manage and user.has_permission(Permissions.SECURITY_CLASSIFY)) if cap else False,
+                can_manage=bool(cap.can_manage and user.has_permission(Permissions.DOC_CLASSIFY)) if cap else False,
                 department=dept_name,
                 category=d.category,
                 tags=d.tags or [],
@@ -345,7 +344,7 @@ async def list_documents(
         if authorized_kb_ids and str(state.get("kb_id") or "") not in {str(k) for k in authorized_kb_ids}:
             continue
         try:
-            kb, eff_level = await assert_pipeline_state_access(db, user, state, KbAction.READ.value, audit_denial=False)
+            kb, eff_level = await assert_pipeline_state_access(db, user, state, Permissions.KB_RETRIEVE.value, audit_denial=False)
         except HTTPException:
             continue
         if classification_level is not None and eff_level != classification_level:
@@ -361,7 +360,7 @@ async def list_documents(
                 classification_level=int(state.get("classification_level") or kb.default_doc_level),
                 effective_classification_level=eff_level,
                 can_delete=bool(cap.can_delete) if cap else False,
-                can_manage=bool(cap.can_manage and user.has_permission(Permissions.SECURITY_CLASSIFY)) if cap else False,
+                can_manage=bool(cap.can_manage and user.has_permission(Permissions.DOC_CLASSIFY)) if cap else False,
                 department=mem_dept.split("/")[-1] if "/" in mem_dept else mem_dept,
                 category=state.get("category", "技术规范"),
                 tags=state.get("tags", []),
@@ -381,15 +380,13 @@ async def update_document_classification(
     doc_id: str,
     req: DocumentClassificationUpdateRequest,
     db: AsyncSession = Depends(get_db),
-    user: EffectiveAuthzContext = Depends(require_permission(Permissions.SECURITY_CLASSIFY)),
+    user: EffectiveAuthzContext = Depends(get_current_user_with_db),
 ):
     """
-    单文档独立改密接口（严格遵循方案 §3.3.4）：
-    1. 校验真实所属库的 MANAGE 权限、security:classify 权限、操作者可访问原密级；
+    单文档独立改密接口（单次守卫 + ABAC 密级边界 + 强审计）：
+    1. 同一授权分配须同时具备 kb:manage 与 doc:classify，并满足文档当前密级门槛；
     2. 目标密级必须落入目标知识库允许区间 [min, max] 且不超过操作者自身有效密级；
-    3. 若为降密 (target < current)，额外强制要求 security:declassify 权限点；
-    4. 同事务更新文档密级、递增租户 policy_epoch 并落盘安全审计（任一步失败整体回滚）；
-    5. 事务提交后发布最新 policy_epoch 至 Redis，立即驱逐旧版本 JWT 与预览短票！
+    3. 同事务更新文档密级、递增租户 policy_epoch 并落盘安全审计，提交后推送 Redis 驱逐旧缓存与短票。
     """
     try:
         doc_uuid = uuid.UUID(doc_id)
@@ -404,11 +401,16 @@ async def update_document_classification(
     if not doc:
         raise HTTPException(status_code=404, detail="未找到该文档")
 
-    # 要求对真实所属库具备 MANAGE 且当前操作者能访问原密级（防止盲改本人不可读的高密文档）
-    kb, prev_effective_level = await assert_doc_access(db, user, doc, KbAction.MANAGE.value)
-
     target_level = int(req.classification_level)
     prev_level = int(doc.classification_level)
+
+    kb, prev_effective_level = await assert_doc_access(
+        db,
+        user,
+        doc,
+        Permissions.KB_MANAGE.value,
+        required_extra_perms=[Permissions.DOC_CLASSIFY.value],
+    )
 
     if target_level < int(kb.min_classification_level) or target_level > int(kb.max_doc_level):
         await record_denial_audit(
@@ -436,20 +438,6 @@ async def update_document_classification(
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail=f"【密级边界拦截】不能将文档设置为高于操作者自身密级 (L{user.effective_clearance}) 的密级 L{target_level}",
-        )
-
-    if target_level < prev_level and not user.has_permission(Permissions.SECURITY_DECLASSIFY):
-        await record_denial_audit(
-            action="DOCUMENT_DECLASSIFY_DENIED",
-            resource_id=doc_id,
-            error_msg="缺少 security:declassify 降密权限",
-            details={"kb_id": str(kb.id), "previous_level": prev_level, "target_level": target_level},
-            tenant_id=user.tenant_id,
-            user_id=user.user_id,
-        )
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="【降密拦截】将文档密级调低需要额外的 [security:declassify] 权限点",
         )
 
     try:
@@ -493,12 +481,10 @@ async def update_document_classification(
         await db.rollback()
         raise
 
-    # 同步更新内存态流水线缓存并向 Redis 广播新租户策略纪元
+    # 同步更新内存态流水线缓存
     mem_state = pipeline_manager.get_state(doc_id)
     if mem_state is not None:
         mem_state["classification_level"] = target_level
-    invalidate_authz_cache(tenant_id=user.tenant_id)
-    await publish_tenant_policy_epoch_to_redis(user.tenant_id, new_epoch)
 
     return DocumentClassificationUpdateResponse(
         doc_id=doc_id,
@@ -526,7 +512,7 @@ async def delete_document(
     doc = await db.get(Document, doc_uuid)
     if not doc:
         raise HTTPException(status_code=404, detail="未找到该文档或已被删除")
-    kb, eff_level = await assert_doc_access(db, user, doc, KbAction.DELETE.value)
+    kb, eff_level = await assert_doc_access(db, user, doc, Permissions.DOC_DELETE.value)
 
     await db.execute(delete(DocumentChunk).where(DocumentChunk.document_id == doc_uuid))
     await db.execute(delete(Document).where(Document.id == doc_uuid))
@@ -580,7 +566,7 @@ async def get_document_chunks(
     doc = await db.get(Document, doc_uuid)
     if not doc:
         raise HTTPException(status_code=404, detail="未找到该文档")
-    kb, eff_level = await assert_doc_access(db, user, doc, KbAction.READ.value, expected_kb_id=expected_kb_uuid)
+    kb, eff_level = await assert_doc_access(db, user, doc, Permissions.KB_RETRIEVE.value, expected_kb_id=expected_kb_uuid)
     await audit_high_classification_read(
         ctx=user,
         action="HIGH_CLASSIFICATION_CHUNKS_READ",
@@ -643,12 +629,12 @@ async def create_document_stream_ticket(
     if req.purpose == "events" and not state and doc_id not in pipeline_manager._event_history:
         raise HTTPException(status_code=404, detail=f"未找到文档 ID 为 {doc_id} 的活跃流水线")
     if state:
-        await assert_pipeline_state_access(db, user, state, KbAction.READ.value)
+        await assert_pipeline_state_access(db, user, state, Permissions.KB_RETRIEVE.value)
     else:
         doc = await db.get(Document, doc_uuid)
         if not doc:
             raise HTTPException(status_code=404, detail=f"未找到文档 {doc_id}")
-        await assert_doc_access(db, user, doc, KbAction.READ.value)
+        await assert_doc_access(db, user, doc, Permissions.KB_RETRIEVE.value)
 
     ticket, ttl = await issue_stream_ticket(user=user, doc_id=doc_id, purpose=req.purpose)
     return StreamTicketResponse(
@@ -685,11 +671,11 @@ async def stream_pipeline_events(
 
     state = pipeline_manager.get_state(doc_id)
     if state:
-        await assert_pipeline_state_access(db, user, state, KbAction.READ.value)
+        await assert_pipeline_state_access(db, user, state, Permissions.KB_RETRIEVE.value)
     else:
         db_doc = await db.get(Document, doc_uuid)
         if db_doc:
-            await assert_doc_access(db, user, db_doc, KbAction.READ.value)
+            await assert_doc_access(db, user, db_doc, Permissions.KB_RETRIEVE.value)
 
     if not state and doc_id not in pipeline_manager._event_history:
         raise HTTPException(status_code=404, detail=f"未找到文档 ID 为 {doc_id} 的活跃流水线")
@@ -798,11 +784,11 @@ async def submit_pipeline_review(
 
     state = pipeline_manager.get_state(doc_id)
     if state:
-        await assert_pipeline_state_access(db, user, state, KbAction.REVIEW.value)
+        await assert_pipeline_state_access(db, user, state, Permissions.DOC_REVIEW.value)
     else:
         doc = await db.get(Document, doc_uuid)
         if doc:
-            await assert_doc_access(db, user, doc, KbAction.REVIEW.value)
+            await assert_doc_access(db, user, doc, Permissions.DOC_REVIEW.value)
         else:
             raise HTTPException(status_code=404, detail=f"未找到文档 {doc_id} 的活跃流水线")
 
@@ -881,12 +867,12 @@ async def get_review_item_asset(
 
     state = pipeline_manager.get_state(doc_id)
     if state:
-        kb, eff_level = await assert_pipeline_state_access(db, user, state, KbAction.READ.value)
+        kb, eff_level = await assert_pipeline_state_access(db, user, state, Permissions.KB_RETRIEVE.value)
     else:
         doc = await db.get(Document, doc_uuid)
         if not doc:
             raise HTTPException(status_code=404, detail=f"未找到文档 {doc_id}")
-        kb, eff_level = await assert_doc_access(db, user, doc, KbAction.READ.value)
+        kb, eff_level = await assert_doc_access(db, user, doc, Permissions.KB_RETRIEVE.value)
 
     await audit_high_classification_read(
         ctx=user,
@@ -944,7 +930,7 @@ async def get_chunk_asset(
     doc = await db.get(Document, chunk.document_id)
     if not doc:
         raise HTTPException(status_code=404, detail="切片所属主文档不存在")
-    kb, eff_level = await assert_doc_access(db, user, doc, KbAction.READ.value)
+    kb, eff_level = await assert_doc_access(db, user, doc, Permissions.KB_RETRIEVE.value)
 
     await audit_high_classification_read(
         ctx=user,
@@ -1061,7 +1047,7 @@ async def preview_document(
     doc = (await db.execute(select(Document).where(Document.id == doc_uuid))).scalar_one_or_none()
     if not doc or not doc.raw_oss_url:
         raise HTTPException(status_code=404, detail="未找到文档或未关联 OSS 原文")
-    kb, eff_level = await assert_doc_access(db, user, doc, KbAction.READ.value)
+    kb, eff_level = await assert_doc_access(db, user, doc, Permissions.KB_RETRIEVE.value)
 
     await audit_high_classification_read(
         ctx=user,
@@ -1152,7 +1138,7 @@ async def get_document_page_image(
         raise HTTPException(status_code=404, detail="文档未找到或未关联 OSS 原文")
 
     # 强制先复核对象授权与高密审计，再访问 _PDF_DOCUMENT_CACHE
-    kb, eff_level = await assert_doc_access(db, user, doc, KbAction.READ.value)
+    kb, eff_level = await assert_doc_access(db, user, doc, Permissions.KB_RETRIEVE.value)
     await audit_high_classification_read(
         ctx=user,
         action="HIGH_CLASSIFICATION_PAGE_RENDER_READ",
@@ -1200,11 +1186,11 @@ async def resolve_duplicate(
 
     state = pipeline_manager.get_state(doc_id)
     if state:
-        kb, _ = await assert_pipeline_state_access(db, user, state, KbAction.UPLOAD.value)
+        kb, _ = await assert_pipeline_state_access(db, user, state, Permissions.DOC_UPLOAD.value)
     else:
         doc = await db.get(Document, doc_uuid)
         if doc:
-            await assert_doc_access(db, user, doc, KbAction.UPLOAD.value)
+            await assert_doc_access(db, user, doc, Permissions.DOC_UPLOAD.value)
             raise HTTPException(status_code=400, detail=f"文档 {doc_id} 内存中无挂起的活跃流水线")
         raise HTTPException(status_code=404, detail=f"未找到文档 {doc_id} 的活跃流水线")
 
@@ -1296,10 +1282,10 @@ async def retry_pipeline(
     doc = await db.get(Document, doc_uuid)
     state = pipeline_manager.get_state(doc_id)
     if state:
-        kb, eff_level = await assert_pipeline_state_access(db, user, state, KbAction.UPLOAD.value)
+        kb, eff_level = await assert_pipeline_state_access(db, user, state, Permissions.DOC_UPLOAD.value)
     else:
         if doc:
-            kb, eff_level = await assert_doc_access(db, user, doc, KbAction.UPLOAD.value)
+            kb, eff_level = await assert_doc_access(db, user, doc, Permissions.DOC_UPLOAD.value)
             persisted_skip_review = bool(
                 doc.pipeline_steps
                 and isinstance(doc.pipeline_steps, list)

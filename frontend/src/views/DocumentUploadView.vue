@@ -197,7 +197,7 @@ const loadUploadableKbs = async () => {
   loadingKbs.value = true;
   kbLoadError.value = '';
   try {
-    const kbs = await accessControlApi.listAccessibleKnowledgeBases('UPLOAD');
+    const kbs = await accessControlApi.listAccessibleKnowledgeBases('doc:upload');
     uploadableKbs.value = kbs.filter((k) => k.can_upload);
   } catch (err: any) {
     uploadableKbs.value = [];
