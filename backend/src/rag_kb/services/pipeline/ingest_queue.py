@@ -5,6 +5,7 @@ from collections import Counter
 from pathlib import Path
 from typing import Any, Awaitable, Callable, Dict, List, Optional, Set, Tuple
 
+import anyio
 from langgraph.types import Command
 from sqlalchemy import select
 
@@ -640,13 +641,56 @@ class RedisIngestQueueService:
         if not is_completed:
             db_status = await self._get_db_doc_status(doc_id)
             if db_status in ("cancelled", "archived"):
+                mem_st = pipeline_manager.get_state(doc_id)
+                if mem_st is not None:
+                    mem_st["overall_status"] = db_status
+                    pipeline_manager.compact_state(doc_id)
+                else:
+                    pipeline_manager._compact_local_history(doc_id)
+                pipeline_manager._evict_finished_if_needed()
                 return
             is_completed = db_status == "active"
         if is_completed:
-            await self._sync_db_pipeline_state(doc_id, "active", 11, final_state.get("steps"))
-            cleanup_doc_temp_files(doc_id, final_state.get("temp_file_path"))
-            final_state["temp_file_path"] = None
-            await delete_doc_checkpoint(doc_id)
+            temp_path = final_state.get("temp_file_path") or fallback_state.get("temp_file_path")
+            sync_failed = False
+            try:
+                await self._sync_db_pipeline_state(doc_id, "active", 11, final_state.get("steps"))
+            except BaseException:
+                sync_failed = True
+                raise
+            finally:
+                try:
+                    try:
+                        cleanup_doc_temp_files(doc_id, temp_path)
+                    except Exception as tmp_err:
+                        logger.warning("[IngestQueue] 完成收尾清理临时文件失败 (doc_id=%s): %s", doc_id, type(tmp_err).__name__)
+                    final_state["temp_file_path"] = None
+                    try:
+                        if sync_failed:
+                            with anyio.CancelScope(shield=True):
+                                await asyncio.wait_for(delete_doc_checkpoint(doc_id), timeout=2.0)
+                        else:
+                            await delete_doc_checkpoint(doc_id)
+                    except Exception as ckpt_err:
+                        logger.warning("[IngestQueue] 完成收尾清理 Checkpoint 失败 (doc_id=%s): %s", doc_id, type(ckpt_err).__name__)
+                finally:
+                    mem_st = pipeline_manager.get_state(doc_id)
+                    if mem_st is not None and (
+                        mem_st is final_state
+                        or mem_st is fallback_state
+                        or mem_st.get("overall_status") in ("running", "completed", "active")
+                    ):
+                        mem_st.update({
+                            "overall_status": IngestStatus.COMPLETED.value,
+                            "current_step_index": 11,
+                            "current_step_name": STEP_NAMES[10],
+                            "error": None,
+                            "temp_file_path": None,
+                        })
+                        pipeline_manager.compact_state(doc_id)
+                    elif mem_st is None:
+                        pipeline_manager._compact_local_history(doc_id)
+                    pipeline_manager._evict_finished_if_needed()
             return
 
         step = final_state.get("failed_step") or final_state.get("current_step_index", 1)
@@ -666,7 +710,7 @@ class RedisIngestQueueService:
                 "classification_level": merged_state.get("classification_level"),
                 "file_name": merged_state.get("file_name", ""),
                 "status": "completed",
-                "chunk_count": len(raw_chunks) if isinstance(raw_chunks, list) else 0,
+                "chunk_count": len(raw_chunks) if isinstance(raw_chunks, list) else int(merged_state.get("chunk_count") or 0),
                 "version": merged_state.get("version", 1),
                 "message": "文档处理完成，已正式入库",
             },

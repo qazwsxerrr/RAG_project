@@ -125,11 +125,12 @@ async def get_session(
     session_id: str,
     tenant_id: str = "default_tenant",
     user_id: Optional[str] = None,
+    db: Optional[AsyncSession] = None,
 ) -> Optional[Dict[str, Any]]:
-    async with AsyncSessionLocal() as db:
+    async def _run(session: AsyncSession) -> Optional[Dict[str, Any]]:
         sid = to_session_uuid(session_id)
         stmt = select(ChatSession).where(ChatSession.id == sid, *_owner_filter(tenant_id, user_id))
-        res = await db.execute(stmt)
+        res = await session.execute(stmt)
         sess = res.scalar_one_or_none()
         if not sess:
             return None
@@ -141,6 +142,11 @@ async def get_session(
             "created_at": sess.created_at.isoformat(),
             "updated_at": sess.updated_at.isoformat(),
         }
+
+    if db is not None:
+        return await _run(db)
+    async with AsyncSessionLocal() as session:
+        return await _run(session)
 
 
 async def _is_assistant_message_authorized(

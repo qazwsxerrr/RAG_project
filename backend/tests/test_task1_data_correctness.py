@@ -669,13 +669,13 @@ async def test_05_retrieval_chat_audit_history_atomicity_and_ownership():
             assert await chat_store.build_authorized_history(sess_foreign, viewer_ctx) == []
 
             with (
-                patch("rag_kb.api.retrieval.acquire_chat_stream_slot", new=AsyncMock(return_value="slot-1")),
+                patch("rag_kb.api.retrieval.acquire_chat_stream_slot", new=AsyncMock(return_value="slot-1")) as mock_acq,
                 patch("rag_kb.api.retrieval.release_chat_stream_slot", new=AsyncMock()) as mock_rel,
             ):
                 async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
                     r_403 = await client.post("/api/v1/retrieval/chat", json={"query": "hello", "conversation_id": sess_foreign}, headers=headers)
                 assert r_403.status_code == 403
-                assert mock_rel.await_count == 1
+                assert mock_acq.await_count == 0 and mock_rel.await_count == 0
 
             # 5b. 截断流：发 error 不发 done、审计 FAILED(truncated=True)、零孤儿消息
             async def _trunc_stream(*_args, **_kwargs):
@@ -868,6 +868,7 @@ async def test_05_retrieval_chat_audit_history_atomicity_and_ownership():
                 body = ChatQueryRequest(query="取消测试", conversation_id=conv_id)
                 rel_mock = AsyncMock()
                 with (
+                    patch("rag_kb.api.retrieval.authenticate_bearer_header", new=AsyncMock(return_value=viewer_ctx)),
                     patch("rag_kb.api.retrieval.enforce_user_rate_limit", new=AsyncMock()),
                     patch("rag_kb.api.retrieval.validate_requested_kb_ids", new=AsyncMock(return_value=None)),
                     patch("rag_kb.api.retrieval.get_session_auth_error", new=AsyncMock(return_value=None)),
@@ -876,17 +877,16 @@ async def test_05_retrieval_chat_audit_history_atomicity_and_ownership():
                     patch("rag_kb.api.retrieval.acquire_chat_stream_slot", new=AsyncMock(return_value=f"slot-{mode}")),
                     patch("rag_kb.api.retrieval.release_chat_stream_slot", new=rel_mock),
                 ):
-                    async with AsyncSessionLocal() as db:
-                        resp = await chat_endpoint(fake_req, body, db=db, user=viewer_ctx)  # type: ignore[arg-type]
-                        gen = resp.body_iterator
-                        first_chunk = await gen.__anext__()
-                        assert "首字" in first_chunk
-                        if mode == "anyio":
-                            with anyio.CancelScope() as cs:
-                                cs.cancel()
-                                await gen.__anext__()
-                        else:
-                            await gen.aclose()
+                    resp = await chat_endpoint(fake_req, body, authorization="Bearer test")  # type: ignore[arg-type]
+                    gen = resp.body_iterator
+                    first_chunk = await gen.__anext__()
+                    assert "首字" in first_chunk
+                    if mode == "anyio":
+                        with anyio.CancelScope() as cs:
+                            cs.cancel()
+                            await gen.__anext__()
+                    else:
+                        await gen.aclose()
                 return rel_mock
 
             rel_anyio = await _run_endpoint_and_abort(sess_cancel, "anyio")
@@ -899,26 +899,27 @@ async def test_05_retrieval_chat_audit_history_atomicity_and_ownership():
                     )).scalar_one()
                     assert ab_row.status == "ABORTED"
 
-            # 5h-2. 预检阶段取消必须释放并发槽；blocked_stream 取消必须写 ABORTED 审计并释放槽
+            # 5h-2. 获取并发槽后取消必须释放并发槽；blocked_stream 取消必须写 ABORTED 审计并释放槽
             rel_preflight = AsyncMock()
             with (
+                patch("rag_kb.api.retrieval.authenticate_bearer_header", new=AsyncMock(return_value=viewer_ctx)),
                 patch("rag_kb.api.retrieval.enforce_user_rate_limit", new=AsyncMock()),
                 patch("rag_kb.api.retrieval.validate_requested_kb_ids", new=AsyncMock(return_value=None)),
                 patch("rag_kb.api.retrieval.acquire_chat_stream_slot", new=AsyncMock(return_value="slot-pf-cancel")),
                 patch("rag_kb.api.retrieval.release_chat_stream_slot", new=rel_preflight),
-                patch("rag_kb.api.retrieval.chat_store.assert_session_owner_or_creatable", new=AsyncMock(side_effect=asyncio.CancelledError())),
+                patch("rag_kb.api.retrieval.validate_prompt_security", side_effect=asyncio.CancelledError()),
             ):
-                async with AsyncSessionLocal() as db:
-                    with pytest.raises(asyncio.CancelledError):
-                        await chat_endpoint(
-                            httpx.Request("POST", "http://test/api/v1/retrieval/chat"),
-                            ChatQueryRequest(query="预检取消", conversation_id=sess_cancel),
-                            db=db, user=viewer_ctx,  # type: ignore[arg-type]
-                        )
+                with pytest.raises(asyncio.CancelledError):
+                    await chat_endpoint(
+                        httpx.Request("POST", "http://test/api/v1/retrieval/chat"),
+                        ChatQueryRequest(query="预检取消", conversation_id=sess_cancel),
+                        authorization="Bearer test",  # type: ignore[arg-type]
+                    )
             assert rel_preflight.await_count == 1
 
             rel_blk_cancel = AsyncMock()
             with (
+                patch("rag_kb.api.retrieval.authenticate_bearer_header", new=AsyncMock(return_value=viewer_ctx)),
                 patch("rag_kb.api.retrieval.enforce_user_rate_limit", new=AsyncMock()),
                 patch("rag_kb.api.retrieval.validate_requested_kb_ids", new=AsyncMock(return_value=None)),
                 patch("rag_kb.api.retrieval.validate_prompt_security", return_value=(False, "合规拒绝")),
@@ -926,14 +927,13 @@ async def test_05_retrieval_chat_audit_history_atomicity_and_ownership():
                 patch("rag_kb.api.retrieval.acquire_chat_stream_slot", new=AsyncMock(return_value="slot-blk-cancel")),
                 patch("rag_kb.api.retrieval.release_chat_stream_slot", new=rel_blk_cancel),
             ):
-                async with AsyncSessionLocal() as db:
-                    blk_resp = await chat_endpoint(
-                        httpx.Request("POST", "http://test/api/v1/retrieval/chat"),
-                        ChatQueryRequest(query="拦截取消", conversation_id=sess_blocked_fail),
-                        db=db, user=viewer_ctx,  # type: ignore[arg-type]
-                    )
-                    with pytest.raises(asyncio.CancelledError):
-                        await blk_resp.body_iterator.__anext__()
+                blk_resp = await chat_endpoint(
+                    httpx.Request("POST", "http://test/api/v1/retrieval/chat"),
+                    ChatQueryRequest(query="拦截取消", conversation_id=sess_blocked_fail),
+                    authorization="Bearer test",  # type: ignore[arg-type]
+                )
+                with pytest.raises(asyncio.CancelledError):
+                    await blk_resp.body_iterator.__anext__()
             assert rel_blk_cancel.await_count == 1
             async with AsyncSessionLocal() as db:
                 blk_ab = (await db.execute(
@@ -955,6 +955,7 @@ async def test_05_retrieval_chat_audit_history_atomicity_and_ownership():
                         recorded.append(kwargs["status"])
 
                     with (
+                        patch("rag_kb.api.retrieval.authenticate_bearer_header", new=AsyncMock(return_value=viewer_ctx)),
                         patch("rag_kb.api.retrieval.enforce_user_rate_limit", new=AsyncMock()),
                         patch("rag_kb.api.retrieval.validate_requested_kb_ids", new=AsyncMock(return_value=None)),
                         patch("rag_kb.api.retrieval.get_session_auth_error", new=AsyncMock(return_value=auth_ret)),
@@ -965,14 +966,13 @@ async def test_05_retrieval_chat_audit_history_atomicity_and_ownership():
                         patch("rag_kb.api.retrieval.acquire_chat_stream_slot", new=AsyncMock(return_value="slot-term")),
                         patch("rag_kb.api.retrieval.release_chat_stream_slot", new=AsyncMock()),
                     ):
-                        async with AsyncSessionLocal() as db:
-                            resp_t = await chat_endpoint(
-                                httpx.Request("POST", "http://test/api/v1/retrieval/chat"),
-                                ChatQueryRequest(query="终态取消保护", conversation_id=sess_ok),
-                                db=db, user=viewer_ctx,  # type: ignore[arg-type]
-                            )
-                            async for _ in resp_t.body_iterator:
-                                pass
+                        resp_t = await chat_endpoint(
+                            httpx.Request("POST", "http://test/api/v1/retrieval/chat"),
+                            ChatQueryRequest(query="终态取消保护", conversation_id=sess_ok),
+                            authorization="Bearer test",  # type: ignore[arg-type]
+                        )
+                        async for _ in resp_t.body_iterator:
+                            pass
                 assert recorded == [expected_status]
 
             # 5h-4. 直接 asyncio.Task.cancel() 命中 SUCCESS 终态审计期间：仍落盘 SUCCESS（不降级 ABORTED）并释放并发槽
@@ -987,6 +987,7 @@ async def test_05_retrieval_chat_audit_history_atomicity_and_ownership():
 
             async def _consume_for_task_cancel():
                 with (
+                    patch("rag_kb.api.retrieval.authenticate_bearer_header", new=AsyncMock(return_value=viewer_ctx)),
                     patch("rag_kb.api.retrieval.enforce_user_rate_limit", new=AsyncMock()),
                     patch("rag_kb.api.retrieval.validate_requested_kb_ids", new=AsyncMock(return_value=None)),
                     patch("rag_kb.api.retrieval.get_session_auth_error", new=AsyncMock(return_value=None)),
@@ -997,14 +998,13 @@ async def test_05_retrieval_chat_audit_history_atomicity_and_ownership():
                     patch("rag_kb.api.retrieval.acquire_chat_stream_slot", new=AsyncMock(return_value="slot-tc")),
                     patch("rag_kb.api.retrieval.release_chat_stream_slot", new=tc_rel),
                 ):
-                    async with AsyncSessionLocal() as db:
-                        resp_tc = await chat_endpoint(
-                            httpx.Request("POST", "http://test/api/v1/retrieval/chat"),
-                            ChatQueryRequest(query="直接取消保护", conversation_id=sess_ok),
-                            db=db, user=viewer_ctx,  # type: ignore[arg-type]
-                        )
-                        async for _ in resp_tc.body_iterator:
-                            pass
+                    resp_tc = await chat_endpoint(
+                        httpx.Request("POST", "http://test/api/v1/retrieval/chat"),
+                        ChatQueryRequest(query="直接取消保护", conversation_id=sess_ok),
+                        authorization="Bearer test",  # type: ignore[arg-type]
+                    )
+                    async for _ in resp_tc.body_iterator:
+                        pass
 
             tc_task = asyncio.create_task(_consume_for_task_cancel())
             await asyncio.wait_for(tc_entered.wait(), timeout=3.0)
@@ -1025,15 +1025,15 @@ async def test_05_retrieval_chat_audit_history_atomicity_and_ownership():
                 return await orig_shielded(coro, timeout=0.05)
 
             async def _consume_slow_audit(idx: int) -> List[str]:
-                async with AsyncSessionLocal() as db:
-                    resp_s = await chat_endpoint(
-                        httpx.Request("POST", "http://test/api/v1/retrieval/chat"),
-                        ChatQueryRequest(query=f"慢审计并发-{idx}", conversation_id=sess_ok),
-                        db=db, user=viewer_ctx,  # type: ignore[arg-type]
-                    )
-                    return [chunk async for chunk in resp_s.body_iterator]
+                resp_s = await chat_endpoint(
+                    httpx.Request("POST", "http://test/api/v1/retrieval/chat"),
+                    ChatQueryRequest(query=f"慢审计并发-{idx}", conversation_id=sess_ok),
+                    authorization="Bearer test",  # type: ignore[arg-type]
+                )
+                return [chunk async for chunk in resp_s.body_iterator]
 
             with (
+                patch("rag_kb.api.retrieval.authenticate_bearer_header", new=AsyncMock(return_value=viewer_ctx)),
                 patch("rag_kb.api.retrieval.enforce_user_rate_limit", new=AsyncMock()),
                 patch("rag_kb.api.retrieval.validate_requested_kb_ids", new=AsyncMock(return_value=None)),
                 patch("rag_kb.api.retrieval.get_session_auth_error", new=AsyncMock(return_value=None)),

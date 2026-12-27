@@ -6,11 +6,13 @@ import time
 import uuid
 from typing import Any, AsyncGenerator, Dict, List, Optional, Tuple
 import anyio
-from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi import APIRouter, Depends, Header, HTTPException, Request
 from fastapi.responses import StreamingResponse
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from rag_kb.api.deps import SESSION_AUTH_ERROR_DETAILS, get_current_user_with_db, get_session_auth_error
+from rag_kb.api.deps import (
+    SESSION_AUTH_ERROR_DETAILS, authenticate_bearer_header, get_current_user_with_db, get_session_auth_error,
+)
 from rag_kb.api.schemas import (
     ChatQueryRequest, ChatQueryResponse, CitationSource, RetrievedChunk, ThinkingProcess, ThinkingStep,
 )
@@ -23,7 +25,7 @@ from rag_kb.core.logging.audit import record_audit_log
 from rag_kb.core.rate_limit import acquire_chat_stream_slot, enforce_user_rate_limit, release_chat_stream_slot
 from rag_kb.core.security import PromptSecurityError, validate_prompt_security
 from rag_kb.db.chat_store import chat_store
-from rag_kb.db.session import get_db
+from rag_kb.db.session import AsyncSessionLocal, get_db
 from rag_search.answer import stream_answer
 from rag_search.build import get_retrieval_graph
 from rag_search.state import get_default_state
@@ -194,7 +196,7 @@ async def search_endpoint(
         raise HTTPException(status_code=400, detail=f"【安全合规拦截】{error_msg}")
 
     if request.conversation_id:
-        if not await chat_store.get_session(request.conversation_id, tenant_id=user.tenant_id, user_id=user.user_id):
+        if not await chat_store.get_session(request.conversation_id, tenant_id=user.tenant_id, user_id=user.user_id, db=db):
             raise HTTPException(status_code=404, detail="未找到该会话或无权访问他人会话")
         history_dicts = await chat_store.build_authorized_history(request.conversation_id, user, max_messages=6, db=db)
     else:
@@ -262,30 +264,30 @@ async def search_endpoint(
 async def chat_endpoint(
     http_request: Request,
     request: ChatQueryRequest,
-    db: AsyncSession = Depends(get_db),
-    user: EffectiveAuthzContext = Depends(get_current_user_with_db),
+    authorization: Optional[str] = Header(None, alias="Authorization"),
 ):
-    """阶段 1 ~ 8 智能问答流式接口（多维权限 PDP + 历史复核 + 高密交付前审计 + SSE 实时复核）"""
-    await enforce_user_rate_limit(
-        request=http_request, tenant_id=user.tenant_id, user_id=user.user_id,
-        scope="retrieval_chat", limit=settings.RATE_LIMIT_RETRIEVAL_PER_MINUTE,
-    )
-    authorized_kb_ids = await validate_requested_kb_ids(db, user, request.kb_ids, action=Permissions.KB_RETRIEVE.value)
-    active_stream_slot = await acquire_chat_stream_slot(tenant_id=user.tenant_id, user_id=user.user_id)
-
-    try:
-        history_dicts: List[Dict[str, str]] = []
-        session_existed = False
+    """阶段 1 ~ 8 智能问答流式接口（预检短会话立即归还连接池 + 历史复核 + 高密交付前审计 + SSE 实时复核）"""
+    history_dicts: List[Dict[str, str]] = []
+    session_existed = False
+    async with AsyncSessionLocal() as pre_db:
+        user = await authenticate_bearer_header(authorization=authorization, db=pre_db)
+        await enforce_user_rate_limit(
+            request=http_request, tenant_id=user.tenant_id, user_id=user.user_id,
+            scope="retrieval_chat", limit=settings.RATE_LIMIT_RETRIEVAL_PER_MINUTE,
+        )
+        authorized_kb_ids = await validate_requested_kb_ids(pre_db, user, request.kb_ids, action=Permissions.KB_RETRIEVE.value)
         if request.conversation_id:
             try:
                 session_existed = await chat_store.assert_session_owner_or_creatable(
-                    request.conversation_id, tenant_id=user.tenant_id, user_id=user.user_id, db=db,
+                    request.conversation_id, tenant_id=user.tenant_id, user_id=user.user_id, db=pre_db,
                 )
             except PermissionError as pe:
                 raise HTTPException(status_code=403, detail=str(pe))
             if session_existed:
-                history_dicts = await chat_store.build_authorized_history(request.conversation_id, user, max_messages=6, db=db)
+                history_dicts = await chat_store.build_authorized_history(request.conversation_id, user, max_messages=6, db=pre_db)
 
+    active_stream_slot = await acquire_chat_stream_slot(tenant_id=user.tenant_id, user_id=user.user_id)
+    try:
         initial_state = get_default_state(
             query=request.query, conversation_id=request.conversation_id, history=history_dicts,
             authz_filter_spec=user, kb_ids=authorized_kb_ids, category_scope=request.category_scope,

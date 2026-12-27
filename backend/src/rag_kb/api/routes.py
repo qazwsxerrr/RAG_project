@@ -12,7 +12,7 @@ from sqlalchemy import delete, func, select, text, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from rag_kb.api.deps import (
-    EffectiveAuthzContext, SESSION_AUTH_ERROR_DETAILS, get_current_user_with_db,
+    EffectiveAuthzContext, SESSION_AUTH_ERROR_DETAILS, authenticate_bearer_header, get_current_user_with_db,
     get_session_auth_error, issue_stream_ticket, verify_stream_ticket,
 )
 from rag_kb.api.schemas import (
@@ -102,7 +102,7 @@ async def _authenticate_bearer_or_ticket(
 ) -> EffectiveAuthzContext:
     """支持标准 Authorization Bearer 头或单文档单用途 cv=1 短票 (?ticket=)，每次调用重验双版本与自然到期"""
     if authorization and authorization.strip():
-        user = await get_current_user_with_db(authorization=authorization, db=db)
+        user = await authenticate_bearer_header(authorization=authorization, db=db)
     elif ticket and ticket.strip():
         user = await verify_stream_ticket(ticket.strip(), expected_doc_id=doc_id, expected_purpose=purpose, db=db)
     else:
@@ -498,19 +498,19 @@ async def stream_pipeline_events(
     last_event_id_query: Optional[int] = Query(None, alias="last_event_id", ge=0),
     authorization: Optional[str] = Header(None, alias="Authorization"),
     ticket: Optional[str] = Query(None, description="单文档短期受限 SSE 票据"),
-    db: AsyncSession = Depends(get_db),
 ):
-    """SSE 长连接推流接口（跨进程 Redis 历史桥接、DB 前置鉴权、断线增量优先回放与实时双版本检测）"""
-    user = await _authenticate_bearer_or_ticket(doc_id=doc_id, purpose="events", authorization=authorization, ticket=ticket, db=db)
+    """SSE 长连接推流接口（短会话前置鉴权即刻归还连接池、跨进程 Redis 历史桥接与实时双版本检测）"""
     doc_uuid = _parse_uuid(doc_id)
     norm_doc_id = str(doc_uuid)
-
-    doc = await db.get(Document, doc_uuid, populate_existing=True)
-    if not doc:
-        await pipeline_manager.remove_pipeline_async(norm_doc_id)
-        raise HTTPException(status_code=404, detail=f"未找到文档 {doc_id}")
-    await assert_doc_access(db, user, doc, Permissions.KB_RETRIEVE.value)
-    if not await _has_active_event_stream(doc, norm_doc_id):
+    async with AsyncSessionLocal() as pre_db:
+        user = await _authenticate_bearer_or_ticket(doc_id=doc_id, purpose="events", authorization=authorization, ticket=ticket, db=pre_db)
+        doc = await pre_db.get(Document, doc_uuid, populate_existing=True)
+        if not doc:
+            await pipeline_manager.remove_pipeline_async(norm_doc_id)
+            raise HTTPException(status_code=404, detail=f"未找到文档 {doc_id}")
+        await assert_doc_access(pre_db, user, doc, Permissions.KB_RETRIEVE.value)
+        has_stream = await _has_active_event_stream(doc, norm_doc_id)
+    if not has_stream:
         raise HTTPException(status_code=404, detail=f"未找到文档 ID 为 {doc_id} 的活跃流水线")
 
     wake_event = pipeline_manager.subscribe(norm_doc_id)
@@ -582,6 +582,7 @@ async def stream_pipeline_events(
                     if superseded:
                         last_sent_id = max(last_sent_id, evt_id)
                         continue
+                    pipeline_manager.apply_external_terminal(norm_doc_id, evt_name, evt.get("data"))
                     # 仅补发进度事件且省略 event_id，并将终态事件置于最后使用最大游标，避免游标回退与绕过弹窗过滤
                     trailing_all = later_in_batch + extra_trailing
                     terminal_id = max([evt_id] + [int(t["id"]) for t in trailing_all])
@@ -804,21 +805,22 @@ async def submit_pipeline_review(
 async def get_review_item_asset(
     doc_id: str,
     item_id: str,
-    user: EffectiveAuthzContext = Depends(get_current_user_with_db),
-    db: AsyncSession = Depends(get_db),
+    authorization: Optional[str] = Header(None, alias="Authorization"),
 ):
-    """人工审核多模态资产私有 OSS 安全流式反向代理"""
-    doc, kb, eff_level, state = await recover_pipeline_from_db_and_checkpoint(db=db, user=user, doc_id=doc_id, action=Permissions.KB_RETRIEVE.value)
-    await audit_high_classification_read(
-        ctx=user, action="HIGH_CLASSIFICATION_REVIEW_ASSET_READ", doc_id=str(doc.id),
-        kb_id=str(kb.id), effective_level=eff_level, extra_details={"item_id": item_id},
-    )
-    target_url = (state.get("review_asset_oss_map") or {}).get(item_id) if state else None
-    if not target_url:
-        rev_item = (await db.execute(
-            select(DocumentReviewItem).where(DocumentReviewItem.document_id == doc.id, DocumentReviewItem.item_key == item_id)
-        )).scalar_one_or_none()
-        target_url = rev_item.asset_url if rev_item else None
+    """人工审核多模态资产私有 OSS 安全流式反向代理（短会话鉴权审计后立即释放连接）"""
+    async with AsyncSessionLocal() as pre_db:
+        user = await authenticate_bearer_header(authorization=authorization, db=pre_db)
+        doc, kb, eff_level, state = await recover_pipeline_from_db_and_checkpoint(db=pre_db, user=user, doc_id=doc_id, action=Permissions.KB_RETRIEVE.value)
+        await audit_high_classification_read(
+            ctx=user, action="HIGH_CLASSIFICATION_REVIEW_ASSET_READ", doc_id=str(doc.id),
+            kb_id=str(kb.id), effective_level=eff_level, extra_details={"item_id": item_id},
+        )
+        target_url = (state.get("review_asset_oss_map") or {}).get(item_id) if state else None
+        if not target_url:
+            rev_item = (await pre_db.execute(
+                select(DocumentReviewItem).where(DocumentReviewItem.document_id == doc.id, DocumentReviewItem.item_key == item_id)
+            )).scalar_one_or_none()
+            target_url = rev_item.asset_url if rev_item else None
     if not target_url or not str(target_url).strip():
         raise HTTPException(status_code=404, detail="未找到该待审核图元或该项无关联切图")
     return await _stream_oss_image(target_url)
@@ -827,23 +829,25 @@ async def get_review_item_asset(
 @router_chunks.get("/{chunk_id}/asset")
 async def get_chunk_asset(
     chunk_id: str,
-    db: AsyncSession = Depends(get_db),
-    user: EffectiveAuthzContext = Depends(get_current_user_with_db),
+    authorization: Optional[str] = Header(None, alias="Authorization"),
 ):
-    """切片关联的多模态切图安全流式反向代理"""
+    """切片关联的多模态切图安全流式反向代理（短会话鉴权审计后立即释放连接）"""
     c_uuid = _parse_uuid(chunk_id, "切片")
-    chunk = (await db.execute(select(DocumentChunk).where(DocumentChunk.id == c_uuid))).scalar_one_or_none()
-    if not chunk or not chunk.asset_url:
-        raise HTTPException(status_code=404, detail="切片无关联图元切图")
-    doc = await db.get(Document, chunk.document_id)
-    if not doc:
-        raise HTTPException(status_code=404, detail="切片所属主文档不存在")
-    kb, eff_level = await assert_doc_access(db, user, doc, Permissions.KB_RETRIEVE.value)
-    await audit_high_classification_read(
-        ctx=user, action="HIGH_CLASSIFICATION_CHUNK_ASSET_READ", doc_id=str(doc.id),
-        kb_id=str(kb.id), effective_level=eff_level, extra_details={"chunk_id": chunk_id},
-    )
-    return await _stream_oss_image(chunk.asset_url)
+    async with AsyncSessionLocal() as pre_db:
+        user = await authenticate_bearer_header(authorization=authorization, db=pre_db)
+        chunk = (await pre_db.execute(select(DocumentChunk).where(DocumentChunk.id == c_uuid))).scalar_one_or_none()
+        if not chunk or not chunk.asset_url:
+            raise HTTPException(status_code=404, detail="切片无关联图元切图")
+        doc = await pre_db.get(Document, chunk.document_id)
+        if not doc:
+            raise HTTPException(status_code=404, detail="切片所属主文档不存在")
+        kb, eff_level = await assert_doc_access(pre_db, user, doc, Permissions.KB_RETRIEVE.value)
+        await audit_high_classification_read(
+            ctx=user, action="HIGH_CLASSIFICATION_CHUNK_ASSET_READ", doc_id=str(doc.id),
+            kb_id=str(kb.id), effective_level=eff_level, extra_details={"chunk_id": chunk_id},
+        )
+        asset_url = chunk.asset_url
+    return await _stream_oss_image(asset_url)
 
 
 # ==================== 6.1 原文预览与单页高清渲染 ====================
@@ -873,28 +877,30 @@ async def preview_document(
     doc_id: str, range_header: Optional[str] = Header(None, alias="Range"),
     authorization: Optional[str] = Header(None, alias="Authorization"),
     ticket: Optional[str] = Query(None, description="单文档短期受限预览票据"),
-    db: AsyncSession = Depends(get_db),
 ):
-    """文档安全流式预览接口（每次 Range 请求均重验双版本、自然到期、对象密级 + L3/L4 交付前强制留痕）"""
-    user = await _authenticate_bearer_or_ticket(doc_id=doc_id, purpose="preview", authorization=authorization, ticket=ticket, db=db)
+    """文档安全流式预览接口（短会话鉴权审计后立即释放连接，每次 Range 请求均重验双版本与自然到期）"""
     doc_uuid = _parse_uuid(doc_id)
-    doc = (await db.execute(select(Document).where(Document.id == doc_uuid))).scalar_one_or_none()
-    if not doc or not doc.raw_oss_url:
-        raise HTTPException(status_code=404, detail="未找到文档或未关联 OSS 原文")
-    kb, eff_level = await assert_doc_access(db, user, doc, Permissions.KB_RETRIEVE.value)
-    await audit_high_classification_read(
-        ctx=user, action="HIGH_CLASSIFICATION_PREVIEW_READ", doc_id=doc_id,
-        kb_id=str(kb.id), effective_level=eff_level, extra_details={"range": range_header, "document_title": doc.title},
-    )
+    async with AsyncSessionLocal() as pre_db:
+        user = await _authenticate_bearer_or_ticket(doc_id=doc_id, purpose="preview", authorization=authorization, ticket=ticket, db=pre_db)
+        doc = (await pre_db.execute(select(Document).where(Document.id == doc_uuid))).scalar_one_or_none()
+        if not doc or not doc.raw_oss_url:
+            raise HTTPException(status_code=404, detail="未找到文档或未关联 OSS 原文")
+        kb, eff_level = await assert_doc_access(pre_db, user, doc, Permissions.KB_RETRIEVE.value)
+        await audit_high_classification_read(
+            ctx=user, action="HIGH_CLASSIFICATION_PREVIEW_READ", doc_id=doc_id,
+            kb_id=str(kb.id), effective_level=eff_level, extra_details={"range": range_header, "document_title": doc.title},
+        )
+        raw_oss_url = doc.raw_oss_url
+        doc_title = doc.title
 
-    ext = Path(doc.title).suffix.lower()
+    ext = Path(doc_title).suffix.lower()
     media_type = "application/pdf" if ext == ".pdf" else ("text/plain; charset=utf-8" if ext in (".md", ".markdown", ".txt") else "application/octet-stream")
-    ascii_fallback = "".join(ch if (32 <= ord(ch) < 127 and ch not in {'"', "\\", ";"}) else "_" for ch in doc.title).strip() or f"document{ext or ''}"
-    content_disposition = f'inline; filename="{ascii_fallback}"; filename*=utf-8\'\'{quote(doc.title)}'
+    ascii_fallback = "".join(ch if (32 <= ord(ch) < 127 and ch not in {'"', "\\", ";"}) else "_" for ch in doc_title).strip() or f"document{ext or ''}"
+    content_disposition = f'inline; filename="{ascii_fallback}"; filename*=utf-8\'\'{quote(doc_title)}'
 
     if range_header:
         try:
-            head_meta = await asyncio.to_thread(oss_service.head_object, doc.raw_oss_url)
+            head_meta = await asyncio.to_thread(oss_service.head_object, raw_oss_url)
             total_len = int(head_meta.get("Content-Length") or head_meta.get("content-length") or 0)
         except Exception as e:
             raise HTTPException(status_code=500, detail=f"拉取对象存储元数据失败: {e}")
@@ -902,7 +908,7 @@ async def preview_document(
         if parsed_range is not None:
             start, end = parsed_range
             try:
-                part_stream, _, _ = await asyncio.to_thread(oss_service.get_object_stream, doc.raw_oss_url, 65536, (start, end))
+                part_stream, _, _ = await asyncio.to_thread(oss_service.get_object_stream, raw_oss_url, 65536, (start, end))
             except Exception as e:
                 raise HTTPException(status_code=500, detail=f"拉取 OSS 分片失败: {e}")
             return StreamingResponse(
@@ -915,7 +921,7 @@ async def preview_document(
             )
 
     try:
-        stream_gen, content_length, _ = await asyncio.to_thread(oss_service.get_object_stream, doc.raw_oss_url)
+        stream_gen, content_length, _ = await asyncio.to_thread(oss_service.get_object_stream, raw_oss_url)
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"拉取 OSS 失败: {e}")
     headers = {"Content-Disposition": content_disposition, "Accept-Ranges": "bytes", "Cache-Control": PRIVATE_NO_STORE_CACHE}
@@ -927,23 +933,27 @@ async def preview_document(
 @router.get("/{doc_id}/pages/{page_num}")
 async def get_document_page_image(
     doc_id: str, page_num: int, scale: float = 2.0,
-    db: AsyncSession = Depends(get_db), user: EffectiveAuthzContext = Depends(get_current_user_with_db),
+    authorization: Optional[str] = Header(None, alias="Authorization"),
 ):
-    """文档单页超高精渲染接口（即使命中 _PDF_DOCUMENT_CACHE 也必须先复核授权并完成高密留痕）"""
+    """文档单页超高精渲染接口（短会话鉴权审计后立即释放连接，命中缓存亦先复核授权与留痕）"""
     doc_uuid = _parse_uuid(doc_id)
-    doc = (await db.execute(select(Document).where(Document.id == doc_uuid))).scalar_one_or_none()
-    if not doc or not doc.raw_oss_url:
-        raise HTTPException(status_code=404, detail="文档未找到或未关联 OSS 原文")
+    async with AsyncSessionLocal() as pre_db:
+        user = await authenticate_bearer_header(authorization=authorization, db=pre_db)
+        doc = (await pre_db.execute(select(Document).where(Document.id == doc_uuid))).scalar_one_or_none()
+        if not doc or not doc.raw_oss_url:
+            raise HTTPException(status_code=404, detail="文档未找到或未关联 OSS 原文")
 
-    kb, eff_level = await assert_doc_access(db, user, doc, Permissions.KB_RETRIEVE.value)
-    await audit_high_classification_read(
-        ctx=user, action="HIGH_CLASSIFICATION_PAGE_RENDER_READ", doc_id=doc_id,
-        kb_id=str(kb.id), effective_level=eff_level, extra_details={"page_num": page_num, "document_title": doc.title},
-    )
-    if not doc.title.lower().endswith(".pdf"):
+        kb, eff_level = await assert_doc_access(pre_db, user, doc, Permissions.KB_RETRIEVE.value)
+        await audit_high_classification_read(
+            ctx=user, action="HIGH_CLASSIFICATION_PAGE_RENDER_READ", doc_id=doc_id,
+            kb_id=str(kb.id), effective_level=eff_level, extra_details={"page_num": page_num, "document_title": doc.title},
+        )
+        doc_title = doc.title
+        raw_oss_url = doc.raw_oss_url
+    if not doc_title.lower().endswith(".pdf"):
         raise HTTPException(status_code=400, detail="单页图片预览仅支持 PDF 格式文档")
 
-    pdf_bytes = await _fetch_pdf_bytes(doc.raw_oss_url)
+    pdf_bytes = await _fetch_pdf_bytes(raw_oss_url)
     async with _get_pdf_render_sem():
         try:
             png_bytes, total_pages = await render_pdf_page_png(pdf_bytes, page_num, scale)
@@ -989,10 +999,17 @@ async def resolve_duplicate(
         await db.commit()
         if (cas_res.rowcount or 0) != 1:
             raise HTTPException(status_code=400, detail="当前防重冲突已被处理或状态已变更")
-        state["overall_status"] = "cancelled"
-        pipeline_manager.update_state(norm_doc_id, state)
-        cleanup_doc_temp_files(norm_doc_id, state.get("temp_file_path"))
-        await delete_doc_checkpoint(norm_doc_id)
+        temp_path = state.get("temp_file_path")
+        try:
+            try:
+                cleanup_doc_temp_files(norm_doc_id, temp_path)
+            except Exception as tmp_err:
+                logger.warning("[ResolveDuplicate] 取消入库清理临时文件失败 (doc_id=%s): %s", norm_doc_id, type(tmp_err).__name__)
+            await delete_doc_checkpoint(norm_doc_id)
+        finally:
+            state["temp_file_path"] = None
+            state["overall_status"] = "cancelled"
+            pipeline_manager.update_state(norm_doc_id, state)
         await pipeline_manager.broadcast(norm_doc_id, "pipeline_cancelled", {"doc_id": norm_doc_id, "message": "用户取消重复文档入库"})
         return DuplicateResolveResponse(doc_id=norm_doc_id, status="cancelled", message="已取消入库")
 
