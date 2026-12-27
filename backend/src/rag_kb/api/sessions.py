@@ -5,8 +5,7 @@ from fastapi import APIRouter, HTTPException, Query, Depends
 from pydantic import BaseModel
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from rag_kb.api.deps import EffectiveAuthzContext, require_permission
-from rag_kb.core.constants import Permissions
+from rag_kb.api.deps import EffectiveAuthzContext, get_current_user_with_db
 from rag_kb.db.session import get_db
 from rag_kb.db.chat_store import (
     create_session,
@@ -32,7 +31,7 @@ class UpdateSessionRequest(BaseModel):
 async def get_sessions(
     limit: int = Query(20, ge=1, le=100),
     offset: int = Query(0, ge=0),
-    user: EffectiveAuthzContext = Depends(require_permission(Permissions.KB_RETRIEVE)),
+    user: EffectiveAuthzContext = Depends(get_current_user_with_db),
 ):
     """获取当前登录员工专属会话列表 (强制绑定 tenant_id + user_id)"""
     return await list_sessions(tenant_id=user.tenant_id, user_id=user.user_id, limit=limit, offset=offset)
@@ -41,7 +40,7 @@ async def get_sessions(
 @router.post("")
 async def create_new_session(
     req: Optional[CreateSessionRequest] = None,
-    user: EffectiveAuthzContext = Depends(require_permission(Permissions.KB_RETRIEVE)),
+    user: EffectiveAuthzContext = Depends(get_current_user_with_db),
 ):
     """创建新会话 (租户与用户归属严格绑定 Token)"""
     title = req.title if req else "新会话"
@@ -51,7 +50,7 @@ async def create_new_session(
 @router.delete("/{session_id}")
 async def remove_session(
     session_id: str,
-    user: EffectiveAuthzContext = Depends(require_permission(Permissions.KB_RETRIEVE)),
+    user: EffectiveAuthzContext = Depends(get_current_user_with_db),
 ):
     """删除会话 (仅允许删除当前员工本人的会话)"""
     ok = await delete_session(session_id=session_id, tenant_id=user.tenant_id, user_id=user.user_id)
@@ -64,7 +63,7 @@ async def remove_session(
 async def update_session_info(
     session_id: str,
     req: UpdateSessionRequest,
-    user: EffectiveAuthzContext = Depends(require_permission(Permissions.KB_RETRIEVE)),
+    user: EffectiveAuthzContext = Depends(get_current_user_with_db),
 ):
     """更新会话元数据（仅允许修改当前员工本人的会话）"""
     updated = await update_session(
@@ -83,7 +82,7 @@ async def get_session_messages(
     session_id: str,
     limit: int = Query(50, ge=1, le=200),
     db: AsyncSession = Depends(get_db),
-    user: EffectiveAuthzContext = Depends(require_permission(Permissions.KB_RETRIEVE)),
+    user: EffectiveAuthzContext = Depends(get_current_user_with_db),
 ):
     """获取经当前 READ 权限逐条复核的会话历史消息列表（失权或无法核实来源的助手回答自动屏蔽）"""
     sess = await get_session(session_id=session_id, tenant_id=user.tenant_id, user_id=user.user_id)

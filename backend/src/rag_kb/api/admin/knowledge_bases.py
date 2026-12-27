@@ -315,7 +315,11 @@ async def create_kb_grant(
     if stype not in VALID_SUBJECT_TYPES or action not in VALID_KB_ACTIONS or effect not in VALID_GRANT_EFFECTS:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=f"无效的 ACL 主体类型、动作或效果（action 仅允许 {sorted(VALID_KB_ACTIONS)}）")
 
+    if effect == "ALLOW":
+        await assert_kb_access(db, user, kb, action, audit_denial=True)
+
     subject_dept_path: Optional[str] = None
+    include_sub_depts = False
     if stype == "USER":
         if (await db.execute(select(SysUser.id).where(SysUser.tenant_id == user.tenant_id, SysUser.id == parse_uuid(sid, "subjectId")))).scalar_one_or_none() is None:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="目标员工不存在或不属于当前租户")
@@ -324,8 +328,21 @@ async def create_kb_grant(
         if dept is None:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="目标部门不存在、已停用或不属于当前租户")
         subject_dept_path = dept.path
-    elif await db.get(Role, (user.tenant_id, sid)) is None:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"目标角色 [{sid}] 不存在或不属于当前租户")
+        include_sub_depts = bool(req.includeSubDepts)
+    else:
+        if await db.get(Role, (user.tenant_id, sid)) is None:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"目标角色 [{sid}] 不存在或不属于当前租户")
+        if req.subjectDepartmentId and req.subjectDepartmentId.strip():
+            dept = await load_active_department(db, user.tenant_id, dept_id=parse_uuid(req.subjectDepartmentId, "subjectDepartmentId"))
+            if dept is None:
+                raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="指定的角色限定部门不存在、已停用或不属于当前租户")
+            subject_dept_path = dept.path
+            include_sub_depts = bool(req.includeSubDepts)
+        elif not user.has_org_permission(Permissions.KB_MANAGE):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="【范围隔离拦截】非全公司范围管理员配置 ROLE 类型规则时必须指定 subjectDepartmentId 限定部门，禁止跨部门穿透",
+            )
 
     grant = KbGrant(
         id=uuid.uuid4(),
@@ -334,7 +351,7 @@ async def create_kb_grant(
         subject_type=stype,
         subject_id=sid,
         subject_dept_path=subject_dept_path,
-        include_sub_depts=bool(req.includeSubDepts) if stype == "DEPARTMENT" else False,
+        include_sub_depts=include_sub_depts,
         action=action,
         effect=effect,
         expires_at=req.expiresAt,

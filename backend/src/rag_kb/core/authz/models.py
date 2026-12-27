@@ -4,7 +4,7 @@ from dataclasses import dataclass
 from typing import Any, Dict, List, Optional
 from pydantic import BaseModel, Field, computed_field
 
-from rag_kb.core.constants import KB_ACL_ACTIONS, Permissions
+from rag_kb.core.constants import KB_ACL_ACTIONS, SCOPE_WEIGHTS, Permissions, Scope
 from rag_kb.db.models import KnowledgeBase
 
 
@@ -61,8 +61,41 @@ class EffectiveAuthzContext(BaseModel):
         return int(self.user_clearance_ceiling)
 
     def has_permission(self, permission: Any) -> bool:
+        """全局并集判断（仅限 UI 展示摘要或非范围型判定；严禁用于对象级或带范围的治理鉴权）"""
         perm_val = permission.value if isinstance(permission, Permissions) else str(permission)
         return any(u.status == "ACTIVE" and u.has_permission(perm_val) for u in self.role_assignments)
+
+    def has_permission_with_min_scope(self, permission: Any, min_scope: str) -> bool:
+        """带范围下界校验：存在至少一个 ACTIVE 授权单元同时持有该权限且 scope >= min_scope"""
+        perm_val = permission.value if isinstance(permission, Permissions) else str(permission)
+        min_w = SCOPE_WEIGHTS.get(str(min_scope or "").strip().upper(), 0)
+        if min_w <= 0:
+            return False
+        return any(
+            u.status == "ACTIVE"
+            and u.has_permission(perm_val)
+            and SCOPE_WEIGHTS.get(str(u.scope or "").strip().upper(), 0) >= min_w
+            for u in self.role_assignments
+        )
+
+    def has_org_permission(self, permission: Any) -> bool:
+        return self.has_permission_with_min_scope(permission, Scope.ORG.value)
+
+    def managed_dept_paths(self, permission: Any) -> List[str]:
+        """返回持有指定权限点且 scope == DEPARTMENT 的所有活跃部门路径（去重）"""
+        perm_val = permission.value if isinstance(permission, Permissions) else str(permission)
+        paths: List[str] = []
+        seen = set()
+        for u in self.role_assignments:
+            if u.status != "ACTIVE" or not u.has_permission(perm_val):
+                continue
+            if str(u.scope or "").strip().upper() != Scope.DEPARTMENT.value:
+                continue
+            norm = normalize_dept_path(u.department_path)
+            if norm and norm not in seen:
+                seen.add(norm)
+                paths.append(norm)
+        return paths
 
     def units_for_action(self, action: str) -> List[RoleAuthorizationUnit]:
         act = str(action or "").strip()
@@ -94,6 +127,7 @@ class AccessibleKnowledgeBase:
     can_delete: bool
     can_manage: bool
     allowed_upload_levels: List[int]
+    can_classify: bool = False
 
 
 def normalize_dept_path(raw_path: Optional[str]) -> str:

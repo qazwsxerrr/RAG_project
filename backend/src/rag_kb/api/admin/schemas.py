@@ -69,6 +69,7 @@ class CreateKbGrantReq(BaseModel):
 
     subjectType: str
     subjectId: str = Field(..., min_length=1, max_length=128)
+    subjectDepartmentId: Optional[str] = None
     includeSubDepts: bool = False
     action: str
     effect: str = "ALLOW"

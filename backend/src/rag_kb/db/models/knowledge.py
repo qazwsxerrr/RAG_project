@@ -45,7 +45,6 @@ class KnowledgeBase(Base):
 class KbGrant(Base):
     __tablename__ = "kb_grants"
     __table_args__ = (
-        UniqueConstraint("tenant_id", "kb_id", "subject_type", "subject_id", "action", "effect", name="uq_kb_grants_rule"),
         CheckConstraint("subject_type IN ('USER', 'DEPARTMENT', 'ROLE')", name="chk_kb_grants_subject_type"),
         CheckConstraint(
             "action IN ('kb:retrieve', 'doc:upload', 'doc:review', 'doc:delete', 'kb:manage')",

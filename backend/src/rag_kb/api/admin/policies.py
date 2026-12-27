@@ -119,7 +119,8 @@ async def upsert_role(
     db: AsyncSession = Depends(get_db),
     user: EffectiveAuthzContext = Depends(get_current_user_with_db),
 ):
-    require_any_perm(user, Permissions.SYSTEM_ADMIN)
+    if not user.has_org_permission(Permissions.SYSTEM_ADMIN):
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="【范围越权拦截】维护租户级角色模板需要 ORG 范围的 system:admin 权限")
     code = req.roleCode.strip()
     max_scope = validate_scope(req.maxScope)
 
@@ -128,9 +129,12 @@ async def upsert_role(
     if unknown:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=f"包含未知或已下线权限点: {unknown}，仅支持 {sorted(KNOWN_PERMISSION_VALUES)}")
 
-    missing = [p for p in clean_perms if not user.has_permission(p)]
+    missing = [p for p in clean_perms if not user.has_permission_with_min_scope(p, max_scope)]
     if missing:
-        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=f"【防越权授信拦截】禁止授予自身未持有的权限点: {missing}")
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=f"【防越权授信拦截】禁止授予自身在 [{max_scope}] 及以上范围未持有的权限点: {missing}",
+        )
 
     clean_allowed_positions = None
     if req.allowedPositions is not None:

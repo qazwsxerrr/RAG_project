@@ -9,10 +9,11 @@ from fastapi import HTTPException, status
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from rag_kb.core.authz.guards import assert_kb_access
+from rag_kb.core.authz.guards import assert_kb_access, get_kb_max_clearance
 from rag_kb.core.authz.models import AccessibleKnowledgeBase, EffectiveAuthzContext
 from rag_kb.core.authz.sql_filters import (
     build_kb_access_condition,
+    build_kb_max_clearance_expr,
     build_kb_source_type_expr,
 )
 from rag_kb.core.constants import KB_ACL_ACTIONS, Permissions
@@ -41,24 +42,24 @@ async def list_accessible_kbs(
             build_kb_access_condition(ctx, Permissions.DOC_REVIEW.value).label("can_review"),
             build_kb_access_condition(ctx, Permissions.DOC_DELETE.value).label("can_delete"),
             build_kb_access_condition(ctx, Permissions.KB_MANAGE.value).label("can_manage"),
+            build_kb_access_condition(
+                ctx,
+                Permissions.KB_MANAGE.value,
+                required_extra_perms=[Permissions.DOC_CLASSIFY.value],
+            ).label("can_classify"),
+            build_kb_max_clearance_expr(ctx, Permissions.DOC_UPLOAD.value).label("max_upload_clearance"),
         )
         .where(build_kb_access_condition(ctx, action_perm))
         .order_by(KnowledgeBase.visibility.asc(), KnowledgeBase.name.asc())
     )
     rows = (await db.execute(stmt)).all()
 
-    upload_units = ctx.units_for_action(Permissions.DOC_UPLOAD.value)
-    max_upload_clearance = (
-        max(min(int(u.effective_clearance), int(ctx.user_clearance_ceiling)) for u in upload_units)
-        if upload_units
-        else 0
-    )
-
     results: List[AccessibleKnowledgeBase] = []
-    for kb, source_type, can_read, can_upload, can_review, can_delete, can_manage in rows:
+    for kb, source_type, can_read, can_upload, can_review, can_delete, can_manage, can_classify, kb_max_clr in rows:
         allowed_levels: List[int] = []
-        if can_upload and max_upload_clearance >= 1:
-            upper = min(int(kb.max_doc_level), max_upload_clearance)
+        kb_upload_ceiling = int(kb_max_clr or 0)
+        if can_upload and kb_upload_ceiling >= 1:
+            upper = min(int(kb.max_doc_level), kb_upload_ceiling)
             if upper >= int(kb.min_classification_level):
                 allowed_levels = list(range(int(kb.min_classification_level), upper + 1))
 
@@ -72,6 +73,7 @@ async def list_accessible_kbs(
                 can_delete=bool(can_delete),
                 can_manage=bool(can_manage),
                 allowed_upload_levels=allowed_levels,
+                can_classify=bool(can_classify),
             )
         )
     return results
@@ -81,8 +83,10 @@ def validate_doc_classification_on_write(
     ctx: EffectiveAuthzContext,
     kb: KnowledgeBase,
     requested_level: Optional[int],
+    *,
+    max_upload_clearance: Optional[int] = None,
 ) -> int:
-    """上传定密校验：落入 [kb.min, kb.max] 且 <= ctx.effective_clearance"""
+    """上传定密校验：落入 [kb.min, kb.max] 且 <= 目标库实际命中授权分支的有效密级上限"""
     level = int(requested_level) if requested_level is not None else int(kb.default_doc_level)
     if level < 1 or level > 4:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="文档密级必须在 1..4 (L1-L4) 之间")
@@ -91,16 +95,11 @@ def validate_doc_classification_on_write(
             status_code=status.HTTP_403_FORBIDDEN,
             detail=f"【密级边界拦截】文档密级 L{level} 不在目标知识库 [{kb.name}] 允许区间 [L{kb.min_classification_level}, L{kb.max_doc_level}] 内",
         )
-    upload_units = ctx.units_for_action(Permissions.DOC_UPLOAD.value)
-    max_upload_clearance = (
-        max(min(int(u.effective_clearance), int(ctx.user_clearance_ceiling)) for u in upload_units)
-        if upload_units
-        else 0
-    )
-    if level > max_upload_clearance:
+    eff_ceiling = int(max_upload_clearance) if max_upload_clearance is not None else int(ctx.user_clearance_ceiling or 0)
+    if level > eff_ceiling:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
-            detail=f"【密级边界拦截】拟上传文档密级 L{level} 超出您当前上传授权单元的有效密级上限 L{max_upload_clearance}",
+            detail=f"【密级边界拦截】拟上传文档密级 L{level} 超出您对目标库 [{kb.name}] 授权的有效密级上限 L{eff_ceiling}",
         )
     return level
 
@@ -145,7 +144,10 @@ async def resolve_authorized_target_kb(
         target_kb = primary_dept_kbs[0]
 
     await assert_kb_access(db, ctx, target_kb, Permissions.DOC_UPLOAD.value, audit_denial=True)
-    validated_level = validate_doc_classification_on_write(ctx, target_kb, classification_level)
+    kb_upload_ceiling = await get_kb_max_clearance(db, ctx, target_kb, Permissions.DOC_UPLOAD.value)
+    validated_level = validate_doc_classification_on_write(
+        ctx, target_kb, classification_level, max_upload_clearance=kb_upload_ceiling
+    )
     return target_kb, validated_level
 
 

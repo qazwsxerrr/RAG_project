@@ -107,8 +107,9 @@ def enforce_on_behalf_of(
     - 受控 Agent 身份必须源自 RS256 签名 JWT 中的委托声明 (user.delegated_agent_id: act.sub / agent_id / azp / client_id)；
     - 严禁仅凭调用方自报的明文 X-Agent-Id 选择白名单；若自报标识与签名委托声明不一致，立即按身份伪造拦截。
     """
-    # 1. 校验用户自身 RBAC 权限点
-    if required_perm and not user.has_permission(required_perm):
+    # 1. 仅对非单库资源级权限点校验用户全局角色权限；KB_ACL_ACTIONS 统一由下游知识库/文档对象级守卫裁决
+    from rag_kb.core.constants import KB_ACL_ACTIONS
+    if required_perm and required_perm not in KB_ACL_ACTIONS and not user.has_permission(required_perm):
         raise PermissionError(
             f"【权限不足】调用 MCP 工具 [{tool_name}] 需要 [{required_perm}] 权限点，当前账号角色缺乏该权限"
         )

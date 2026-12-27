@@ -8,7 +8,7 @@ from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import StreamingResponse
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from rag_kb.api.deps import SESSION_AUTH_ERROR_DETAILS, get_session_auth_error, require_permission
+from rag_kb.api.deps import SESSION_AUTH_ERROR_DETAILS, get_current_user_with_db, get_session_auth_error
 from rag_kb.api.schemas import (
     ChatQueryRequest, ChatQueryResponse, CitationSource, RetrievedChunk, ThinkingProcess, ThinkingStep,
 )
@@ -104,7 +104,7 @@ async def search_endpoint(
     http_request: Request,
     request: ChatQueryRequest,
     db: AsyncSession = Depends(get_db),
-    user: EffectiveAuthzContext = Depends(require_permission(Permissions.KB_RETRIEVE)),
+    user: EffectiveAuthzContext = Depends(get_current_user_with_db),
 ):
     """纯检索接口：接入多维权限 PDP、kb_ids 授权校验、高密交付前审计与 raw_oss_url 剥离"""
     await enforce_user_rate_limit(
@@ -191,7 +191,7 @@ async def chat_endpoint(
     http_request: Request,
     request: ChatQueryRequest,
     db: AsyncSession = Depends(get_db),
-    user: EffectiveAuthzContext = Depends(require_permission(Permissions.KB_RETRIEVE)),
+    user: EffectiveAuthzContext = Depends(get_current_user_with_db),
 ):
     """阶段 1 ~ 8 智能问答流式接口（多维权限 PDP + 历史复核 + 高密交付前审计 + SSE 实时复核）"""
     await enforce_user_rate_limit(

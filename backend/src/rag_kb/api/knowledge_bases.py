@@ -35,12 +35,6 @@ async def get_my_accessible_knowledge_bases(
             detail=f"不支持的 action 参数: {action}，仅支持 {sorted(KB_ACL_ACTIONS)}",
         )
 
-    if not user.has_permission(action_perm):
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail=f"【权限不足】查询 action={action_perm} 知识库列表需要 [{action_perm}] 权限点",
-        )
-
     items = await list_accessible_kbs(db, user, action=action_perm)
     return [
         AccessibleKnowledgeBaseSchema(

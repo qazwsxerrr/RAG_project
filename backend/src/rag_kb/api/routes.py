@@ -13,7 +13,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from rag_kb.api.deps import (
     EffectiveAuthzContext, SESSION_AUTH_ERROR_DETAILS, get_current_user_with_db,
-    get_session_auth_error, issue_stream_ticket, require_permission, verify_stream_ticket,
+    get_session_auth_error, issue_stream_ticket, verify_stream_ticket,
 )
 from rag_kb.api.schemas import (
     ChunkItemSchema, DocumentClassificationUpdateRequest, DocumentClassificationUpdateResponse,
@@ -24,7 +24,7 @@ from rag_kb.api.schemas import (
 from rag_kb.api.sse import format_sse, pipeline_manager, recover_pipeline_from_db_and_checkpoint
 from rag_kb.core.authz import (
     apply_document_authz_join_and_filter, assert_doc_access, audit_high_classification_read,
-    list_accessible_kbs, resolve_authorized_target_kb, validate_requested_kb_ids,
+    get_kb_max_clearance, list_accessible_kbs, resolve_authorized_target_kb, validate_requested_kb_ids,
 )
 from rag_kb.core.config import settings
 from rag_kb.core.constants import IngestStatus, Permissions, STEP_NAMES
@@ -105,11 +105,6 @@ async def _authenticate_bearer_or_ticket(
             detail="【鉴权失败】缺少 Authorization 请求头或有效的单资源访问短票",
             headers={"WWW-Authenticate": "Bearer"},
         )
-    if not user.has_permission(Permissions.KB_RETRIEVE.value):
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail=f"【权限不足】当前操作需要 [{Permissions.KB_RETRIEVE.value}] 权限点",
-        )
     return user
 
 
@@ -169,7 +164,7 @@ async def upload_document(
     request: Request, file: UploadFile = File(...), kb_id: Optional[str] = Form(None),
     classification_level: Optional[int] = Form(None), category: str = Form("技术规范"),
     tags: str = Form("[]"), custom_file_name: Optional[str] = Form(None), skip_review: bool = Form(False),
-    db: AsyncSession = Depends(get_db), user: EffectiveAuthzContext = Depends(require_permission(Permissions.DOC_UPLOAD)),
+    db: AsyncSession = Depends(get_db), user: EffectiveAuthzContext = Depends(get_current_user_with_db),
 ):
     """企业级多维权限异步文档上传受理接口"""
     await enforce_user_rate_limit(
@@ -214,7 +209,7 @@ async def list_documents(
     kb_id: Optional[str] = Query(None, description="按知识库 ID 收窄过滤"),
     classification_level: Optional[int] = Query(None, ge=1, le=4, description="按文档密级过滤"),
     db: AsyncSession = Depends(get_db),
-    user: EffectiveAuthzContext = Depends(require_permission(Permissions.KB_RETRIEVE)),
+    user: EffectiveAuthzContext = Depends(get_current_user_with_db),
 ):
     """获取当前员工有权 READ 的文档列表"""
     authorized_kb_ids = await validate_requested_kb_ids(db, user, [kb_id] if kb_id else None, action=Permissions.KB_RETRIEVE.value)
@@ -252,7 +247,7 @@ async def list_documents(
             classification_level=int(d.classification_level),
             effective_classification_level=max(int(kb.min_classification_level), int(d.classification_level)),
             can_delete=bool(cap.can_delete) if cap else False,
-            can_manage=bool(cap.can_manage and user.has_permission(Permissions.DOC_CLASSIFY)) if cap else False,
+            can_manage=bool(cap.can_classify) if cap else False,
             department=dept_name, category=d.category, tags=d.tags or [], status=d.overall_status,
             step_index=d.current_step_index or 11, chunk_count=chunk_counts.get(d.id, 0),
             created_at=d.created_at, updated_at=d.updated_at,
@@ -288,16 +283,23 @@ async def update_document_classification(
             status_code=status.HTTP_403_FORBIDDEN,
             detail=f"【密级边界拦截】目标密级 L{target_level} 超出所属知识库允许区间 [L{kb.min_classification_level}, L{kb.max_doc_level}]",
         )
-    if target_level > int(user.effective_clearance):
+    kb_classify_ceiling = await get_kb_max_clearance(
+        db,
+        user,
+        kb,
+        Permissions.KB_MANAGE.value,
+        required_extra_perms=[Permissions.DOC_CLASSIFY.value],
+    )
+    if target_level > kb_classify_ceiling:
         await record_denial_audit(
             action="DOCUMENT_CLASSIFICATION_DENIED", resource_id=doc_id,
-            error_msg=f"目标密级 L{target_level} 高于操作者有效密级 L{user.effective_clearance}",
-            details={"kb_id": str(kb.id), "target_level": target_level, "user_clearance": user.effective_clearance},
+            error_msg=f"目标密级 L{target_level} 高于操作者对目标库有效密级上限 L{kb_classify_ceiling}",
+            details={"kb_id": str(kb.id), "target_level": target_level, "kb_classify_ceiling": kb_classify_ceiling},
             tenant_id=user.tenant_id, user_id=user.user_id,
         )
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
-            detail=f"【密级边界拦截】不能将文档设置为高于操作者自身密级 (L{user.effective_clearance}) 的密级 L{target_level}",
+            detail=f"【密级边界拦截】不能将文档设置为高于您对目标库有效密级上限 (L{kb_classify_ceiling}) 的密级 L{target_level}",
         )
 
     try:
@@ -345,7 +347,7 @@ async def update_document_classification(
 async def delete_document(
     doc_id: str,
     db: AsyncSession = Depends(get_db),
-    user: EffectiveAuthzContext = Depends(require_permission(Permissions.DOC_DELETE)),
+    user: EffectiveAuthzContext = Depends(get_current_user_with_db),
 ):
     """物理删除文档及其全部切片（严格校验 DELETE 动作范围 + KB ACL + 密级 + 提交后 BM25 同步）"""
     doc_uuid = _parse_uuid(doc_id)
@@ -386,7 +388,7 @@ async def get_document_chunks(
     doc_id: str,
     kb_id: Optional[str] = Query(None, description="可选收窄核对的知识库 ID"),
     db: AsyncSession = Depends(get_db),
-    user: EffectiveAuthzContext = Depends(require_permission(Permissions.KB_RETRIEVE)),
+    user: EffectiveAuthzContext = Depends(get_current_user_with_db),
 ):
     """获取指定文档已入库的全部切片详情（强制对象级 READ 鉴权 + L3/L4 交付前强制留痕）"""
     doc_uuid = _parse_uuid(doc_id)
@@ -422,7 +424,7 @@ async def get_document_chunks(
 async def get_pipeline_status(
     doc_id: str,
     db: AsyncSession = Depends(get_db),
-    user: EffectiveAuthzContext = Depends(require_permission(Permissions.KB_RETRIEVE)),
+    user: EffectiveAuthzContext = Depends(get_current_user_with_db),
 ):
     from rag_kb.services.mcp.server import build_core_document_status_snapshot
     return await build_core_document_status_snapshot(db=db, user=user, doc_id=doc_id)
@@ -466,7 +468,7 @@ async def create_document_stream_ticket(
     doc_id: str,
     req: StreamTicketRequest,
     db: AsyncSession = Depends(get_db),
-    user: EffectiveAuthzContext = Depends(require_permission(Permissions.KB_RETRIEVE)),
+    user: EffectiveAuthzContext = Depends(get_current_user_with_db),
 ):
     """签发绑定当前用户与单篇文档的 cv=1 短期受限只读流式票据"""
     doc_uuid = _parse_uuid(doc_id)
@@ -668,7 +670,7 @@ async def stream_pipeline_events(
 async def submit_pipeline_review(
     doc_id: str,
     request: ReviewSubmitRequest,
-    user: EffectiveAuthzContext = Depends(require_permission(Permissions.DOC_REVIEW)),
+    user: EffectiveAuthzContext = Depends(get_current_user_with_db),
     db: AsyncSession = Depends(get_db),
 ):
     """提交人工审核结果并唤醒流水线（DB 前置鉴权 + Checkpointer 核验 + PostgreSQL 原子 CAS 防双提交）"""
@@ -731,7 +733,7 @@ async def submit_pipeline_review(
 async def get_review_item_asset(
     doc_id: str,
     item_id: str,
-    user: EffectiveAuthzContext = Depends(require_permission(Permissions.KB_RETRIEVE)),
+    user: EffectiveAuthzContext = Depends(get_current_user_with_db),
     db: AsyncSession = Depends(get_db),
 ):
     """人工审核多模态资产私有 OSS 安全流式反向代理"""
@@ -755,7 +757,7 @@ async def get_review_item_asset(
 async def get_chunk_asset(
     chunk_id: str,
     db: AsyncSession = Depends(get_db),
-    user: EffectiveAuthzContext = Depends(require_permission(Permissions.KB_RETRIEVE)),
+    user: EffectiveAuthzContext = Depends(get_current_user_with_db),
 ):
     """切片关联的多模态切图安全流式反向代理"""
     c_uuid = _parse_uuid(chunk_id, "切片")
@@ -854,7 +856,7 @@ async def preview_document(
 @router.get("/{doc_id}/pages/{page_num}")
 async def get_document_page_image(
     doc_id: str, page_num: int, scale: float = 2.0,
-    db: AsyncSession = Depends(get_db), user: EffectiveAuthzContext = Depends(require_permission(Permissions.KB_RETRIEVE)),
+    db: AsyncSession = Depends(get_db), user: EffectiveAuthzContext = Depends(get_current_user_with_db),
 ):
     """文档单页超高精渲染接口（即使命中 _PDF_DOCUMENT_CACHE 也必须先复核授权并完成高密留痕）"""
     doc_uuid = _parse_uuid(doc_id)
@@ -894,7 +896,7 @@ async def resolve_duplicate(
     doc_id: str,
     request: DuplicateResolveRequest,
     db: AsyncSession = Depends(get_db),
-    user: EffectiveAuthzContext = Depends(require_permission(Permissions.DOC_UPLOAD)),
+    user: EffectiveAuthzContext = Depends(get_current_user_with_db),
 ):
     """防重冲突解决决策接口（Checkpointer 跨重启恢复 + 高密防覆盖 + PostgreSQL 原子 CAS）"""
     doc, kb, _, state = await recover_pipeline_from_db_and_checkpoint(db=db, user=user, doc_id=doc_id, action=Permissions.DOC_UPLOAD.value)
@@ -1065,7 +1067,7 @@ async def retry_pipeline(
     doc_id: str,
     request: Optional[RetryPipelineRequest] = None,
     db: AsyncSession = Depends(get_db),
-    user: EffectiveAuthzContext = Depends(require_permission(Permissions.DOC_UPLOAD)),
+    user: EffectiveAuthzContext = Depends(get_current_user_with_db),
 ):
     """流水线失败引导重试（严格限定仅 failed 状态允许原子 CAS 重入队，并隔离提交后投递异常）"""
     doc_uuid = _parse_uuid(doc_id)

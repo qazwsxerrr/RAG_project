@@ -115,12 +115,54 @@ async def _load_user_assignments_view(
     return result
 
 
+@router.get("/users/directory")
+async def list_user_directory(
+    db: AsyncSession = Depends(get_db),
+    user: EffectiveAuthzContext = Depends(get_current_user_with_db),
+):
+    """脱敏选人目录（仅供单库 ACL 授权抽屉跨部门选人，严禁返回工号、密级与角色分配明细）"""
+    require_any_perm(user, Permissions.KB_MANAGE, Permissions.SYSTEM_ADMIN)
+    tid = user.tenant_id
+    users = (
+        await db.execute(select(SysUser).where(SysUser.tenant_id == tid, SysUser.is_active.is_(True)).order_by(SysUser.real_name.asc()))
+    ).scalars().all()
+    dept_rows = (
+        await db.execute(
+            select(UserDepartment.user_id, Department.path, UserDepartment.is_primary)
+            .select_from(UserDepartment)
+            .join(Department, and_(Department.tenant_id == UserDepartment.tenant_id, Department.id == UserDepartment.department_id))
+            .where(UserDepartment.tenant_id == tid, Department.status == "ACTIVE")
+            .order_by(UserDepartment.is_primary.desc(), Department.path.asc())
+        )
+    ).all()
+    primary_by_user: Dict[uuid.UUID, str] = {}
+    for uid, raw_path, is_primary in dept_rows:
+        norm = normalize_dept_path(raw_path)
+        if norm and (is_primary or uid not in primary_by_user):
+            primary_by_user[uid] = norm
+    return [
+        {
+            "userId": str(u.id),
+            "username": u.real_name,
+            "primaryDeptPath": primary_by_user.get(u.id, ""),
+        }
+        for u in users
+    ]
+
+
 @router.get("/users")
 async def list_synced_users(
     db: AsyncSession = Depends(get_db),
     user: EffectiveAuthzContext = Depends(get_current_user_with_db),
 ):
     require_any_perm(user, Permissions.KB_MANAGE, Permissions.SYSTEM_ADMIN)
+    is_org_admin = user.has_org_permission(Permissions.SYSTEM_ADMIN)
+    managed_paths = [] if is_org_admin else list(dict.fromkeys(
+        user.managed_dept_paths(Permissions.SYSTEM_ADMIN) + user.managed_dept_paths(Permissions.KB_MANAGE)
+    ))
+    if not is_org_admin and not managed_paths:
+        return []
+
     tid = user.tenant_id
     pos_map = {p.position_code: p for p in (await db.execute(select(Position).where(Position.tenant_id == tid))).scalars().all()}
     users = (await db.execute(select(SysUser).where(SysUser.tenant_id == tid).order_by(SysUser.created_at.desc()))).scalars().all()
@@ -146,13 +188,26 @@ async def list_synced_users(
         if norm not in bucket:
             bucket.append(norm)
 
+    if not is_org_admin:
+        users = [
+            u for u in users
+            if any(is_path_under_prefix(dp, mp) for dp in depts_by_user.get(u.id, []) for mp in managed_paths)
+        ]
+
     user_map = {u.id: u for u in users}
     assigns_by_user = await _load_user_assignments_view(db, tid, list(user_map.keys()), pos_map=pos_map, user_map=user_map)
+    if not is_org_admin:
+        for uid, items in assigns_by_user.items():
+            assigns_by_user[uid] = [
+                a for a in items
+                if a.get("departmentPath") and any(is_path_under_prefix(a["departmentPath"], mp) for mp in managed_paths)
+            ]
+
     return [
         {
             "userId": str(u.id),
             "tenantId": u.tenant_id,
-            "externalId": u.external_id,
+            "externalId": u.external_id if is_org_admin else None,
             "username": u.real_name,
             "isActive": bool(u.is_active),
             "positionCode": u.position_code,
@@ -161,7 +216,11 @@ async def list_synced_users(
             "effectiveClearanceLevel": int(pos_map[u.position_code].default_clearance_level) if u.position_code in pos_map else 1,
             "authzVersion": int(u.authz_version),
             "primaryDeptPath": primary_by_user.get(u.id, ""),
-            "effectiveDeptPaths": depts_by_user.get(u.id, []),
+            "effectiveDeptPaths": (
+                depts_by_user.get(u.id, [])
+                if is_org_admin
+                else [dp for dp in depts_by_user.get(u.id, []) if any(is_path_under_prefix(dp, mp) for mp in managed_paths)]
+            ),
             "roleAssignments": assigns_by_user.get(u.id, []),
             "lastLoginAt": iso_dt(u.last_login_at),
             "createdAt": iso_dt(u.created_at),
@@ -177,11 +236,36 @@ async def list_user_assignments(
     user: EffectiveAuthzContext = Depends(get_current_user_with_db),
 ):
     require_any_perm(user, Permissions.SYSTEM_ADMIN, Permissions.KB_MANAGE)
+    is_org_admin = user.has_org_permission(Permissions.SYSTEM_ADMIN)
     target_uid = parse_uuid(user_id, "user_id")
     target = (await db.execute(select(SysUser).where(SysUser.tenant_id == user.tenant_id, SysUser.id == target_uid))).scalar_one_or_none()
     if target is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="目标员工不存在或不属于当前租户")
-    return (await _load_user_assignments_view(db, user.tenant_id, [target_uid], user_map={target_uid: target})).get(target_uid, [])
+    items = (await _load_user_assignments_view(db, user.tenant_id, [target_uid], user_map={target_uid: target})).get(target_uid, [])
+    if is_org_admin:
+        return items
+
+    managed_paths = list(dict.fromkeys(
+        user.managed_dept_paths(Permissions.SYSTEM_ADMIN) + user.managed_dept_paths(Permissions.KB_MANAGE)
+    ))
+    target_depts = [
+        normalize_dept_path(dp)
+        for dp in (
+            await db.execute(
+                select(Department.path)
+                .select_from(UserDepartment)
+                .join(Department, and_(Department.tenant_id == UserDepartment.tenant_id, Department.id == UserDepartment.department_id))
+                .where(UserDepartment.tenant_id == user.tenant_id, UserDepartment.user_id == target_uid, Department.status == "ACTIVE")
+            )
+        ).scalars().all()
+        if normalize_dept_path(dp)
+    ]
+    if not any(is_path_under_prefix(dp, mp) for dp in target_depts for mp in managed_paths):
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="【范围隔离拦截】无权查看非管辖部门员工的角色分配明细")
+    return [
+        a for a in items
+        if a.get("departmentPath") and any(is_path_under_prefix(a["departmentPath"], mp) for mp in managed_paths)
+    ]
 
 
 @router.post("/users/{user_id}/assignments", status_code=status.HTTP_201_CREATED)
@@ -210,6 +294,15 @@ async def create_user_assignment(
     if not is_scope_within(scope, role.max_scope):
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=f"【范围越界拦截】分配范围 [{scope}] 超出角色 [{r_code}] 上界 [{role.max_scope}]")
 
+    if scope == Scope.ORG.value and not user.has_org_permission(Permissions.SYSTEM_ADMIN):
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="【范围越权拦截】分配 ORG 范围角色需要 ORG 级 system:admin 权限")
+    missing_role_perms = [p for p in (role.permissions or []) if not user.has_permission_with_min_scope(p, scope)]
+    if missing_role_perms:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=f"【防越权授信拦截】禁止分配包含自身在 [{scope}] 及以上范围未持有权限的角色: {missing_role_perms}",
+        )
+
     allowed_pos = [str(p).strip().upper() for p in (role.allowed_positions or []) if str(p).strip()]
     if allowed_pos and target_pos not in allowed_pos:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=f"【职级门槛拦截】员工职级 [{target_pos}] 不在角色 [{r_code}] 允许职级 {allowed_pos} 内")
@@ -221,6 +314,10 @@ async def create_user_assignment(
         eff_dept = await load_active_department(db, user.tenant_id, dept_id=parse_uuid(req.departmentId, "departmentId"))
         if eff_dept is None:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="指定的授权部门不存在或已停用")
+        if not user.has_org_permission(Permissions.SYSTEM_ADMIN):
+            admin_depts = user.managed_dept_paths(Permissions.SYSTEM_ADMIN)
+            if not any(is_path_under_prefix(eff_dept.path, dp) for dp in admin_depts):
+                raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=f"【范围隔离拦截】无权为非管辖部门 [{eff_dept.path}] 分配角色")
 
         user_dept_paths = [
             normalize_dept_path(dp)

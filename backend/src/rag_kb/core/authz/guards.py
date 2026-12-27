@@ -13,6 +13,7 @@ from rag_kb.core.authz.models import EffectiveAuthzContext
 from rag_kb.core.authz.sql_filters import (
     build_document_access_condition,
     build_kb_access_condition,
+    build_kb_max_clearance_expr,
 )
 from rag_kb.core.constants import KB_ACL_ACTIONS
 from rag_kb.core.logging.audit import (
@@ -33,6 +34,29 @@ def _require_valid_acl_action(action: str) -> str:
     return act
 
 
+async def get_kb_max_clearance(
+    db: AsyncSession,
+    ctx: EffectiveAuthzContext,
+    kb: KnowledgeBase,
+    action: str,
+    required_extra_perms: Optional[Sequence[str]] = None,
+) -> int:
+    """查询当前员工对目标知识库实际命中授权分支的有效密级上限（0 表示无权）"""
+    action_perm = _require_valid_acl_action(action)
+    val = (
+        await db.execute(
+            select(
+                build_kb_max_clearance_expr(
+                    ctx=ctx,
+                    action=action_perm,
+                    required_extra_perms=required_extra_perms,
+                )
+            ).where(KnowledgeBase.id == kb.id)
+        )
+    ).scalar_one_or_none()
+    return int(val or 0)
+
+
 def _describe_kb_denial_reason(
     ctx: EffectiveAuthzContext,
     kb: KnowledgeBase,
@@ -45,17 +69,16 @@ def _describe_kb_denial_reason(
         return "跨租户知识库访问被拒绝"
     if kb.status != "ACTIVE":
         return f"知识库当前状态为 {kb.status}，不可访问"
-    matching_units = [
-        u for u in ctx.units_for_action(action_perm)
-        if not required_extra_perms or all(u.has_permission(p) for p in required_extra_perms)
-    ]
-    if not matching_units:
-        extra_str = f" + {list(required_extra_perms)}" if required_extra_perms else ""
-        return f"没有任何有效授权单元同时具备 [{action_perm}{extra_str}] 操作权限"
-    max_unit_clearance = max(min(int(u.effective_clearance), int(ctx.user_clearance_ceiling)) for u in matching_units)
-    if max_unit_clearance < int(kb.min_classification_level):
-        return f"访问密级不足：需要 L{kb.min_classification_level}，当前匹配授权单元最高有效密级为 L{max_unit_clearance}"
-    return "未命中任何授权单元的知识库可见域/ACL 例外，或被全局优先 DENY 拒绝策略拦截"
+    if required_extra_perms:
+        matching_units = [
+            u for u in ctx.role_assignments
+            if u.status == "ACTIVE" and all(u.has_permission(p) for p in required_extra_perms)
+        ]
+        if not matching_units:
+            return f"没有任何有效授权单元同时具备 [{action_perm} + {list(required_extra_perms)}] 操作权限"
+    if int(ctx.user_clearance_ceiling or 0) < int(kb.min_classification_level):
+        return f"访问密级不足：需要 L{kb.min_classification_level}，当前有效密级上限为 L{ctx.user_clearance_ceiling}"
+    return "未命中该知识库的有效授权作用域或显式 ACL，或被全局优先 DENY 拒绝策略拦截"
 
 
 async def assert_kb_access(
@@ -181,18 +204,10 @@ async def assert_doc_access(
         if kb is None:
             raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="【安全拦截】文档所属知识库不存在或跨租户不一致")
         eff_level = max(int(kb.min_classification_level), int(doc.classification_level))
-        matching_units = [
-            u for u in ctx.units_for_action(action_perm)
-            if not required_extra_perms or all(u.has_permission(p) for p in required_extra_perms)
-        ]
-        max_clr = (
-            max(min(int(u.effective_clearance), int(ctx.user_clearance_ceiling)) for u in matching_units)
-            if matching_units
-            else 0
-        )
+        max_clr = await get_kb_max_clearance(db, ctx, kb, action_perm, required_extra_perms=required_extra_perms)
         reason = (
-            f"单文档密级不足：文档生效密级为 L{eff_level}，当前匹配授权单元最高有效密级为 L{max_clr}"
-            if matching_units and max_clr < eff_level
+            f"单文档密级不足：文档生效密级为 L{eff_level}，当前目标库授权有效密级上限为 L{max_clr}"
+            if 0 < max_clr < eff_level
             else _describe_kb_denial_reason(ctx, kb, action_perm, required_extra_perms=required_extra_perms)
         )
         if audit_denial:
@@ -269,14 +284,9 @@ async def assert_pipeline_state_access(
 
     doc_lvl = int(state.get("classification_level") or kb.default_doc_level)
     effective_level = max(int(kb.min_classification_level), doc_lvl)
-    matching_units = ctx.units_for_action(action_perm)
-    max_clr = (
-        max(min(int(u.effective_clearance), int(ctx.user_clearance_ceiling)) for u in matching_units)
-        if matching_units
-        else 0
-    )
+    max_clr = await get_kb_max_clearance(db, ctx, kb, action_perm)
     if max_clr < effective_level:
-        reason = f"流水线文档生效密级 L{effective_level} 高于当前匹配授权单元最高有效密级 L{max_clr}"
+        reason = f"流水线文档生效密级 L{effective_level} 高于当前目标库授权有效密级上限 L{max_clr}"
         if audit_denial:
             await record_denial_audit(
                 action=f"AUTHZ_PIPELINE_{action_perm}_DENIED",

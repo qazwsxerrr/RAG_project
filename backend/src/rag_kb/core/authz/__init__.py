@@ -9,6 +9,7 @@ from rag_kb.core.authz.guards import (
     assert_kb_access,
     assert_pipeline_state_access,
     audit_high_classification_read,
+    get_kb_max_clearance,
 )
 from rag_kb.core.authz.kb_resolver import (
     list_accessible_kbs,
@@ -41,6 +42,7 @@ __all__ = [
     "assert_kb_access",
     "assert_doc_access",
     "assert_pipeline_state_access",
+    "get_kb_max_clearance",
     "validate_doc_classification_on_write",
     "resolve_authorized_target_kb",
     "validate_requested_kb_ids",

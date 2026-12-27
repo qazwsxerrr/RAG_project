@@ -57,17 +57,19 @@
       "redirectUris": [
         "http://localhost:5173/login/oauth2/code/corp-sso",
         "http://localhost:8080/login/oauth2/code/corp-sso",
+        "http://localhost:8880/login/oauth2/code/corp-sso",
         "https://rag.sakivo.com/login/oauth2/code/corp-sso",
         "http://rag.sakivo.com/login/oauth2/code/corp-sso"
       ],
       "webOrigins": [
         "http://localhost:5173",
         "http://localhost:8080",
+        "http://localhost:8880",
         "https://rag.sakivo.com"
       ],
       "attributes": {
         "pkce.code.challenge.method": "S256",
-        "post.logout.redirect.uris": "http://localhost:5173/*##https://rag.sakivo.com/*"
+        "post.logout.redirect.uris": "http://localhost:5173/*##http://localhost:8880/*##https://rag.sakivo.com/*"
       },
       "protocolMappers": [
         {

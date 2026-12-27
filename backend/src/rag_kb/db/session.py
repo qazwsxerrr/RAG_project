@@ -253,6 +253,21 @@ async def init_db():
             "CREATE INDEX IF NOT EXISTS idx_chunks_gin_tsv "
             "ON rag_document_chunks USING gin(tsv_content);"
         ))
+        await conn.execute(text(
+            "ALTER TABLE kb_grants DROP CONSTRAINT IF EXISTS uq_kb_grants_rule;"
+        ))
+        await conn.execute(text("""
+            CREATE UNIQUE INDEX IF NOT EXISTS uq_kb_grants_rule_scoped
+            ON kb_grants (
+                tenant_id,
+                kb_id,
+                subject_type,
+                subject_id,
+                COALESCE(subject_dept_path, ''),
+                action,
+                effect
+            );
+        """))
 
     async with AsyncSessionLocal() as session:
         await seed_tenant_defaults(session, settings.DEFAULT_TENANT_ID)

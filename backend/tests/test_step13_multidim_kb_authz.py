@@ -2027,7 +2027,8 @@ async def test_09_second_review_fixes_regression(local_rsa_jwt_env):
                 "/api/v1/knowledge-bases?action=kb:retrieve",
                 headers={"Authorization": f"Bearer {upload_only_tok}"},
             )
-            assert r_rd.status_code == 403, f"无 kb:retrieve 请求 action=kb:retrieve 应 403，实际: {r_rd.status_code}"
+            assert r_rd.status_code == 200, f"查询 action=kb:retrieve 应交由 PDP 过滤返回，实际: {r_rd.status_code}"
+            assert all(item["id"] != str(tech_kb_id) for item in r_rd.json()), "无 kb:retrieve 角色时不应通过部门作用域读取技术库"
     finally:
         async with AsyncSessionLocal() as db:
             await db.execute(delete(UserRoleAssignment).where(UserRoleAssignment.id == upload_ura_id))
@@ -2336,9 +2337,17 @@ async def test_11_kb_grant_review_fixes_and_concurrency(local_rsa_jwt_env):
             )
             assert r_disabled_dept_grant.status_code == 404, r_disabled_dept_grant.text
 
-            r_users = await client.get(
+            r_mgr_users = await client.get(
                 "/api/v1/admin/users",
                 headers={"Authorization": f"Bearer {mgr_tok}"},
+            )
+            assert r_mgr_users.status_code == 200, r_mgr_users.text
+            assert all(u["userId"] != str(temp_user_id) for u in r_mgr_users.json()), "技术部经理不应看到财务部员工档案"
+
+            admin_tok_11 = await _mint_token_for_user(manifest, "sys_ops_admin")
+            r_users = await client.get(
+                "/api/v1/admin/users",
+                headers={"Authorization": f"Bearer {admin_tok_11}"},
             )
             assert r_users.status_code == 200, r_users.text
             temp_user_row = next(u for u in r_users.json() if u["userId"] == str(temp_user_id))
@@ -3007,23 +3016,21 @@ async def test_14_direct_scoped_rbac_and_governance_matrix():
             db.add(UserDepartment(id=uuid.uuid4(), tenant_id=reg_tenant, user_id=uid_dual_dev, department_id=dept_tech_id, dept_path=p_tech, is_primary=True))
             await db.commit()
 
-        # 3. 严禁跨单元拼接 ACL
-        g_hr_dept_del = uuid.uuid4()
+        # 3. 严禁跨单元拼接 ROLE ACL（ROLE=employee 无 doc:delete 动作，即使挂在人事库也不得借用技术部 developer 删人事库）
         g_hr_role_del = uuid.uuid4()
         async with AsyncSessionLocal() as db:
-            db.add_all([
-                KbGrant(id=g_hr_dept_del, tenant_id=reg_tenant, kb_id=kb_hr_id, subject_type="DEPARTMENT", subject_id=str(dept_hr_id), subject_dept_path=p_hr, include_sub_depts=True, action="doc:delete", effect="ALLOW"),
-                KbGrant(id=g_hr_role_del, tenant_id=reg_tenant, kb_id=kb_hr_id, subject_type="ROLE", subject_id="employee", action="doc:delete", effect="ALLOW"),
-            ])
+            db.add(
+                KbGrant(id=g_hr_role_del, tenant_id=reg_tenant, kb_id=kb_hr_id, subject_type="ROLE", subject_id="employee", subject_dept_path=p_hr, action="doc:delete", effect="ALLOW"),
+            )
             await db.commit()
         async with AsyncSessionLocal() as db:
             with pytest.raises(HTTPException) as exc_splice:
                 await assert_kb_access(db, multi_ctx, kb_h, Permissions.DOC_DELETE.value, audit_denial=False)
             assert exc_splice.value.status_code == 403
-            await db.execute(delete(KbGrant).where(KbGrant.id.in_([g_hr_dept_del, g_hr_role_del])))
+            await db.execute(delete(KbGrant).where(KbGrant.id == g_hr_role_del))
             await db.commit()
 
-        # 4. 纯粹资源级 USER ALLOW 例外 + 动作权限约束 + 全局 DENY 优先覆盖
+        # 4. 纯粹资源级 USER ALLOW 例外（独立于 RBAC 动作集）+ 全局 DENY 优先覆盖
         g_user_read = uuid.uuid4()
         g_user_delete = uuid.uuid4()
         g_global_deny = uuid.uuid4()
@@ -3039,9 +3046,11 @@ async def test_14_direct_scoped_rbac_and_governance_matrix():
             await db.commit()
         multi_ctx_hr_only = await get_current_user(authorization=f"Bearer {await _reg_tok(uid_multi)}")
         async with AsyncSessionLocal() as db:
-            with pytest.raises(HTTPException) as exc_bound_lost:
-                await assert_kb_access(db, multi_ctx_hr_only, kb_r, Permissions.DOC_DELETE.value, audit_denial=False)
-            assert exc_bound_lost.value.status_code == 403
+            # 显式 USER ALLOW doc:delete 在未撤销/未 DENY 前对目标受限库依然生效，但绝不扩散至其他库
+            await assert_kb_access(db, multi_ctx_hr_only, kb_r, Permissions.DOC_DELETE.value, audit_denial=False)
+            with pytest.raises(HTTPException) as exc_other_kb:
+                await assert_kb_access(db, multi_ctx_hr_only, kb_h, Permissions.DOC_DELETE.value, audit_denial=False)
+            assert exc_other_kb.value.status_code == 403
             u_tech_row = await db.get(UserRoleAssignment, ura_multi_tech_id)
             u_tech_row.status = "ACTIVE"
             db.add(KbGrant(id=g_global_deny, tenant_id=reg_tenant, kb_id=kb_restricted_id, subject_type="USER", subject_id=str(uid_multi), action="kb:retrieve", effect="DENY"))
@@ -3477,8 +3486,17 @@ async def test_15_security_boundaries_restricted_kb_and_acl_actions(local_rsa_jw
                     f"不得串用技术部单元的 doc:upload/doc:delete！实际默认授权: {[g.action for g in creator_grants]}"
                 )
 
-            # 撤销全部含 kb:manage 的角色分配后，即使 kb_grants 仍存 USER ALLOW kb:manage，无有效动作角色即刻 403！
+            # 撤销受限库上的显式 USER ALLOW kb:manage 后即刻 403；同时撤销全部角色分配后用户失去认证上下文
             async with AsyncSessionLocal() as db:
+                await db.execute(
+                    delete(KbGrant).where(
+                        KbGrant.tenant_id == t_id,
+                        KbGrant.kb_id == hr_restr_kb_id,
+                        KbGrant.subject_type == "USER",
+                        KbGrant.subject_id == str(u_cross_mgr),
+                        KbGrant.action == "kb:manage",
+                    )
+                )
                 for rev_aid in (ura_cross_hr_mgr, ura_cross_tech_dev):
                     row_rev = await db.get(UserRoleAssignment, rev_aid)
                     row_rev.status = "REVOKED"
@@ -3528,11 +3546,12 @@ async def test_15_security_boundaries_restricted_kb_and_acl_actions(local_rsa_jw
                 assert exc_after_exp.value.status_code == 403
 
             # 5. ACL action 统一为 5 个资源权限点，旧动作与白名单外值 API + DB 双拒绝
+            five_actions = ("kb:retrieve", "doc:upload", "doc:review", "doc:delete", "kb:manage")
             async with AsyncSessionLocal() as db:
-                db.add(KbGrant(id=uuid.uuid4(), tenant_id=t_id, kb_id=kb_restricted_act, subject_type="USER", subject_id=str(u_exec_admin), action="kb:manage", effect="ALLOW"))
+                for init_act in five_actions:
+                    db.add(KbGrant(id=uuid.uuid4(), tenant_id=t_id, kb_id=kb_restricted_act, subject_type="USER", subject_id=str(u_exec_admin), action=init_act, effect="ALLOW"))
                 await db.commit()
 
-            five_actions = ("kb:retrieve", "doc:upload", "doc:review", "doc:delete", "kb:manage")
             for act in five_actions:
                 r_ok = await client.post(
                     f"/api/v1/admin/knowledge-bases/{kb_restricted_act}/grants",
