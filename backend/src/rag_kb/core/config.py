@@ -9,22 +9,26 @@ import json
 from functools import lru_cache
 from pathlib import Path
 from typing import List, Optional
+from urllib.parse import quote
 from pydantic import BaseModel, Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
-# 寻找 .env 文件路径（优先当前包根目录，次优先父级项目根目录）
+# 寻找 .env 文件路径（优先环境变量 RAG_ENV_FILE，其次当前包根目录与工作区根目录）
 CURRENT_DIR = Path(__file__).resolve().parent
 PACKAGE_ROOT = CURRENT_DIR.parent.parent.parent  # backend
 WORKSPACE_ROOT = PACKAGE_ROOT.parent              # RAG_project
 
-ENV_PATH = PACKAGE_ROOT / ".env"
-if not ENV_PATH.exists():
-    ENV_PATH = PACKAGE_ROOT.parent / ".env"
-if not ENV_PATH.exists():
-    ENV_PATH = WORKSPACE_ROOT / ".env"
+_explicit_env = os.environ.get("RAG_ENV_FILE", "").strip()
+if _explicit_env:
+    ENV_PATH = Path(_explicit_env).expanduser()
+else:
+    ENV_PATH = PACKAGE_ROOT / ".env"
+    if not ENV_PATH.exists():
+        ENV_PATH = WORKSPACE_ROOT / ".env"
 
 # 确保国内云端服务不被代理误拦截
 DOMESTIC_DOMAINS = [
+    "myqcloud.com",
     "aliyuncs.com",
     "mineru.net",
     "openxlab.org.cn",
@@ -81,7 +85,7 @@ class Settings(BaseSettings):
     # 严格直连真实 PostgreSQL 16 + pgvector，严禁本地 SQLite
     POSTGRES_USER: str = "postgres"
     POSTGRES_PASSWORD: str = "postgres_password"
-    POSTGRES_HOST: str = "localhost"
+    POSTGRES_HOST: str = "127.0.0.1"
     POSTGRES_PORT: int = 5432
     POSTGRES_DB: str = "rag_enterprise"
     DATABASE_URL: Optional[str] = None
@@ -95,7 +99,7 @@ class Settings(BaseSettings):
     INGEST_CONSUMER_GROUP: str = "rag_ingest_workers"
     INGEST_WORKER_CONCURRENCY: int = 3
     INGEST_MAX_AUTO_RETRIES: int = 1
-    INGEST_PEL_IDLE_MS: int = 900_000
+    INGEST_PEL_IDLE_MS: int = 1_500_000
     MAX_UPLOAD_SIZE_MB: int = 100
     UPLOAD_DEDUP_LOCK_TTL_SECONDS: int = 15
     RATE_LIMIT_RETRIEVAL_PER_MINUTE: int = 30
@@ -111,29 +115,46 @@ class Settings(BaseSettings):
     MCP_MAX_TOKENS_LIMIT: int = 4096
     MCP_AGENT_TOOL_POLICIES_JSON: Optional[str] = None
 
+    def _build_postgres_url(self, scheme: str) -> str:
+        user = quote(str(self.POSTGRES_USER), safe="")
+        password = quote(str(self.POSTGRES_PASSWORD), safe="")
+        db = quote(str(self.POSTGRES_DB), safe="")
+        return f"{scheme}://{user}:{password}@{self.POSTGRES_HOST}:{self.POSTGRES_PORT}/{db}"
+
     @property
     def async_database_url(self) -> str:
         """SQLAlchemy 异步连接串 (postgresql+asyncpg)"""
-        if self.DATABASE_URL and self.DATABASE_URL.startswith("postgresql+asyncpg"):
-            return self.DATABASE_URL
-        if self.DATABASE_URL and self.DATABASE_URL.startswith("postgresql://"):
-            return self.DATABASE_URL.replace("postgresql://", "postgresql+asyncpg://", 1)
-        return f"postgresql+asyncpg://{self.POSTGRES_USER}:{self.POSTGRES_PASSWORD}@{self.POSTGRES_HOST}:{self.POSTGRES_PORT}/{self.POSTGRES_DB}"
+        raw = (self.DATABASE_URL or "").strip()
+        if raw:
+            if raw.startswith("postgresql+asyncpg://"):
+                return raw
+            if raw.startswith("postgresql://"):
+                return "postgresql+asyncpg://" + raw[len("postgresql://"):]
+            if raw.startswith("postgres://"):
+                return "postgresql+asyncpg://" + raw[len("postgres://"):]
+            return raw
+        return self._build_postgres_url("postgresql+asyncpg")
 
     @property
     def pg_conninfo(self) -> str:
         """标准 libpq / LangGraph PostgresSaver 连接串 (postgresql://)"""
-        return f"postgresql://{self.POSTGRES_USER}:{self.POSTGRES_PASSWORD}@{self.POSTGRES_HOST}:{self.POSTGRES_PORT}/{self.POSTGRES_DB}"
+        raw = (self.DATABASE_URL or "").strip()
+        if raw:
+            if raw.startswith("postgresql+asyncpg://"):
+                return "postgresql://" + raw[len("postgresql+asyncpg://"):]
+            if raw.startswith("postgres://"):
+                return "postgresql://" + raw[len("postgres://"):]
+            return raw
+        return self._build_postgres_url("postgresql")
 
-    # ==================== 阿里云 OSS 配置 ====================
-    # 严格接入真实 OSS 云端存储，私有读，严禁本地静态回退
-    OSS_ACCESS_KEY_ID: str = ""
-    OSS_ACCESS_KEY_SECRET: str = ""
-    OSS_ENDPOINT: str = "https://oss-cn-shenzhen.aliyuncs.com"
-    OSS_BUCKET_NAME: str = ""
-    OSS_REGION: str = "oss-cn-shenzhen"
-    OSS_KEY_PREFIX: str = "rag_storage"
-    OSS_SIGNED_URL_EXPIRES: int = 7200
+    # ==================== 腾讯云 COS 配置 ====================
+    # 严格接入真实腾讯云 COS 云端存储，私有读，严禁本地静态回退
+    COS_SECRET_ID: str = ""
+    COS_SECRET_KEY: str = ""
+    COS_REGION: str = "ap-shanghai"
+    COS_BUCKET: str = ""
+    COS_KEY_PREFIX: str = "rag_storage"
+    COS_SIGNED_URL_EXPIRES: int = 7200
 
     # ==================== MinerU 云端解析 API ====================
     MINERU_API_KEY: str = ""
@@ -145,26 +166,27 @@ class Settings(BaseSettings):
     MINERU_AGENT_BASE_URL: str = "https://mineru.net/api/v1/agent"
 
     # ==================== 通用 LLM & VLM 配置 (OpenAI 协议，API Key 统一由 Java 鉴权中心托管) ====================
-    BASE_URL: str = "https://kedaya.ai/v1"
-    MODEL_NAME: str = "deepseek-v4.1-flash"
-    LLM_API_BACKEND: str = "responses"
+    BASE_URL: str = "http://47.115.228.28:23000/v1"
+    MODEL_NAME: str = "Qwen3.8-27B"
+    LLM_PROVIDER: Optional[str] = None
+    LLM_API_BACKEND: str = "chat_completions"
     VLM_REASONING_EFFORT: Optional[str] = "low"
     VLM_MAX_OUTPUT_TOKENS: int = 128000
 
     @property
     def active_llm_api_backend(self) -> str:
-        backend = (self.LLM_API_BACKEND or "responses").strip().lower()
+        backend = (self.LLM_API_BACKEND or "chat_completions").strip().lower()
         if backend in ("responses", "response"):
             return "responses"
         return "chat_completions"
 
     @property
     def active_base_url(self) -> str:
-        return (self.BASE_URL or "https://kedaya.ai/v1").strip()
+        return (self.BASE_URL or "http://47.115.228.28:23000/v1").strip()
 
     @property
     def active_model_name(self) -> str:
-        return self.MODEL_NAME.strip() or "deepseek-v4.1-flash"
+        return self.MODEL_NAME.strip() or "Qwen3.8-27B"
 
     # ==================== 向量模型配置 (Dense & Sparse，API Key 统一由 Java 鉴权中心托管) ====================
     EMBEDDING_BASE_URL: str = "https://api.siliconflow.cn/v1"
@@ -223,8 +245,8 @@ def derive_provider_from_url(base_url: str, explicit_provider: Optional[str] = N
     if explicit_provider and explicit_provider.strip():
         return explicit_provider.strip().lower()
     url_lower = (base_url or "").lower().strip()
-    if "kedaya" in url_lower:
-        return "kedaya"
+    if "47.115.228.28" in url_lower or "qwen" in url_lower:
+        return "qwen"
     if "siliconflow" in url_lower:
         return "siliconflow"
     if "deepseek" in url_lower:
@@ -245,7 +267,7 @@ class ModelNodeConfig(BaseModel):
     model: str                          # 实际模型名称
     base_url: str                       # 供应商接口 Base URL
     api_key: str = ""                   # API 密钥 (对外输出与日志中自动脱敏，支持运行时凭据注入)
-    provider: Optional[str] = None      # 供应商标识，如 "siliconflow", "kedaya", "deepseek", "dashscope", "zhipu", "openai"
+    provider: Optional[str] = None      # 供应商标识，如 "qwen", "siliconflow", "deepseek", "dashscope", "zhipu", "openai"
     backend: str = "responses"          # "responses" 或 "chat_completions"
     weight: int = 100                   # 优先级权重 (越大优先级越高)
     is_active: bool = True              # 是否启用 (False 则路由时剔除)
@@ -294,7 +316,7 @@ def _parse_fallback_nodes_json(raw_json: Optional[str], env_name: str, default_v
 
 def load_resilient_llm_config(cfg: Settings) -> ResilientLLMConfig:
     """从当前 settings 与环境变量动态组装高可用模型链 (Phase-6 §7.5: 节点仅声明 provider，运行时通过租约注入凭据)"""
-    primary_provider = derive_provider_from_url(cfg.active_base_url)
+    primary_provider = derive_provider_from_url(cfg.active_base_url, explicit_provider=cfg.LLM_PROVIDER)
     primary = ModelNodeConfig(
         name="primary-default",
         model=cfg.active_model_name,

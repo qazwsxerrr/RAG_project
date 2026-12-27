@@ -1,4 +1,4 @@
-FROM python:3.11-slim
+FROM python:3.12-slim
 
 WORKDIR /app
 
@@ -18,7 +18,7 @@ RUN pip install --no-cache-dir -r /app/backend/requirements.txt -i https://mirro
 COPY backend/ /app/backend/
 
 # 创建解析产物本地工作区
-RUN mkdir -p /app/data/parsed
+RUN mkdir -p /app/data/parsed /app/data/bm25_index
 
 ENV PYTHONPATH=/app/backend/src:/app
 

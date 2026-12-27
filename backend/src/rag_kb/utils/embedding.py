@@ -10,16 +10,18 @@ import logging
 from typing import List, Tuple
 import httpx
 from rag_kb.core.config import settings, derive_provider_from_url
+from rag_kb.core.network.egress import SSRFSecurityError
+from rag_kb.core.network.http_pool import format_safe_upstream_meta, request_external
 from rag_kb.core.resilience import retry_on_transient
 from rag_kb.core.logging.audit import record_audit_log
 
 logger = logging.getLogger(__name__)
 
+
 @retry_on_transient(service_name="EmbeddingService")
-async def _post_batch_with_retry(client: httpx.AsyncClient, endpoint: str, headers: dict, payload: dict) -> httpx.Response:
-    resp = await client.post(endpoint, headers=headers, json=payload)
-    if resp.status_code != 200:
-        resp.raise_for_status()
+async def _post_batch_with_retry(endpoint: str, headers: dict, payload: dict) -> httpx.Response:
+    resp = await request_external("POST", endpoint, headers=headers, json=payload, timeout=30.0)
+    resp.raise_for_status()
     return resp
 
 class EmbeddingService:
@@ -38,9 +40,10 @@ class EmbeddingService:
             cred = await get_credential(provider, scope="model:embedding")
             return cred.api_key, (cred.base_url or self.base_url).rstrip("/")
         except Exception as e:
+            err_detail = type(e).__name__ if isinstance(e, httpx.HTTPError) else e
             raise RuntimeError(
-                f"【向量模型凭据错误】未能从鉴权中心获取 Embedding 短期租约凭据: {e} (Fail-Fast)"
-            ) from e
+                f"【向量模型凭据错误】未能从鉴权中心获取 Embedding 短期租约凭据: {err_detail} (Fail-Fast)"
+            ) from None
 
     async def embed_texts(self, texts: List[str], batch_size: int = 16) -> List[List[float]]:
         """批量生成文本的 1024 维稠密特征向量"""
@@ -63,36 +66,41 @@ class EmbeddingService:
                 "Content-Type": "application/json"
             }
 
-            async with httpx.AsyncClient(timeout=60.0) as client:
-                for i in range(0, len(texts), batch_size):
-                    batch = texts[i:i + batch_size]
-                    payload = {
-                        "model": self.model_name,
-                        "input": batch,
-                        "encoding_format": "float"
-                    }
+            for i in range(0, len(texts), batch_size):
+                batch = texts[i:i + batch_size]
+                payload = {
+                    "model": self.model_name,
+                    "input": batch,
+                    "encoding_format": "float"
+                }
 
-                    try:
-                        response = await _post_batch_with_retry(client, endpoint, headers, payload)
-                    except Exception as e:
-                        logger.error(f"【向量 API 请求异常】批次 {i // batch_size + 1} 重试耗尽失败: {e}")
-                        raise RuntimeError(f"Embedding API 连接失败 (已重试 3 次): {e}") from e
+                try:
+                    response = await _post_batch_with_retry(endpoint, headers, payload)
+                except SSRFSecurityError:
+                    raise
+                except httpx.HTTPStatusError as e:
+                    safe_meta = format_safe_upstream_meta(e.response)
+                    err_msg = f"【向量模型错误】HTTP {e.response.status_code}{safe_meta}"
+                    logger.error(err_msg)
+                    raise RuntimeError(err_msg) from None
+                except Exception as e:
+                    logger.error(f"【向量 API 请求异常】批次 {i // batch_size + 1} 重试耗尽失败: {type(e).__name__}")
+                    raise RuntimeError(f"Embedding API 连接失败 (已重试 3 次): {type(e).__name__}") from None
 
-                    if response.status_code != 200:
-                        err_msg = f"【向量模型错误】HTTP {response.status_code}: {response.text}"
-                        logger.error(err_msg)
-                        raise RuntimeError(err_msg)
-
+                try:
                     data = response.json()
-                    if "data" not in data or not isinstance(data["data"], list):
-                        raise RuntimeError(f"【向量格式错误】API 响应缺少 'data' 字段: {data}")
+                except ValueError:
+                    raise RuntimeError(f"【向量格式错误】HTTP {response.status_code} 返回非有效 JSON 载荷") from None
+                if not isinstance(data, dict) or "data" not in data or not isinstance(data["data"], list):
+                    safe_meta = format_safe_upstream_meta(data)
+                    raise RuntimeError(f"【向量格式错误】API 响应缺少有效的 'data' 字段{safe_meta}")
 
-                    batch_embeddings = [item["embedding"] for item in data["data"]]
-                    for vec in batch_embeddings:
-                        if len(vec) != self.dim:
-                            raise RuntimeError(f"【向量维度异常】期望 {self.dim} 维向量，实际返回 {len(vec)} 维！")
+                batch_embeddings = [item["embedding"] for item in data["data"]]
+                for vec in batch_embeddings:
+                    if len(vec) != self.dim:
+                        raise RuntimeError(f"【向量维度异常】期望 {self.dim} 维向量，实际返回 {len(vec)} 维！")
 
-                    all_embeddings.extend(batch_embeddings)
+                all_embeddings.extend(batch_embeddings)
 
             total_ms = int((time.perf_counter() - t0) * 1000)
             await record_audit_log(
@@ -130,5 +138,8 @@ class EmbeddingService:
             parts.append(h2.strip())
         title_feature = " ".join(parts)
         return await self.embed_query(title_feature)
+
+    async def close(self) -> None:
+        return None
 
 embedding_service = EmbeddingService()

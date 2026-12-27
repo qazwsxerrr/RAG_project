@@ -1,3 +1,5 @@
+import asyncio
+import sys
 import time
 from pathlib import Path
 from typing import Dict, List, Optional
@@ -6,8 +8,15 @@ import pytest
 import pytest_asyncio
 import rag_kb.api.deps as deps_module
 from rag_kb.core.config import settings
+from rag_kb.core.network.http_pool import close_http_pools
 from rag_kb.core.redis_client import close_redis_clients
 from rag_kb.db.session import engine
+from rag_kb.graph.build import close_postgres_checkpointer, init_postgres_checkpointer
+from rag_search.bm25_index import close_bm25_indices
+
+if sys.platform == "win32":
+    def pytest_asyncio_loop_factories(config, item):
+        return {"selector": asyncio.SelectorEventLoop}
 
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import rsa
@@ -20,8 +29,12 @@ _LAST_ISSUED_TOKEN_MS = 0
 
 
 def _get_test_rsa_keypair_pems() -> tuple[str, str]:
-    """优先读取本地 keys/ 密钥对；若干净检出未包含私钥文件，则在进程内生成临时测试 RSA-2048 密钥对"""
+    """优先读取环境变量或本地 keys/ 密钥对；若干净检出未包含私钥文件，则在进程内生成临时测试 RSA-2048 密钥对"""
+    import os
     global _EPHEMERAL_RSA_PAIR
+    env_priv, env_pub = os.getenv("JWT_PRIVATE_KEY_PATH"), os.getenv("JWT_PUBLIC_KEY_PATH")
+    if env_priv and env_pub and Path(env_priv).is_file() and Path(env_pub).is_file():
+        return Path(env_priv).read_text(encoding="utf-8"), Path(env_pub).read_text(encoding="utf-8")
     if TEST_PRIVATE_KEY_PATH.exists() and TEST_PUBLIC_KEY_PATH.exists():
         return (
             TEST_PRIVATE_KEY_PATH.read_text(encoding="utf-8"),
@@ -108,8 +121,21 @@ def local_rsa_jwt_env(monkeypatch):
     deps_module._JWKS_CLIENT = None
 
 
+@pytest_asyncio.fixture
+async def pg_checkpointer():
+    """显式初始化并回收真实 PostgreSQL AsyncPostgresSaver"""
+    saver = await init_postgres_checkpointer()
+    try:
+        yield saver
+    finally:
+        await close_postgres_checkpointer()
+
+
 @pytest_asyncio.fixture(autouse=True)
 async def cleanup_db_engine():
     yield
+    await close_postgres_checkpointer()
+    await close_http_pools()
     await close_redis_clients()
+    close_bm25_indices()
     await engine.dispose()

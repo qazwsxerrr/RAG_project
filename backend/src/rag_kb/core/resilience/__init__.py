@@ -3,7 +3,7 @@
 from rag_kb.core.resilience.retry import retry_on_transient, is_transient_error
 from rag_kb.core.resilience.classifier import classify_error, is_fatal_quota_exhausted
 from rag_kb.core.resilience.circuit_breaker import ModelHealthTracker, CallMetric
-from rag_kb.core.resilience.alert import trigger_webhook_alert, trigger_webhook_alert_sync, build_alert_payload
+from rag_kb.core.resilience.alert import trigger_webhook_alert, build_alert_payload
 
 __all__ = [
     "retry_on_transient",
@@ -13,6 +13,5 @@ __all__ = [
     "ModelHealthTracker",
     "CallMetric",
     "trigger_webhook_alert",
-    "trigger_webhook_alert_sync",
     "build_alert_payload",
 ]

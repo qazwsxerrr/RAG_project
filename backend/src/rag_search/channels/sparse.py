@@ -2,12 +2,12 @@
 
 import uuid
 from typing import Any, Dict, List, Optional, Sequence
-from sqlalchemy import select, func, cast, String, Float, literal_column
+from sqlalchemy import Float, String, cast, func, literal_column, select
 from sqlalchemy.dialects.postgresql import ARRAY
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from rag_kb.db.models import Document, DocumentChunk, KnowledgeBase
-from rag_search.channels.base import apply_filters, make_candidate
+from rag_kb.db.models import DocumentChunk
+from rag_search.channels.base import assert_authz_context, build_chunk_projection_stmt, make_candidate
 
 NAME = "sparse"
 
@@ -22,6 +22,7 @@ async def search(
     top_k: int = 20,
 ) -> List[Dict[str, Any]]:
     """稀疏向量归一化词频内积召回 Top-K"""
+    assert_authz_context(authz_filter_spec)
     if not query_sparse:
         return []
 
@@ -30,8 +31,6 @@ async def search(
         return []
 
     token_array = cast(tokens, ARRAY(String))
-    eff_level_expr = func.greatest(KnowledgeBase.min_classification_level, Document.classification_level).label("eff_level")
-
     match_count_subq = (
         select(func.count())
         .select_from(func.unnest(token_array).alias("tok"))
@@ -45,54 +44,41 @@ async def search(
         .scalar_subquery()
     )
 
-    stmt = select(
-        DocumentChunk,
-        Document.title.label("doc_title"),
-        KnowledgeBase.id.label("kb_id"),
-        KnowledgeBase.name.label("kb_name"),
-        eff_level_expr,
+    stmt = (
+        build_chunk_projection_stmt(
+            authz_filter_spec=authz_filter_spec,
+            kb_ids=kb_ids,
+            category_scope=category_scope,
+            tags_scope=tags_scope,
+        )
+        .where(DocumentChunk.sparse_vector.op("?|")(token_array))
+        .order_by(
+            match_count_subq.desc(),
+            weight_sum_subq.desc(),
+            DocumentChunk.chunk_index.asc(),
+            DocumentChunk.id.asc(),
+        )
+        .limit(100)
     )
-    stmt = apply_filters(
-        stmt,
-        authz_filter_spec=authz_filter_spec,
-        kb_ids=kb_ids,
-        category_scope=category_scope,
-        tags_scope=tags_scope,
-    )
-    stmt = stmt.where(DocumentChunk.sparse_vector.op("?|")(token_array))
-    stmt = stmt.order_by(
-        match_count_subq.desc(),
-        weight_sum_subq.desc(),
-        DocumentChunk.chunk_index.asc(),
-        DocumentChunk.id.asc(),
-    ).limit(100)
 
-    res = await session.execute(stmt)
-    rows = res.all()
+    scored = []
+    for row in (await session.execute(stmt)).all():
+        doc_sp = row[0].sparse_vector or {}
+        dot = sum(query_sparse[k] * doc_sp.get(k, 0.0) for k in tokens if k in doc_sp)
+        if dot > 0.0:
+            scored.append((dot, row))
 
-    scored_candidates = []
-    for row in rows:
-        chunk_obj: DocumentChunk = row[0]
-        doc_sp = chunk_obj.sparse_vector or {}
-        dot_product = sum(query_sparse[k] * doc_sp.get(k, 0.0) for k in tokens if k in doc_sp)
-        if dot_product > 0.0:
-            scored_candidates.append((dot_product, chunk_obj, row[1], str(row[2]), row[3], int(row[4])))
-
-    scored_candidates.sort(key=lambda x: x[0], reverse=True)
-    top_candidates = scored_candidates[:top_k]
-
-    chunks: List[Dict[str, Any]] = []
-    for idx, (score, chunk_obj, doc_title, kb_id, kb_name, eff_level) in enumerate(top_candidates):
-        cand = make_candidate(
-            chunk_obj=chunk_obj,
-            doc_title=doc_title,
-            kb_id=kb_id,
-            kb_name=kb_name,
-            effective_classification_level=eff_level,
+    scored.sort(key=lambda x: x[0], reverse=True)
+    return [
+        make_candidate(
+            chunk_obj=row[0],
+            doc_title=row[1],
+            kb_id=str(row[2]),
+            kb_name=row[3],
+            effective_classification_level=int(row[4]),
             score=score,
             channel_name=NAME,
             rank=idx + 1,
         )
-        chunks.append(cand)
-
-    return chunks
+        for idx, (score, row) in enumerate(scored[:top_k])
+    ]

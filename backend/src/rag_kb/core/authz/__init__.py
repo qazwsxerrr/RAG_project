@@ -2,7 +2,6 @@
 
 from rag_kb.core.authz.context_loader import (
     get_db_version_and_expiry_error,
-    invalidate_authz_cache,
     load_effective_authz_context,
 )
 from rag_kb.core.authz.guards import (
@@ -36,7 +35,6 @@ __all__ = [
     "AccessibleKnowledgeBase",
     "normalize_dept_path",
     "is_path_under_prefix",
-    "invalidate_authz_cache",
     "load_effective_authz_context",
     "get_db_version_and_expiry_error",
     "list_accessible_kbs",

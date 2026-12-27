@@ -56,14 +56,14 @@ class DatabaseProvisioningTest {
     private UUID preCreateUser(String extId, String name, String positionCode, String deptPath) {
         UUID userId = UUID.randomUUID();
         jdbcTemplate.update(
-                "INSERT INTO sys_users (id, tenant_id, external_id, id_source, real_name, is_active, position_code, authz_version) " +
-                "VALUES (?, 'default_tenant', ?, 'oidc:corp-sso', ?, TRUE, ?, 1)",
+                "INSERT INTO sys_users (id, tenant_id, external_id, id_source, real_name, is_active, position_code, authz_version, created_at) " +
+                "VALUES (?, 'default_tenant', ?, 'oidc:corp-sso', ?, TRUE, ?, 1, NOW())",
                 userId, extId, name, positionCode
         );
         IdentityMapper.DepartmentRecord dept = identityMapper.ensureDepartmentPath(IdentityMapper.DEFAULT_TENANT_ID, deptPath);
         jdbcTemplate.update(
-                "INSERT INTO sys_user_departments (id, tenant_id, user_id, department_id, dept_path, is_primary) " +
-                "VALUES (?, 'default_tenant', ?, ?, ?, TRUE)",
+                "INSERT INTO sys_user_departments (id, tenant_id, user_id, department_id, dept_path, is_primary, created_at) " +
+                "VALUES (?, 'default_tenant', ?, ?, ?, TRUE, NOW())",
                 UUID.randomUUID(), userId, dept.id(), dept.path()
         );
         touchedRedisUserIds.add(userId.toString());
@@ -79,7 +79,7 @@ class DatabaseProvisioningTest {
                 List.of("/corp/总公司/研发中心/技术部"),
                 null, "STAFF"
         );
-        MappedIdentity mapped = userMappingService.mapAndProvision(oidcUser, true);
+        MappedIdentity mapped = userMappingService.mapAndProvision(oidcUser);
         touchedRedisUserIds.add(mapped.user().id().toString());
         assertEquals("STAFF", mapped.user().positionCode());
         assertTrue(mapped.idpDepartmentsMutated());
@@ -97,7 +97,7 @@ class DatabaseProvisioningTest {
                 extId, "无部门员工", null, List.of("/vpn-users"), null, "STAFF"
         );
         ResponseStatusException ex = assertThrows(ResponseStatusException.class,
-                () -> userMappingService.mapAndProvision(oidcUser, false));
+                () -> userMappingService.mapAndProvision(oidcUser));
         assertEquals(403, ex.getStatusCode().value());
         assertTrue(identityMapper.findUser(IdentityMapper.DEFAULT_TENANT_ID, "oidc:corp-sso", extId).isEmpty());
     }
@@ -110,11 +110,11 @@ class DatabaseProvisioningTest {
                 extId, "无职级员工", "/总公司/研发中心/技术部", null, null, null
         );
         assertEquals(403, assertThrows(ResponseStatusException.class,
-                () -> userMappingService.mapAndProvision(noPosUser, false)).getStatusCode().value());
+                () -> userMappingService.mapAndProvision(noPosUser)).getStatusCode().value());
 
         UUID uid = preCreateUser(extId, "转岗缺职级员工", "STAFF", "/总公司/研发中心/技术部");
         assertEquals(403, assertThrows(ResponseStatusException.class,
-                () -> userMappingService.mapAndProvision(noPosUser, false)).getStatusCode().value());
+                () -> userMappingService.mapAndProvision(noPosUser)).getStatusCode().value());
         assertTrue(redisRevocationSync.isUserRevoked(uid.toString()));
     }
 
@@ -128,7 +128,7 @@ class DatabaseProvisioningTest {
         );
         jdbcTemplate.update("UPDATE sys_users SET is_active = FALSE WHERE id = ?", userId);
         assertEquals(403, assertThrows(ResponseStatusException.class,
-                () -> userMappingService.mapAndProvision(oidcUser, false)).getStatusCode().value());
+                () -> userMappingService.mapAndProvision(oidcUser)).getStatusCode().value());
         assertTrue(redisRevocationSync.isUserRevoked(userId.toString()));
     }
 
@@ -149,7 +149,7 @@ class DatabaseProvisioningTest {
         else if (departmentState.equals("null")) latestClaims.put("dept_path", null);
         OidcUser refreshed = withUserInfo(original, latestClaims);
         assertEquals(403, assertThrows(ResponseStatusException.class,
-                () -> userMappingService.mapAndProvision(refreshed, true)).getStatusCode().value());
+                () -> userMappingService.mapAndProvision(refreshed)).getStatusCode().value());
         assertTrue(redisRevocationSync.isUserRevoked(uid.toString()));
     }
 
@@ -162,7 +162,7 @@ class DatabaseProvisioningTest {
         OidcUser finLogin = AuthTestSupport.buildOidcUser(
                 extId, "调岗员工", "/总公司/职能中心/财务部", null, null, "STAFF"
         );
-        MappedIdentity second = userMappingService.mapAndProvision(finLogin, true);
+        MappedIdentity second = userMappingService.mapAndProvision(finLogin);
         assertTrue(second.idpDepartmentsMutated());
         assertTrue(second.user().authzVersion() > 1);
         List<IdentityMapper.UserDepartmentRecord> depts = identityMapper.listPersistedUserDepartments(
@@ -180,7 +180,7 @@ class DatabaseProvisioningTest {
                 extId, "高管调岗测试", "/总公司/总裁办", null, null, "NEW_VP_UNMAPPED_999"
         );
         assertEquals(403, assertThrows(ResponseStatusException.class,
-                () -> userMappingService.mapAndProvision(unmappedPosUser, false)).getStatusCode().value());
+                () -> userMappingService.mapAndProvision(unmappedPosUser)).getStatusCode().value());
     }
 
     @Test
@@ -200,7 +200,7 @@ class DatabaseProvisioningTest {
                             extId, "并发首登员工", "/总公司/研发中心/技术部", null, null, "STAFF");
                     ready.countDown();
                     start.await();
-                    return userMappingService.mapAndProvision(oidcUser, true);
+                    return userMappingService.mapAndProvision(oidcUser);
                 }));
             }
             ready.await();
@@ -213,6 +213,36 @@ class DatabaseProvisioningTest {
         } finally {
             pool.shutdownNow();
         }
+    }
+
+    @Test
+    void userInfoClaimsStrictlyOverrideStaleIdTokenWithoutBackfill() {
+        String extId = "emp-userinfo-override-" + UUID.randomUUID();
+        createdExternalIds.add(extId);
+        UUID uid = preCreateUser(extId, "旧姓名", "MANAGER", "/总公司/研发中心/技术部");
+        OidcUser staleIdTokenUser = AuthTestSupport.buildOidcUser(
+                extId, "旧姓名", "/总公司/研发中心/技术部", null, null, "MANAGER"
+        );
+
+        Map<String, Object> updatedClaims = new HashMap<>();
+        updatedClaims.put("sub", extId);
+        updatedClaims.put("preferred_username", "新姓名");
+        updatedClaims.put("dept_path", "/总公司/职能中心/财务部");
+        updatedClaims.put("position_code", "STAFF");
+        MappedIdentity mapped = userMappingService.mapAndProvision(withUserInfo(staleIdTokenUser, updatedClaims));
+        assertEquals("新姓名", mapped.user().realName());
+        assertEquals("STAFF", mapped.user().positionCode());
+        assertEquals(List.of("/总公司/职能中心/财务部"), identityMapper
+                .listPersistedUserDepartments(IdentityMapper.DEFAULT_TENANT_ID, uid)
+                .stream().map(IdentityMapper.UserDepartmentRecord::deptPath).toList());
+
+        Map<String, Object> missingPosClaims = new HashMap<>();
+        missingPosClaims.put("sub", extId);
+        missingPosClaims.put("dept_path", "/总公司/职能中心/财务部");
+        assertEquals(403, assertThrows(ResponseStatusException.class,
+                () -> userMappingService.mapAndProvision(withUserInfo(staleIdTokenUser, missingPosClaims)))
+                .getStatusCode().value());
+        assertTrue(redisRevocationSync.isUserRevoked(uid.toString()));
     }
 
     private static OidcUser withUserInfo(OidcUser original, Map<String, Object> latestClaims) {

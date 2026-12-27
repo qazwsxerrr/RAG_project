@@ -1,7 +1,7 @@
 """src/rag_kb/nodes/upload.py —— 图片与表格切图上传 OSS 节点 UploadNode。
 
 流水线第四环：
-遍历 content_list 中的所有配图与表格切图，以幂等方式上传至阿里云 OSS 私有存储桶，
+遍历 content_list 中的所有配图与表格切图，以幂等方式上传至腾讯云 COS 私有存储桶，
 将生成的云端 OSS 链接回填至 content_list 对应图元项中，供多模态提炼与前端引用。
 """
 

@@ -42,7 +42,6 @@ class StoreNode(BaseNode):
 
         file_name = state.get("file_name", "document.pdf")
         enhanced_md_content = state.get("enhanced_md_content") or ""
-        department_name = state.get("department", "/public")
         category = state.get("category", "技术规范")
         tags = state.get("tags", [])
         raw_chunks = state.get("raw_chunks", [])
@@ -54,6 +53,8 @@ class StoreNode(BaseNode):
 
         if not raw_chunks:
             raise ValueError(f"【入库错误】待入库切片数量为 0 (doc_id={doc_id})")
+        if uploader_clearance is None:
+            raise PermissionError(f"【入库拦截】文档 {doc_id} 缺少有效的上传者密级 (uploader_clearance=None)，严禁入库")
 
         if writer and callable(writer):
             writer({
@@ -77,6 +78,10 @@ class StoreNode(BaseNode):
                 )
             if existing_doc.overall_status == "cancelled":
                 raise RuntimeError(f"【入库终止】文档 {doc_id} 已被取消，终止入库任务")
+            if existing_doc.overall_status in ("active", "archived") or bool(existing_doc.is_active):
+                raise RuntimeError(
+                    f"【入库终止】文档 {doc_id} 已处于终态 ({existing_doc.overall_status})，严禁重复写入"
+                )
 
             if raw_kb_id:
                 try:
@@ -128,15 +133,30 @@ class StoreNode(BaseNode):
                 )
 
             department_id = dept_obj.id
-            eff_doc_level = (
-                int(existing_doc.classification_level)
-                if existing_doc.classification_level is not None
-                else (
-                    int(classification_level)
-                    if classification_level is not None
-                    else int(kb_obj.default_doc_level)
-                )
+            if existing_doc.classification_level is not None:
+                eff_doc_level = int(existing_doc.classification_level)
+            elif classification_level is not None:
+                eff_doc_level = int(classification_level)
+            else:
+                eff_doc_level = int(kb_obj.default_doc_level)
+
+            # 读取用户确认绑定的覆盖目标（须在刷新 state["dedup_res"] 前提取）
+            prev_dedup_res = state.get("dedup_res") if isinstance(state.get("dedup_res"), dict) else {}
+            confirmed_id = (
+                state.get("confirmed_overwrite_doc_id")
+                or prev_dedup_res.get("confirmed_overwrite_doc_id")
+                or prev_dedup_res.get("matched_doc_id")
             )
+            confirmed_ver_raw = state.get("confirmed_overwrite_version")
+            if confirmed_ver_raw is None:
+                confirmed_ver_raw = prev_dedup_res.get("confirmed_overwrite_version")
+            if confirmed_ver_raw is None:
+                mv = prev_dedup_res.get("matched_version")
+                confirmed_ver_raw = mv if mv not in (None, "", 0, "0") else None
+            confirmed_ver = int(confirmed_ver_raw) if confirmed_ver_raw is not None else None
+
+            if force_overwrite and not confirmed_id:
+                raise RuntimeError("【覆盖终止】缺少用户确认绑定的覆盖目标文档 ID (confirmed_overwrite_doc_id)")
 
             # 2. 同 (tenant_id, kb_id) 标题向量防重检测（含高密标题侧信道脱敏）
             dedup_res = await dedup_service.check_duplicate(
@@ -148,31 +168,26 @@ class StoreNode(BaseNode):
                 kb_id=str(kb_obj.id),
                 uploader_clearance=uploader_clearance,
             )
+            matched_id_now = dedup_res.get("matched_doc_id")
+            matched_ver_now = int(dedup_res.get("matched_version") or 1) if matched_id_now else 0
             # 共享流水线状态与共享 SSE 事件不保存真实命中标题，避免高密标题向同库低密订阅者侧信道泄露
             safe_dedup_state = {
                 "is_duplicate": bool(dedup_res.get("is_duplicate", False)),
                 "similarity": dedup_res.get("similarity"),
-                "matched_doc_id": dedup_res.get("matched_doc_id"),
-                "matched_title": REDACTED_HIGH_CLASSIFICATION_TITLE if dedup_res.get("matched_doc_id") else None,
-                "matched_version": dedup_res.get("matched_version", 0),
+                "matched_doc_id": matched_id_now,
+                "matched_title": REDACTED_HIGH_CLASSIFICATION_TITLE if matched_id_now else None,
+                "matched_version": matched_ver_now,
                 "matched_effective_level": dedup_res.get("matched_effective_level"),
                 "is_higher_classification": bool(dedup_res.get("is_higher_classification", False)),
                 "can_overwrite": bool(dedup_res.get("can_overwrite", False)),
             }
-            state["dedup_res"] = safe_dedup_state
             title_embedding = dedup_res.get("title_embedding")
+            is_dup = bool(dedup_res.get("is_duplicate", False))
 
-            is_dup = dedup_res.get("is_duplicate", False)
-            can_overwrite = bool(dedup_res.get("can_overwrite", True))
-
-            if is_dup and force_overwrite and not can_overwrite:
-                raise PermissionError(
-                    "【越权覆盖拦截】命中了高于您当前访问密级的存量文档，严禁执行 overwrite 覆盖更新！"
-                )
-
-            if is_dup and not force_overwrite and not allow_duplicate:
+            def _suspend_duplicate_warning() -> IngestState:
                 logger.warning(f"【防重预警】文档《{file_name}》命中同库相似文档，已暂停入库等待用户确认")
                 sim_val = float(dedup_res.get("similarity") or 0.0)
+                state["dedup_res"] = safe_dedup_state
                 state["kb_id"] = str(kb_obj.id)
                 state["kb_name"] = kb_obj.name
                 state["classification_level"] = eff_doc_level
@@ -182,7 +197,8 @@ class StoreNode(BaseNode):
                         "event": "duplicate_warning",
                         "doc_id": doc_id,
                         "similarity": dedup_res.get("similarity"),
-                        "matched_doc_id": dedup_res.get("matched_doc_id"),
+                        "matched_doc_id": matched_id_now,
+                        "matched_version": matched_ver_now,
                         "matched_title": REDACTED_HIGH_CLASSIFICATION_TITLE,
                         "can_overwrite": False,
                         "is_higher_classification": True,
@@ -190,12 +206,57 @@ class StoreNode(BaseNode):
                     })
                 return state
 
-            target_version = (dedup_res.get("matched_version", 1) + 1) if (is_dup and force_overwrite) else 1
-            old_doc_id = (
-                uuid.UUID(dedup_res["matched_doc_id"])
-                if (is_dup and force_overwrite and dedup_res.get("matched_doc_id"))
-                else None
-            )
+            old_doc_id: Optional[uuid.UUID] = None
+            expected_old_version: Optional[int] = None
+            target_version = 1
+
+            if force_overwrite:
+                try:
+                    confirmed_uuid = uuid.UUID(str(confirmed_id))
+                except (TypeError, ValueError) as e:
+                    raise RuntimeError(f"【覆盖终止】非法确认覆盖目标文档 UUID: {confirmed_id}") from e
+
+                confirmed_doc = (
+                    await session.execute(
+                        select(Document)
+                        .where(
+                            Document.id == confirmed_uuid,
+                            Document.tenant_id == tenant_id,
+                            Document.kb_id == kb_obj.id,
+                        )
+                        .execution_options(populate_existing=True)
+                    )
+                ).scalar_one_or_none()
+
+                matched_drifted = is_dup and str(matched_id_now or "") != str(confirmed_uuid)
+                target_invalid = (
+                    confirmed_doc is None
+                    or not confirmed_doc.is_active
+                    or confirmed_doc.overall_status != "active"
+                    or (confirmed_ver is not None and int(confirmed_doc.version or 0) != int(confirmed_ver))
+                )
+                if matched_drifted or target_invalid:
+                    if is_dup:
+                        state["force_overwrite"] = False
+                        state["confirmed_overwrite_doc_id"] = None
+                        state["confirmed_overwrite_version"] = None
+                        return _suspend_duplicate_warning()
+                    raise RuntimeError("【覆盖终止】原确认覆盖的文档已变更或被移除，请刷新后重新操作")
+
+                confirmed_eff_level = max(int(kb_obj.min_classification_level), int(confirmed_doc.classification_level))
+                if int(uploader_clearance) < confirmed_eff_level:
+                    raise PermissionError(
+                        "【越权覆盖拦截】命中了高于您当前访问密级的存量文档，严禁执行 overwrite 覆盖更新！"
+                    )
+
+                state["dedup_res"] = safe_dedup_state
+                old_doc_id = confirmed_uuid
+                expected_old_version = int(confirmed_doc.version)
+                target_version = expected_old_version + 1
+            else:
+                state["dedup_res"] = safe_dedup_state
+                if is_dup and not allow_duplicate:
+                    return _suspend_duplicate_warning()
 
             # 3. 蓝绿事务入库
             saved_doc = await update_service.ingest_document_with_chunks(
@@ -221,10 +282,11 @@ class StoreNode(BaseNode):
                 uploader_clearance=uploader_clearance,
                 target_version=target_version,
                 old_doc_id=old_doc_id,
+                expected_old_version=expected_old_version,
                 pending_reviews=state.get("pending_reviews", []),
                 review_asset_oss_map=state.get("review_asset_oss_map") or {},
             )
-            if saved_doc is not None and saved_doc.classification_level is not None:
+            if saved_doc.classification_level is not None:
                 eff_doc_level = int(saved_doc.classification_level)
 
         state["kb_id"] = str(kb_obj.id)

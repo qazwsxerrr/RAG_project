@@ -9,7 +9,7 @@ import logging
 from typing import Callable, Any
 from tenacity import retry, stop_after_attempt, wait_exponential, retry_if_exception
 import httpx
-import oss2
+from qcloud_cos.cos_exception import CosClientError, CosServiceError
 
 logger = logging.getLogger("rag_kb.resilience")
 
@@ -18,7 +18,7 @@ def is_transient_error(exc: Exception) -> bool:
     精准识别瞬态异常 (Transient Error):
     - 网络连接丢失、DNS 异常、连接/读取超时
     - HTTP 429 (限流)、HTTP 502/503/504 (临时网关/服务器故障)
-    - 阿里云 OSS 传输层网络故障与服务端故障
+    - 腾讯云 COS 客户端网络故障与服务端 429/5xx 故障
     
     坚决排除 400/401/403/404 等业务与鉴权致命错误！
     """
@@ -33,9 +33,11 @@ def is_transient_error(exc: Exception) -> bool:
             return True
         return False  # 400, 401, 403, 404 等业务错误坚决不重试
 
-    # 3. 阿里云 OSS 瞬态异常
-    if isinstance(exc, (oss2.exceptions.RequestError, oss2.exceptions.ServerError)):
+    # 3. 腾讯云 COS 瞬态异常（400/401/403/404 业务与鉴权错误绝不重试）
+    if isinstance(exc, CosClientError):
         return True
+    if isinstance(exc, CosServiceError):
+        return exc.get_status_code() in (429, 500, 502, 503, 504)
 
     return False
 

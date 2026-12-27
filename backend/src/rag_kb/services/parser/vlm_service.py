@@ -1,3 +1,4 @@
+import asyncio
 import re
 import base64
 from pathlib import Path
@@ -5,6 +6,7 @@ from typing import Dict, Any, Optional, List
 import logging
 from rag_kb.core.config import settings
 from rag_kb.core.llm import llm_gateway
+from rag_kb.core.network.egress import validate_outbound_url_async
 
 logger = logging.getLogger(__name__)
 
@@ -13,10 +15,10 @@ class MultimodalVLMService:
     """
     多模态视觉理解与结构化语义提炼服务
     负责文档配图、流程图架构、表格切图与代码块的高精度语义解析。
-    全程委托全局弹性网关 llm_gateway.chat_sync 执行，自动共享视觉模态候选池筛选、短期租约换票与毫秒级热切换 (Phase-7)。
+    全程委托全局弹性网关 llm_gateway.chat 执行，自动共享视觉模态候选池筛选、短期租约换票与毫秒级热切换 (Phase-7)。
     """
 
-    def _call_gateway(
+    async def _call_gateway(
         self,
         messages: List[Dict[str, Any]],
         max_tokens: Optional[int] = None,
@@ -24,13 +26,13 @@ class MultimodalVLMService:
         action_name: str = "多模态视觉 API",
         backend: Optional[str] = None
     ) -> str:
-        """统一通过全局弹性大模型网关执行同步推理，遇到主节点故障自动切换至可用候选节点"""
+        """统一通过全局弹性大模型网关执行异步推理，遇到主节点故障自动切换至可用候选节点"""
         try:
             eff_max_tokens = max_tokens if max_tokens is not None else max(1, int(settings.VLM_MAX_OUTPUT_TOKENS))
             extra_kwargs: Dict[str, Any] = {}
             if settings.VLM_REASONING_EFFORT and settings.VLM_REASONING_EFFORT.strip():
                 extra_kwargs["reasoning_effort"] = settings.VLM_REASONING_EFFORT.strip()
-            content = llm_gateway.chat_sync(
+            content = await llm_gateway.chat(
                 messages=messages,
                 max_tokens=eff_max_tokens,
                 temperature=temperature,
@@ -49,7 +51,7 @@ class MultimodalVLMService:
         cleaned_lines = [re.sub(r'^(?:#{1,6}\s+)', '', line) for line in text.strip().splitlines()]
         return "\n".join(cleaned_lines).strip()
 
-    def describe_image(self, image_url_or_path: str, context: Dict[str, Any]) -> str:
+    async def describe_image(self, image_url_or_path: str, context: Dict[str, Any]) -> str:
         """结合所属文档名、标题章节与上下文，调用多模态视觉节点生成图文摘要"""
         doc_name = context.get("doc_name", "技术文档")
         heading = context.get("heading", "正文小节")
@@ -65,7 +67,7 @@ class MultimodalVLMService:
 2. 提炼图中的关键架构层级、具体实体/产品名称及流转逻辑。
 3. 语言紧凑精炼，关键技术术语保留原样。
 """
-        formatted_img_url = self._format_image_payload(image_url_or_path)
+        formatted_img_url = await self._format_image_payload(image_url_or_path)
         messages = [
             {
                 "role": "user",
@@ -75,10 +77,10 @@ class MultimodalVLMService:
                 ],
             }
         ]
-        content = self._call_gateway(messages, temperature=0.1, action_name="多模态视觉 API")
+        content = await self._call_gateway(messages, temperature=0.1, action_name="多模态视觉 API")
         return self._strip_heading_hashes(content)
 
-    def describe_flowchart(self, image_url_or_path: str, context: Dict[str, Any]) -> str:
+    async def describe_flowchart(self, image_url_or_path: str, context: Dict[str, Any]) -> str:
         """针对系统架构图、业务流程图、时序图等图像，提取架构分层、核心组件与流转拓扑"""
         doc_name = context.get("doc_name", "技术文档")
         heading = context.get("heading", "正文小节")
@@ -95,7 +97,7 @@ class MultimodalVLMService:
 - 简单图表用 1-2 句话概括其流转走向；复杂图表按层级说明关键模块，并按箭头流向陈述调用链路。
 - 纯文本直接陈述客观事实，语言紧凑精炼。
 """
-        formatted_img_url = self._format_image_payload(image_url_or_path)
+        formatted_img_url = await self._format_image_payload(image_url_or_path)
         messages = [
             {
                 "role": "user",
@@ -105,10 +107,10 @@ class MultimodalVLMService:
                 ],
             }
         ]
-        content = self._call_gateway(messages, temperature=0.1, action_name="多模态流程图 API")
+        content = await self._call_gateway(messages, temperature=0.1, action_name="多模态流程图 API")
         return self._strip_heading_hashes(content)
 
-    def describe_table(self, table_content: str, context: Dict[str, Any], table_image_url: Optional[str] = None) -> str:
+    async def describe_table(self, table_content: str, context: Dict[str, Any], table_image_url: Optional[str] = None) -> str:
         """调用大模型对表格进行深度结构化语义解析与纯文本序列化"""
         doc_name = context.get("doc_name", "技术文档")
         heading = context.get("heading", "正文小节")
@@ -156,13 +158,13 @@ class MultimodalVLMService:
 """
         content_payload: List[Dict[str, Any]] = [{"type": "text", "text": prompt}]
         if table_image_url and str(table_image_url).strip():
-            formatted_url = self._format_image_payload(str(table_image_url).strip())
+            formatted_url = await self._format_image_payload(str(table_image_url).strip())
             content_payload.append({"type": "image_url", "image_url": {"url": formatted_url}})
 
         messages = [{"role": "user", "content": content_payload}]
-        return self._call_gateway(messages, temperature=0.1, action_name="表格描述 API")
+        return await self._call_gateway(messages, temperature=0.1, action_name="表格描述 API")
 
-    def describe_code(self, code_content: str, language: str, context: Dict[str, Any]) -> str:
+    async def describe_code(self, code_content: str, language: str, context: Dict[str, Any]) -> str:
         """调用大模型对代码块进行深度语义理解与业务逻辑提取"""
         doc_name = context.get("doc_name", "技术文档")
         heading = context.get("heading", "正文小节")
@@ -183,10 +185,10 @@ class MultimodalVLMService:
 - 纯文本直接输出技术事实，保持语言紧凑精炼。
 """
         messages = [{"role": "user", "content": prompt}]
-        content = self._call_gateway(messages, temperature=0.1, action_name="代码块语义解析 API")
+        content = await self._call_gateway(messages, temperature=0.1, action_name="代码块语义解析 API")
         return self._strip_heading_hashes(content)
 
-    def describe_flowchart_text(self, mermaid_code: str, context: Dict[str, Any]) -> str:
+    async def describe_flowchart_text(self, mermaid_code: str, context: Dict[str, Any]) -> str:
         """调用大模型对 Mermaid 文本流程图/架构图/时序图进行系统化语义解析"""
         doc_name = context.get("doc_name", "技术文档")
         heading = context.get("heading", "正文小节")
@@ -208,10 +210,27 @@ class MultimodalVLMService:
 - 纯文本直接陈述流转事实，保持高信息密度与语言紧凑。
 """
         messages = [{"role": "user", "content": prompt}]
-        content = self._call_gateway(messages, temperature=0.1, action_name="流程图语义解析 API")
+        content = await self._call_gateway(messages, temperature=0.1, action_name="流程图语义解析 API")
         return self._strip_heading_hashes(content)
 
-    def _format_image_payload(self, image_url_or_path: str) -> str:
+    @staticmethod
+    def _read_local_image_data_uri(raw: str) -> Optional[str]:
+        from rag_kb.core.config import WORKSPACE_ROOT as BASE_DIR
+
+        local_path = Path(raw)
+        if not local_path.exists():
+            candidate = BASE_DIR / raw
+            if candidate.exists():
+                local_path = candidate
+
+        if local_path.exists() and local_path.is_file():
+            encoded = base64.b64encode(local_path.read_bytes()).decode("utf-8")
+            suffix = local_path.suffix.lower().replace(".", "")
+            mime = "jpeg" if suffix in ["jpg", "jpeg"] else suffix
+            return f"data:image/{mime};base64,{encoded}"
+        return None
+
+    async def _format_image_payload(self, image_url_or_path: str) -> str:
         """处理图片链接：支持 Base64 Data URI、本地物理文件编码、外部 HTTP(S) URL 或 OSS Object Key 自动临时授权签名"""
         raw = (image_url_or_path or "").strip()
         if not raw:
@@ -220,23 +239,17 @@ class MultimodalVLMService:
         if raw.startswith("data:image"):
             return raw
 
-        if not raw.startswith(("http://", "https://")):
-            from rag_kb.core.config import WORKSPACE_ROOT as BASE_DIR
-            local_path = Path(raw)
-            if not local_path.exists():
-                candidate = BASE_DIR / raw
-                if candidate.exists():
-                    local_path = candidate
-
-            if local_path.exists() and local_path.is_file():
-                with open(local_path, "rb") as f:
-                    encoded = base64.b64encode(f.read()).decode("utf-8")
-                suffix = local_path.suffix.lower().replace(".", "")
-                mime = "jpeg" if suffix in ["jpg", "jpeg"] else suffix
-                return f"data:image/{mime};base64,{encoded}"
-
         from rag_kb.utils.oss import oss_service
-        return oss_service.ensure_signed_url(raw, expires=3600)
+
+        if raw.startswith(("http://", "https://")):
+            await validate_outbound_url_async(raw)
+            return await asyncio.to_thread(oss_service.ensure_signed_url, raw, expires=3600)
+
+        local_data_uri = await asyncio.to_thread(self._read_local_image_data_uri, raw)
+        if local_data_uri is not None:
+            return local_data_uri
+
+        return await asyncio.to_thread(oss_service.ensure_signed_url, raw, expires=3600)
 
 
 vlm_service = MultimodalVLMService()

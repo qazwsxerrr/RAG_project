@@ -1,7 +1,7 @@
 """backend/tests/test_step13_multidim_kb_authz.py —— 企业级知识库多维权限端到端全量验收测试集。
 
 严格覆盖《RAG_project_企业知识库多维权限改造实施方案_v2.md》§4.3 全部 6 项强制验收准则，
-全部直连真实 PostgreSQL 16 + pgvector、真实 Redis、真实 Aliyun OSS 与真实入库的 9 篇 L1~L4 业务语料：
+全部直连真实 PostgreSQL 16 + pgvector、真实 Redis、真实腾讯云 COS 与真实入库的 9 篇 L1~L4 业务语料：
 1. 真实样本入库完整性核验（8 篇 Markdown + 1 篇 PDF，1024 维稠密 + 稀疏 + TSVector + OSS 原件，零污染 default_tenant）；
 2. L1~L4 密级继承与单篇文档密级隔离（4 路召回 + 流式检索 + MCP，阳性对照 + 阴性零泄露）；
 3. 多角色动作分桶合并与多部门双来源（IDP + MANUAL 对称移除/去重，ALL_ORG READ 不扩散至 DELETE）；
@@ -15,6 +15,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import json
+import os
 import uuid
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -38,7 +39,6 @@ from rag_kb.api.retrieval import router as retrieval_router
 from rag_kb.api.routes import router as documents_router, router_chunks as chunks_router
 from rag_kb.api.sessions import router as sessions_router
 from rag_kb.core.authz import (
-    invalidate_authz_cache as clear_authz_cache,
     load_effective_authz_context,
     resolve_authorized_target_kb,
 )
@@ -95,7 +95,10 @@ def _mcp_http_auth_context(token: str):
 
 pytestmark = pytest.mark.usefixtures("local_rsa_jwt_env")
 
-MANIFEST_PATH = Path(__file__).resolve().parent / "fixtures" / "authz_verify_manifest.json"
+MANIFEST_PATH = Path(
+    os.environ.get("AUTHZ_VERIFY_MANIFEST_PATH")
+    or (Path(__file__).resolve().parent / "fixtures" / "authz_verify_manifest.json")
+)
 TINY_PNG_BYTES = base64.b64decode(
     "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
 )
@@ -231,7 +234,7 @@ def _collect_contents(channel_results: Dict[str, List[Dict[str, Any]]]) -> str:
 
 @pytest.mark.asyncio
 async def test_01_real_corpus_ingestion_integrity():
-    """准则 1: 8 篇 L1~L4 Markdown + 1 篇 PDF 真实入库，1024 维稠密/稀疏/TSVector 与 OSS 完整，且不污染 default_tenant"""
+    """准则 1: 8 篇 L1~L4 Markdown + 1 篇 PDF 真实入库，1024 维稠密/稀疏/TSVector 与腾讯云 COS 原件完整，且不污染 default_tenant"""
     manifest = _load_manifest()
     tenant_id = manifest["tenant_id"]
     docs = manifest["documents"]
@@ -246,6 +249,11 @@ async def test_01_real_corpus_ingestion_integrity():
             assert doc.overall_status == "active"
             assert doc.is_active is True
             assert doc.raw_oss_url and not doc.raw_oss_url.startswith("/static/")
+            assert "aliyuncs.com" not in doc.raw_oss_url
+            cos_meta = await asyncio.to_thread(oss_service.head_object, doc.raw_oss_url)
+            assert int(cos_meta.get("Content-Length") or cos_meta.get("content-length") or 0) > 0, (
+                f"文档 {key} 在腾讯云 COS 不存在或为空: {doc.raw_oss_url}"
+            )
 
             stats = (
                 await db.execute(
@@ -285,7 +293,6 @@ async def test_02_l1_to_l4_classification_and_kb_isolation():
     manifest = _load_manifest()
     docs = manifest["documents"]
     kbs = manifest["knowledge_bases"]
-    clear_authz_cache()
 
     intern_ctx = await get_current_user(authorization=f"Bearer {await _mint_token_for_user(manifest, 'intern_user')}")
     staff_ctx = await get_current_user(authorization=f"Bearer {await _mint_token_for_user(manifest, 'tech_staff')}")
@@ -407,7 +414,6 @@ async def test_02_l1_to_l4_classification_and_kb_isolation():
             await db.delete(g)
         await db.commit()
 
-    clear_authz_cache()
     try:
         res_exec_after = await _run_all_channels_search(exec_ctx, "Nebula-AI 海外并购估值 3.6亿美元")
         assert docs["l4_board_strategy"]["doc_id"] not in _collect_doc_ids(res_exec_after)
@@ -430,7 +436,6 @@ async def test_02_l1_to_l4_classification_and_kb_isolation():
                     )
                 )
             await db.commit()
-        clear_authz_cache()
 
 
 # ==============================================================================
@@ -446,7 +451,6 @@ async def test_03_multi_role_action_bucket_and_multi_dept_dual_source():
     docs = manifest["documents"]
     kbs = manifest["knowledge_bases"]
     depts = manifest["departments"]
-    clear_authz_cache()
 
     # 3.1 multi_dept_staff 基线：同时命中技术部 L2 与人事行政部 L2
     md_ctx = await get_current_user(authorization=f"Bearer {await _mint_token_for_user(manifest, 'multi_dept_staff')}")
@@ -471,7 +475,6 @@ async def test_03_multi_role_action_bucket_and_multi_dept_dual_source():
                 )
             )
             await db.commit()
-        clear_authz_cache()
 
         md_ctx_none = await get_current_user(
             authorization=f"Bearer {await _mint_token_for_user(manifest, 'multi_dept_staff')}"
@@ -503,7 +506,6 @@ async def test_03_multi_role_action_bucket_and_multi_dept_dual_source():
                 )
             )
             await db.commit()
-        clear_authz_cache()
 
     # 3.3 多角色独立授权单元隔离：为 tech_staff 临时加挂 ORG 范围 test_org_reader (仅 READ) -> 可读 HR 文档，但 DELETE HR 必须 403！
     test_app = _build_test_app()
@@ -525,7 +527,6 @@ async def test_03_multi_role_action_bucket_and_multi_dept_dual_source():
                 )
             )
             await db.commit()
-        clear_authz_cache()
 
         staff_tok = await _mint_token_for_user(manifest, "tech_staff")
         staff_ctx_merged = await get_current_user(authorization=f"Bearer {staff_tok}")
@@ -560,7 +561,6 @@ async def test_03_multi_role_action_bucket_and_multi_dept_dual_source():
         async with AsyncSessionLocal() as db:
             await db.execute(delete(UserRoleAssignment).where(UserRoleAssignment.id == extra_org_reader_ura_id))
             await db.commit()
-        clear_authz_cache()
 
     async with AsyncSessionLocal() as db:
         hr_doc = await db.get(Document, uuid.UUID(docs["l2_hr_onboard"]["doc_id"]))
@@ -578,7 +578,6 @@ async def test_04_dynamic_position_clearance_and_online_pdf_reclassification():
     manifest = _load_manifest()
     tenant_id = manifest["tenant_id"]
     docs = manifest["documents"]
-    clear_authz_cache()
 
     # 4.1 职级密级动态调整：SUPERVISOR L2 -> L3 -> L2
     sup_ctx_l2 = await get_current_user(authorization=f"Bearer {await _mint_token_for_user(manifest, 'tech_supervisor')}")
@@ -594,7 +593,6 @@ async def test_04_dynamic_position_clearance_and_online_pdf_reclassification():
             epoch = await db.get(TenantPolicyEpoch, tenant_id)
             epoch.policy_epoch = int(epoch.policy_epoch) + 1
             await db.commit()
-        clear_authz_cache()
 
         # tech_supervisor 升至 L3 后立即可检索 1850万元，同时普通员工 tech_staff (L2) 仍不可见
         sup_ctx_l3 = await get_current_user(
@@ -619,14 +617,13 @@ async def test_04_dynamic_position_clearance_and_online_pdf_reclassification():
             epoch = await db.get(TenantPolicyEpoch, tenant_id)
             epoch.policy_epoch = int(epoch.policy_epoch) + 1
             await db.commit()
-        clear_authz_cache()
 
     # 4.2 单篇 PDF 在线独立升密 (L2 -> L3) 全链路穿透验证
     pdf_doc_id = docs["l2_tech_pdf"]["doc_id"]
     pdf_chunk_id = docs["l2_tech_pdf"]["first_chunk_id"]
 
-    # 为真实 PDF 的首个切片挂载一张真实上传至阿里云 OSS 的 PNG 资产，实测 /chunks/{id}/asset
-    oss_png_key = f"{settings.OSS_KEY_PREFIX}/assets/{tenant_id}/verify_{uuid.uuid4().hex[:8]}.png"
+    # 为真实 PDF 的首个切片挂载一张真实上传至腾讯云 COS 的 PNG 资产，实测 /chunks/{id}/asset
+    oss_png_key = f"{settings.COS_KEY_PREFIX}/assets/{tenant_id}/verify_{uuid.uuid4().hex[:8]}.png"
     uploaded_png_key = await asyncio.to_thread(oss_service.upload_bytes, TINY_PNG_BYTES, oss_png_key, "image/png")
 
     orig_asset_url: Optional[str] = None
@@ -730,7 +727,7 @@ async def test_04_dynamic_position_clearance_and_online_pdf_reclassification():
         if ticket:
             await get_redis_client().delete(f"{STREAM_TICKET_KEY_PREFIX}{ticket}")
         try:
-            await asyncio.to_thread(oss_service.get_client().delete_object, uploaded_png_key)
+            await asyncio.to_thread(oss_service.delete_object, uploaded_png_key)
         except Exception:
             pass
         async with AsyncSessionLocal() as db:
@@ -744,7 +741,6 @@ async def test_04_dynamic_position_clearance_and_online_pdf_reclassification():
             if epoch is not None:
                 epoch.policy_epoch = int(epoch.policy_epoch) + 1
             await db.commit()
-        clear_authz_cache()
 
 
 # ==============================================================================
@@ -759,7 +755,6 @@ async def test_05_acl_expiry_cross_tenant_redis_history_dedup_mcp_no_oss_url():
     tenant_id = manifest["tenant_id"]
     docs = manifest["documents"]
     kbs = manifest["knowledge_bases"]
-    clear_authz_cache()
     test_app = _build_test_app()
     transport = httpx.ASGITransport(app=test_app)
 
@@ -835,7 +830,6 @@ async def test_05_acl_expiry_cross_tenant_redis_history_dedup_mcp_no_oss_url():
                 )
             )
             await db.commit()
-        clear_authz_cache()
 
         mgr_ctx_denied = await get_current_user(authorization=f"Bearer {mgr_tok}")
         res_denied = await _run_all_channels_search(mgr_ctx_denied, "ERP 外部实施商合同总价 420万元")
@@ -867,7 +861,6 @@ async def test_05_acl_expiry_cross_tenant_redis_history_dedup_mcp_no_oss_url():
                 await db.execute(delete(ChatMessage).where(ChatMessage.session_id == session_id))
                 await db.execute(delete(ChatSession).where(ChatSession.id == session_id))
             await db.commit()
-        clear_authz_cache()
 
     # 5.2 ACL 自然到期（无任何管理员写操作、无 authz_version / policy_epoch 递增）
     temp_acl_id = uuid.uuid4()
@@ -894,7 +887,6 @@ async def test_05_acl_expiry_cross_tenant_redis_history_dedup_mcp_no_oss_url():
                 )
             )
             await db.commit()
-        clear_authz_cache()
 
         # 到期前：旧 JWT 可读 HR 文档并签发预览短票
         ctx_valid = await get_current_user(authorization=f"Bearer {staff_tok_for_expiry}")
@@ -908,7 +900,6 @@ async def test_05_acl_expiry_cross_tenant_redis_history_dedup_mcp_no_oss_url():
                 {"gid": temp_acl_id},
             )
             await db.commit()
-        clear_authz_cache()
 
         # 到期后：持同一个未过期旧 JWT 检索 HR -> 0 命中；持同一个旧短票预览 -> 403！
         ctx_expired_acl = await get_current_user(authorization=f"Bearer {staff_tok_for_expiry}")
@@ -924,7 +915,6 @@ async def test_05_acl_expiry_cross_tenant_redis_history_dedup_mcp_no_oss_url():
         async with AsyncSessionLocal() as db:
             await db.execute(delete(KbGrant).where(KbGrant.id == temp_acl_id))
             await db.commit()
-        clear_authz_cache()
 
     # 5.3 PostgreSQL 已提交版本递增但 Redis 同步失败 -> 旧 JWT 必须立即 401
     old_staff_tok = await _mint_token_for_user(manifest, "tech_staff")
@@ -934,7 +924,6 @@ async def test_05_acl_expiry_cross_tenant_redis_history_dedup_mcp_no_oss_url():
             {"uid": uuid.UUID(staff_uid)},
         )
         await db.commit()
-    clear_authz_cache()
     try:
         with pytest.raises(HTTPException) as exc_ver:
             await get_current_user(authorization=f"Bearer {old_staff_tok}")
@@ -946,7 +935,6 @@ async def test_05_acl_expiry_cross_tenant_redis_history_dedup_mcp_no_oss_url():
                 {"uid": uuid.UUID(staff_uid)},
             )
             await db.commit()
-        clear_authz_cache()
 
     # 5.4 跨租户同名部门/同名角色强隔离
     other_tenant = f"isolated_tenant_{uuid.uuid4().hex[:6]}"
@@ -1039,7 +1027,6 @@ async def test_05_acl_expiry_cross_tenant_redis_history_dedup_mcp_no_oss_url():
             await db.execute(delete(Department).where(Department.tenant_id == other_tenant))
             await db.execute(delete(TenantPolicyEpoch).where(TenantPolicyEpoch.tenant_id == other_tenant))
             await db.commit()
-        clear_authz_cache()
 
     # 5.5 去重侧信道防泄密：L2 员工以与 L4 Project-Titan 高度相似的标题触发防重，绝不返回 L4 标题或允许覆盖
     titan_doc_id = docs["l4_tech_titan"]["doc_id"]
@@ -1093,7 +1080,6 @@ async def test_06_separation_of_duties_and_mandatory_audit():
     manifest = _load_manifest()
     tenant_id = manifest["tenant_id"]
     docs = manifest["documents"]
-    clear_authz_cache()
 
     test_app = _build_test_app()
     transport = httpx.ASGITransport(app=test_app)
@@ -1298,7 +1284,6 @@ async def test_07_python_admin_governance_api_closed_loop():
             async with AsyncSessionLocal() as db:
                 await db.execute(delete(KnowledgeBase).where(KnowledgeBase.id == uuid.UUID(created_kb_id)))
                 await db.commit()
-        clear_authz_cache()
 
 
 @pytest.mark.asyncio
@@ -1449,7 +1434,6 @@ async def test_08_review_security_hardening_regressions():
                 )
             )
             await db.commit()
-        clear_authz_cache()
         staff_ctx = await get_current_user(authorization=f"Bearer {staff_tok}")
         # 构造主部门及所有授权单元均指向无部门库的虚拟路径，仅能匹配到跨部门共享库
         shifted_units = tuple(
@@ -1471,7 +1455,6 @@ async def test_08_review_security_hardening_regressions():
         async with AsyncSessionLocal() as db:
             await db.execute(delete(KbGrant).where(KbGrant.id == shared_upload_grant_id))
             await db.commit()
-        clear_authz_cache()
 
     # 8.4 知识库治理回归：dept_manager（无 kb:grant、非 ALL_ORG）禁止转为 PUBLIC、禁止收窄密级冲突、禁止增删 ACL
     test_app = FastAPI()
@@ -1547,7 +1530,6 @@ async def test_08_review_security_hardening_regressions():
                     )
                 )
                 await db.commit()
-            clear_authz_cache()
             mgr_no_manage_tok = await _mint_token_for_user(manifest, "tech_manager")
             r_grant_denied = await client.post(
                 f"/api/v1/admin/knowledge-bases/{tech_kb_id}/grants",
@@ -1573,7 +1555,6 @@ async def test_08_review_security_hardening_regressions():
                     delete(Role).where(Role.tenant_id == tenant_id, Role.role_code == read_only_role)
                 )
                 await db.commit()
-            clear_authz_cache()
 
     # 8.5 超过 50 条消息的长会话：build_authorized_history 必须返回最新的 6 条且按时间正序排列
     long_session_id = uuid.uuid4()
@@ -1676,7 +1657,6 @@ async def test_09_second_review_fixes_regression(local_rsa_jwt_env):
                 )
             )
             await db.commit()
-        clear_authz_cache()
 
         # 会话 A 先锁定文档行并将密级改为 L4，期间 L3 部门经理发起并发 HTTP 请求尝试改为 L3
         async with AsyncSessionLocal() as lock_db:
@@ -1708,7 +1688,6 @@ async def test_09_second_review_fixes_regression(local_rsa_jwt_env):
         async with AsyncSessionLocal() as db:
             await db.execute(delete(Document).where(Document.id == race_doc_id))
             await db.commit()
-        clear_authz_cache()
 
     # 9.2 流水线鉴权缓存陈旧：管理员在解析期把 DB 文档提密至 L3，即便队列写回旧 L2 快照，L2 读者仍被 403
     stale_doc_id = uuid.uuid4()
@@ -1885,7 +1864,6 @@ async def test_09_second_review_fixes_regression(local_rsa_jwt_env):
                 )
             )
             await db.commit()
-        clear_authz_cache()
 
         custom_mgr_tok = await _mint_token_for_user(manifest, "tech_staff")
         async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
@@ -1911,7 +1889,6 @@ async def test_09_second_review_fixes_regression(local_rsa_jwt_env):
                     row.status = "ACTIVE"
             await db.execute(delete(Role).where(Role.tenant_id == tenant_id, Role.role_code == custom_acl_role))
             await db.commit()
-        clear_authz_cache()
 
     # 9.5 重复文档告警按接收者权限实时渲染：L2 订阅者看不到 L4 命中文档真实标题，L4 订阅者可见
     titan_doc_id = docs["l4_tech_titan"]["doc_id"]
@@ -2036,7 +2013,6 @@ async def test_09_second_review_fixes_regression(local_rsa_jwt_env):
                 )
             )
             await db.commit()
-        clear_authz_cache()
 
         upload_only_tok = await _mint_token_for_user(manifest, "tech_staff")
         async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
@@ -2061,7 +2037,6 @@ async def test_09_second_review_fixes_regression(local_rsa_jwt_env):
                     row.status = "ACTIVE"
             await db.execute(delete(Role).where(Role.tenant_id == tenant_id, Role.role_code == upload_only_role))
             await db.commit()
-        clear_authz_cache()
 
 
 @pytest.mark.asyncio
@@ -2222,7 +2197,6 @@ async def test_10_restricted_kb_creator_full_access_and_scoped_grant(local_rsa_j
             async with AsyncSessionLocal() as db:
                 await db.execute(delete(KnowledgeBase).where(KnowledgeBase.id.in_(created_kb_ids)))
                 await db.commit()
-        clear_authz_cache()
 
 
 @pytest.mark.asyncio
@@ -2464,7 +2438,6 @@ async def test_11_kb_grant_review_fixes_and_concurrency(local_rsa_jwt_env):
             if created_dept_ids:
                 await db.execute(delete(Department).where(Department.id.in_(created_dept_ids)))
             await db.commit()
-        clear_authz_cache()
 
 
 @pytest.mark.asyncio
@@ -2548,12 +2521,17 @@ async def test_12_human_review_single_interrupt_and_no_second_popup(local_rsa_jw
     assert final_state["pending_reviews"][0]["status"] == "modified"
 
     # 12.2 验证 POST /review 同步切状态，阻断紧邻 GET /status 快照回弹二次弹窗
+    from rag_kb.graph.build import delete_doc_checkpoint, get_ingest_graph, init_postgres_checkpointer
+
     manifest = _load_manifest()
     tenant_id = manifest["tenant_id"]
     tech_kb = manifest["knowledge_bases"]["tech_kb"]
+    tech_dept_id = uuid.UUID(manifest["departments"]["tech"]["id"])
     mgr_tok = await _mint_token_for_user(manifest, "tech_manager")
 
+    await init_postgres_checkpointer()
     doc_id_api = str(uuid.uuid4())
+    doc_uuid_api = uuid.UUID(doc_id_api)
     api_state = get_default_state(
         doc_id=doc_id_api,
         file_name="review_api_race.md",
@@ -2563,8 +2541,8 @@ async def test_12_human_review_single_interrupt_and_no_second_popup(local_rsa_jw
         kb_name=tech_kb["name"],
         classification_level=2,
     )
-    api_state["overall_status"] = IngestStatus.REVIEW.value
-    api_state["current_step_index"] = 7
+    api_state["md_content"] = "# 审核挂起竞态测试"
+    api_state["resume_from_step"] = 7
     api_state["pending_reviews"] = [
         {
             "item_id": "tbl_api_0",
@@ -2579,12 +2557,45 @@ async def test_12_human_review_single_interrupt_and_no_second_popup(local_rsa_jw
             "status": "pending",
         }
     ]
-    pipeline_manager.register_pipeline(doc_id_api, api_state)
 
     scheduled_coros: List[Any] = []
     app = _build_test_app()
     transport = httpx.ASGITransport(app=app)
     try:
+        async with AsyncSessionLocal() as db:
+            db.add(
+                Document(
+                    id=doc_uuid_api,
+                    tenant_id=tenant_id,
+                    kb_id=uuid.UUID(tech_kb["id"]),
+                    classification_level=2,
+                    created_by=manifest["users"]["tech_manager"]["id"],
+                    title="review_api_race.md",
+                    file_hash=f"rev_{doc_uuid_api.hex}",
+                    raw_oss_url="https://oss.invalid/review_api_race.md",
+                    department_id=tech_dept_id,
+                    department_path=tech_kb["owner_dept_path"],
+                    category="技术规范",
+                    tags=[],
+                    overall_status=IngestStatus.REVIEW.value,
+                    current_step_index=7,
+                    pipeline_steps=api_state["steps"],
+                    is_active=False,
+                )
+            )
+            await db.commit()
+
+        async for _ in get_ingest_graph().astream(
+            api_state,
+            config={"configurable": {"thread_id": doc_id_api}},
+            stream_mode=["values"],
+        ):
+            pass
+        api_state["resume_from_step"] = None
+        api_state["overall_status"] = IngestStatus.REVIEW.value
+        api_state["current_step_index"] = 7
+        pipeline_manager.register_pipeline(doc_id_api, api_state)
+
         with patch("rag_kb.api.routes.ingest_queue_service.schedule_background_resume", side_effect=scheduled_coros.append):
             async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
                 r_submit = await client.post(
@@ -2633,8 +2644,11 @@ async def test_12_human_review_single_interrupt_and_no_second_popup(local_rsa_jw
     finally:
         for coro in scheduled_coros:
             coro.close()
-        pipeline_manager.remove_pipeline(doc_id_api)
-        clear_authz_cache()
+        await delete_doc_checkpoint(doc_id_api)
+        await pipeline_manager.remove_pipeline_async(doc_id_api)
+        async with AsyncSessionLocal() as db:
+            await db.execute(delete(Document).where(Document.id == doc_uuid_api))
+            await db.commit()
 
 
 @pytest.mark.asyncio
@@ -2648,16 +2662,20 @@ async def test_13_review_asset_map_citation_table_and_inactive_events_ticket(loc
     from rag_kb.api.schemas import CitationSource
     from rag_kb.api.sse import pipeline_manager
     from rag_kb.core.constants import IngestStatus
+    from rag_kb.graph.build import delete_doc_checkpoint, get_ingest_graph, init_postgres_checkpointer
     from rag_kb.graph.state import get_default_state
 
     manifest = _load_manifest()
     tenant_id = manifest["tenant_id"]
     tech_kb = manifest["knowledge_bases"]["tech_kb"]
+    tech_dept_id = uuid.UUID(manifest["departments"]["tech"]["id"])
     l2_doc_id = manifest["documents"]["l2_tech_spec"]["doc_id"]
     mgr_tok = await _mint_token_for_user(manifest, "tech_manager")
 
-    # 13.1 验证 review_asset_oss_map 代理成功 + 对外 /status 零 raw_oss_url 泄露
+    # 13.1 验证 review_asset_oss_map 跨重启从 PG Checkpoint 恢复代理成功 + 对外 /status 零 raw_oss_url 泄露
+    await init_postgres_checkpointer()
     doc_id_asset = str(uuid.uuid4())
+    doc_uuid_asset = uuid.UUID(doc_id_asset)
     state = get_default_state(
         doc_id=doc_id_asset,
         file_name="asset_map_test.pdf",
@@ -2667,8 +2685,8 @@ async def test_13_review_asset_map_citation_table_and_inactive_events_ticket(loc
         kb_name=tech_kb["name"],
         classification_level=2,
     )
-    state["overall_status"] = IngestStatus.REVIEW.value
-    state["current_step_index"] = 7
+    state["md_content"] = "# 审核资产代理测试"
+    state["resume_from_step"] = 7
     state["pending_reviews"] = [
         {
             "item_id": "img_rev_0",
@@ -2686,11 +2704,42 @@ async def test_13_review_asset_map_citation_table_and_inactive_events_ticket(loc
     state["review_asset_oss_map"] = {
         "img_rev_0": "rag_storage/images/test/img_rev_0.png",
     }
-    pipeline_manager.register_pipeline(doc_id_asset, state)
 
     app = _build_test_app()
     transport = httpx.ASGITransport(app=app)
     try:
+        async with AsyncSessionLocal() as db:
+            db.add(
+                Document(
+                    id=doc_uuid_asset,
+                    tenant_id=tenant_id,
+                    kb_id=uuid.UUID(tech_kb["id"]),
+                    classification_level=2,
+                    created_by=manifest["users"]["tech_manager"]["id"],
+                    title="asset_map_test.pdf",
+                    file_hash=f"ast_{doc_uuid_asset.hex}",
+                    raw_oss_url="https://oss.invalid/asset_map_test.pdf",
+                    department_id=tech_dept_id,
+                    department_path=tech_kb["owner_dept_path"],
+                    category="技术规范",
+                    tags=[],
+                    overall_status=IngestStatus.REVIEW.value,
+                    current_step_index=7,
+                    pipeline_steps=state["steps"],
+                    is_active=False,
+                )
+            )
+            await db.commit()
+
+        async for _ in get_ingest_graph().astream(
+            state,
+            config={"configurable": {"thread_id": doc_id_asset}},
+            stream_mode=["values"],
+        ):
+            pass
+        # 主动清空本进程内存态，验证纯靠 DB + PostgreSQL Checkpointer 跨重启恢复 /status 与切图代理
+        await pipeline_manager.remove_pipeline_async(doc_id_asset)
+
         def _fake_stream(target_url: str):
             assert target_url == "rag_storage/images/test/img_rev_0.png"
             return iter([TINY_PNG_BYTES]), len(TINY_PNG_BYTES), target_url
@@ -2727,8 +2776,11 @@ async def test_13_review_asset_map_citation_table_and_inactive_events_ticket(loc
             )
             assert r_preview_ticket.status_code == 200, r_preview_ticket.text
     finally:
-        pipeline_manager.remove_pipeline(doc_id_asset)
-        clear_authz_cache()
+        await delete_doc_checkpoint(doc_id_asset)
+        await pipeline_manager.remove_pipeline_async(doc_id_asset)
+        async with AsyncSessionLocal() as db:
+            await db.execute(delete(Document).where(Document.id == doc_uuid_asset))
+            await db.commit()
 
     # 13.3 CitationSource 透传 is_table / table_html 且不包含 raw_oss_url
     cit = CitationSource(
@@ -2897,7 +2949,6 @@ async def test_14_direct_scoped_rbac_and_governance_matrix():
             ])
             await db.commit()
 
-        clear_authz_cache(tenant_id=reg_tenant)
 
         async def _reg_tok(uid: uuid.UUID, pos: str = "STAFF", clr: int = 2) -> str:
             async with AsyncSessionLocal() as db:
@@ -2932,7 +2983,6 @@ async def test_14_direct_scoped_rbac_and_governance_matrix():
             row_qa = await db.get(UserRoleAssignment, ura_dual_qa_id)
             row_qa.status = "REVOKED"
             await db.commit()
-        clear_authz_cache(tenant_id=reg_tenant)
         dual_ctx_after = await get_current_user(authorization=f"Bearer {await _reg_tok(uid_dual_dev)}")
         async with AsyncSessionLocal() as db:
             await assert_kb_access(db, dual_ctx_after, kb_t, Permissions.DOC_DELETE.value, audit_denial=False)
@@ -2950,14 +3000,12 @@ async def test_14_direct_scoped_rbac_and_governance_matrix():
                 )
             )
             await db.commit()
-        clear_authz_cache(tenant_id=reg_tenant)
         with pytest.raises(HTTPException) as exc_moved:
             await get_current_user(authorization=f"Bearer {await _reg_tok(uid_dual_dev)}")
         assert exc_moved.value.status_code == 403
         async with AsyncSessionLocal() as db:
             db.add(UserDepartment(id=uuid.uuid4(), tenant_id=reg_tenant, user_id=uid_dual_dev, department_id=dept_tech_id, dept_path=p_tech, is_primary=True))
             await db.commit()
-        clear_authz_cache(tenant_id=reg_tenant)
 
         # 3. 严禁跨单元拼接 ACL
         g_hr_dept_del = uuid.uuid4()
@@ -2968,7 +3016,6 @@ async def test_14_direct_scoped_rbac_and_governance_matrix():
                 KbGrant(id=g_hr_role_del, tenant_id=reg_tenant, kb_id=kb_hr_id, subject_type="ROLE", subject_id="employee", action="doc:delete", effect="ALLOW"),
             ])
             await db.commit()
-        clear_authz_cache(tenant_id=reg_tenant)
         async with AsyncSessionLocal() as db:
             with pytest.raises(HTTPException) as exc_splice:
                 await assert_kb_access(db, multi_ctx, kb_h, Permissions.DOC_DELETE.value, audit_denial=False)
@@ -3023,7 +3070,6 @@ async def test_14_direct_scoped_rbac_and_governance_matrix():
             intern_pos = await db.get(Position, (reg_tenant, "INTERN_EXT"))
             intern_pos.default_clearance_level = 4
             await db.commit()
-        clear_authz_cache(tenant_id=reg_tenant)
         with pytest.raises(HTTPException) as exc_corrupt:
             await get_current_user(authorization=f"Bearer {await _reg_tok(uid_intern, pos='INTERN_EXT', clr=1)}")
         assert exc_corrupt.value.status_code == 403
@@ -3031,7 +3077,6 @@ async def test_14_direct_scoped_rbac_and_governance_matrix():
             intern_pos = await db.get(Position, (reg_tenant, "INTERN_EXT"))
             intern_pos.default_clearance_level = 1
             await db.commit()
-        clear_authz_cache(tenant_id=reg_tenant)
 
         # 6. 职责分离：STAFF/L2 + admin 无法读取 L3 文档
         ops_ctx = await get_current_user(authorization=f"Bearer {await _reg_tok(uid_ops_admin, pos='STAFF', clr=2)}")
@@ -3047,7 +3092,6 @@ async def test_14_direct_scoped_rbac_and_governance_matrix():
             u_int_row = await db.get(UserRoleAssignment, ura_intern_tech_id)
             u_int_row.expires_at = datetime.now(timezone.utc) - timedelta(seconds=5)
             await db.commit()
-        clear_authz_cache(tenant_id=reg_tenant)
         with pytest.raises(HTTPException) as exc_exp_unit:
             await get_current_user(authorization=f"Bearer {await _reg_tok(uid_intern, pos='INTERN_EXT', clr=1)}")
         assert exc_exp_unit.value.status_code == 403
@@ -3055,7 +3099,6 @@ async def test_14_direct_scoped_rbac_and_governance_matrix():
             u_int_row = await db.get(UserRoleAssignment, ura_intern_tech_id)
             u_int_row.expires_at = None
             await db.commit()
-        clear_authz_cache(tenant_id=reg_tenant)
 
         # 8. 治理 API 控制面闭环校验
         app = _build_test_app()
@@ -3178,7 +3221,6 @@ async def test_14_direct_scoped_rbac_and_governance_matrix():
                     await assert_kb_access(db, multi_ctx_tightened, kb_h, Permissions.KB_RETRIEVE.value, audit_denial=False)
                 assert exc_hr_tight.value.status_code == 403
     finally:
-        clear_authz_cache(tenant_id=reg_tenant)
         async with AsyncSessionLocal() as db:
             await db.execute(delete(AuditLog).where(AuditLog.tenant_id == reg_tenant))
             await db.execute(delete(KbGrant).where(KbGrant.tenant_id == reg_tenant))
@@ -3316,7 +3358,6 @@ async def test_15_security_boundaries_restricted_kb_and_acl_actions(local_rsa_jw
             ))
             await db.commit()
 
-        clear_authz_cache(tenant_id=t_id)
 
         async def _tok(uid: uuid.UUID, pos: str, clr: int) -> str:
             async with AsyncSessionLocal() as db:
@@ -3384,7 +3425,6 @@ async def test_15_security_boundaries_restricted_kb_and_acl_actions(local_rsa_jw
             async with AsyncSessionLocal() as db:
                 db.add(KbGrant(id=g_deny_l2_mgr, tenant_id=t_id, kb_id=kb_l2_dept, subject_type="USER", subject_id=str(u_l2_admin), action="kb:manage", effect="DENY"))
                 await db.commit()
-            clear_authz_cache(tenant_id=t_id)
             assert (
                 await client.patch(
                     f"/api/v1/admin/knowledge-bases/{kb_l2_dept}",
@@ -3461,7 +3501,6 @@ async def test_15_security_boundaries_restricted_kb_and_acl_actions(local_rsa_jw
                     include_sub_depts=False, action="kb:retrieve", effect="ALLOW", expires_at=exp_at,
                 ))
                 await db.commit()
-            clear_authz_cache(tenant_id=t_id)
 
             async with AsyncSessionLocal() as db:
                 sse_ctx = await load_effective_authz_context(
@@ -3492,7 +3531,6 @@ async def test_15_security_boundaries_restricted_kb_and_acl_actions(local_rsa_jw
             async with AsyncSessionLocal() as db:
                 db.add(KbGrant(id=uuid.uuid4(), tenant_id=t_id, kb_id=kb_restricted_act, subject_type="USER", subject_id=str(u_exec_admin), action="kb:manage", effect="ALLOW"))
                 await db.commit()
-            clear_authz_cache(tenant_id=t_id)
 
             five_actions = ("kb:retrieve", "doc:upload", "doc:review", "doc:delete", "kb:manage")
             for act in five_actions:
@@ -3542,7 +3580,6 @@ async def test_15_security_boundaries_restricted_kb_and_acl_actions(local_rsa_jw
                 )
             ).status_code == 200
     finally:
-        clear_authz_cache(tenant_id=t_id)
         async with AsyncSessionLocal() as db:
             await db.execute(delete(AuditLog).where(AuditLog.tenant_id == t_id))
             await db.execute(delete(KbGrant).where(KbGrant.tenant_id == t_id))
@@ -3556,3 +3593,3387 @@ async def test_15_security_boundaries_restricted_kb_and_acl_actions(local_rsa_jw
             await db.execute(delete(Department).where(Department.tenant_id == t_id))
             await db.execute(delete(TenantPolicyEpoch).where(TenantPolicyEpoch.tenant_id == t_id))
             await db.commit()
+
+
+# ==============================================================================
+# 阶段 1 专项真实集成回归测试（不依赖 manifest/OSS，直连本地 PG + Redis，独立临时租户全量清理）
+# ==============================================================================
+
+from contextlib import asynccontextmanager as _asynccontextmanager
+
+
+@_asynccontextmanager
+async def _stage1_ephemeral_env():
+    """创建独立临时租户、部门、L2 开发者账号与知识库，退出时 100% 清理 PG/Redis/缓存"""
+    t_id = f"s1_reg_{uuid.uuid4().hex[:8]}"
+    dept_id = uuid.uuid4()
+    kb_id = uuid.uuid4()
+    user_id = uuid.uuid4()
+    dept_path = f"/{t_id}/技术部"
+
+    async with AsyncSessionLocal() as db:
+        db.add(TenantPolicyEpoch(tenant_id=t_id, policy_epoch=1))
+        db.add(Department(id=dept_id, tenant_id=t_id, name="技术部", path=dept_path, sort_order=1, status="ACTIVE"))
+        db.add(
+            Position(
+                tenant_id=t_id,
+                position_code="STAFF",
+                position_name="普通员工",
+                rank_order=20,
+                default_clearance_level=2,
+                min_clearance=1,
+                max_clearance=2,
+                is_locked=False,
+            )
+        )
+        db.add(
+            Role(
+                tenant_id=t_id,
+                role_code="developer",
+                role_name="研发工程师",
+                max_scope="DEPARTMENT",
+                permissions=["kb:retrieve", "doc:upload", "doc:review", "doc:delete"],
+            )
+        )
+        await db.flush()
+        db.add(
+            SysUser(
+                id=user_id,
+                tenant_id=t_id,
+                external_id=f"s1-dev-{user_id.hex[:8]}",
+                id_source="oidc:stage1",
+                real_name="阶段1回归研发",
+                position_code="STAFF",
+                is_active=True,
+                authz_version=1,
+            )
+        )
+        await db.flush()
+        db.add(
+            UserDepartment(
+                id=uuid.uuid4(),
+                tenant_id=t_id,
+                user_id=user_id,
+                department_id=dept_id,
+                dept_path=dept_path,
+                is_primary=True,
+            )
+        )
+        db.add(
+            UserRoleAssignment(
+                id=uuid.uuid4(),
+                tenant_id=t_id,
+                user_id=user_id,
+                role_code="developer",
+                scope="DEPARTMENT",
+                department_id=dept_id,
+                source="ADMIN",
+                status="ACTIVE",
+            )
+        )
+        db.add(
+            KnowledgeBase(
+                id=kb_id,
+                tenant_id=t_id,
+                name=f"阶段1回归库_{t_id}",
+                owner_department_id=dept_id,
+                owner_dept_path=dept_path,
+                visibility="DEPARTMENT",
+                min_classification_level=1,
+                default_doc_level=2,
+                max_doc_level=4,
+                status="ACTIVE",
+            )
+        )
+        await db.commit()
+
+    token = make_rs256_test_token(
+        user_id=str(user_id),
+        tenant_id=t_id,
+        username="阶段1回归研发",
+        dept_path=dept_path,
+        dept_paths=[dept_path],
+        position_code="STAFF",
+        clearance_level=2,
+        authz_ver=1,
+        policy_epoch=1,
+    )
+    env = {
+        "tenant_id": t_id,
+        "dept_id": dept_id,
+        "dept_path": dept_path,
+        "kb_id": kb_id,
+        "kb_name": f"阶段1回归库_{t_id}",
+        "user_id": user_id,
+        "token": token,
+    }
+    try:
+        yield env
+    finally:
+        import shutil
+        from rag_kb.db.models import DocumentReviewItem
+        from rag_search.bm25_index import close_bm25_indices, get_tenant_index_dir
+
+        try:
+            async with AsyncSessionLocal() as db:
+                doc_subq = select(Document.id).where(Document.tenant_id == t_id)
+                await db.execute(delete(DocumentReviewItem).where(DocumentReviewItem.document_id.in_(doc_subq)))
+                await db.execute(delete(DocumentChunk).where(DocumentChunk.document_id.in_(doc_subq)))
+                await db.execute(delete(AuditLog).where(AuditLog.tenant_id == t_id))
+                await db.execute(delete(KbGrant).where(KbGrant.tenant_id == t_id))
+                await db.execute(delete(Document).where(Document.tenant_id == t_id))
+                await db.execute(delete(KnowledgeBase).where(KnowledgeBase.id == kb_id))
+                await db.execute(delete(UserRoleAssignment).where(UserRoleAssignment.tenant_id == t_id))
+                await db.execute(delete(UserDepartment).where(UserDepartment.tenant_id == t_id))
+                await db.execute(delete(SysUser).where(SysUser.tenant_id == t_id))
+                await db.execute(delete(Role).where(Role.tenant_id == t_id))
+                await db.execute(delete(Position).where(Position.tenant_id == t_id))
+                await db.execute(delete(Department).where(Department.tenant_id == t_id))
+                await db.execute(delete(TenantPolicyEpoch).where(TenantPolicyEpoch.tenant_id == t_id))
+                await db.commit()
+        finally:
+            close_bm25_indices(t_id)
+            shutil.rmtree(get_tenant_index_dir(t_id), ignore_errors=True)
+
+
+def _make_unit_vec(v0: float = 1.0, v1: float = 0.0) -> List[float]:
+    return [v0, v1] + [0.0] * 1022
+
+
+@pytest.mark.asyncio
+async def test_16_stage1_dual_worker_stale_cache_override_and_deleted_list():
+    """
+    阶段 1 回归 ①：双进程陈旧本地缓存强制对齐/覆盖与跨进程删后列表零僵尸残留：
+    1. Worker A 残留 queued（空 pending_reviews/review_asset_oss_map/dedup_res），Worker B 已推进 PG+Checkpointer 至
+       pending_review，打到 Worker A 时 /status 返回真实 pending_review+待审项，/review-items/.../asset 成功拉流；
+    2. 丢失或失效 Checkpoint 时即使本地有旧缓存，POST /review 也稳定 400 拒绝；
+    3. Worker B 推进至 duplicate_warning 及 running step 5 时，Worker A 缓存被强制覆盖同步；
+    4. Worker B 从 PG 物理删除文档后，Worker A GET /documents 列表绝无残留幽灵项。
+    """
+    from unittest.mock import AsyncMock
+    from rag_kb.api.sse import pipeline_manager
+    from rag_kb.core.constants import IngestStatus
+    from rag_kb.graph.build import delete_doc_checkpoint, get_ingest_graph, init_postgres_checkpointer
+    from rag_kb.graph.state import get_default_state
+    from rag_kb.services.pipeline.chunker import RawChunkData
+
+    await init_postgres_checkpointer()
+    doc_rev_id = uuid.uuid4()
+    doc_orig_id = uuid.uuid4()
+    doc_dup_id = uuid.uuid4()
+    doc_ghost_id = uuid.uuid4()
+    tracked_ids = [str(doc_rev_id), str(doc_orig_id), str(doc_dup_id), str(doc_ghost_id)]
+
+    async with _stage1_ephemeral_env() as env:
+        t_id, dept_id, dept_path = env["tenant_id"], env["dept_id"], env["dept_path"]
+        kb_id, kb_name, uid, tok = env["kb_id"], env["kb_name"], env["user_id"], env["token"]
+        headers = {"Authorization": f"Bearer {tok}"}
+        unit_vec = _make_unit_vec(1.0, 0.0)
+
+        app = _build_test_app()
+        transport = httpx.ASGITransport(app=app)
+        try:
+            rev_state = get_default_state(
+                doc_id=str(doc_rev_id),
+                file_name="dual_worker_rev.pdf",
+                department=dept_path,
+                tenant_id=t_id,
+                kb_id=str(kb_id),
+                kb_name=kb_name,
+                classification_level=2,
+                created_by=str(uid),
+                uploader_clearance=2,
+            )
+            rev_state["md_content"] = "# 双进程审核挂起测试"
+            rev_state["resume_from_step"] = 7
+            rev_state["pending_reviews"] = [
+                {
+                    "item_id": "img_dual_0",
+                    "doc_id": str(doc_rev_id),
+                    "type": "image",
+                    "title": "跨进程切图",
+                    "page_idx": 0,
+                    "display_page": 1,
+                    "asset_url": f"/api/v1/documents/{doc_rev_id}/review-items/img_dual_0/asset",
+                    "vlm_description": "VLM初版描述",
+                    "user_description": "VLM初版描述",
+                    "status": "pending",
+                }
+            ]
+            rev_state["review_asset_oss_map"] = {"img_dual_0": "rag_storage/images/dual/img_dual_0.png"}
+
+            dup_state = get_default_state(
+                doc_id=str(doc_dup_id),
+                file_name="dual_worker_dup.md",
+                department=dept_path,
+                tenant_id=t_id,
+                kb_id=str(kb_id),
+                kb_name=kb_name,
+                classification_level=2,
+                created_by=str(uid),
+                uploader_clearance=2,
+            )
+            dup_state["resume_from_step"] = 11
+            dup_state["raw_oss_url"] = "https://oss.invalid/dual_dup.md"
+            dup_state["file_hash"] = f"hdup_{doc_dup_id.hex}"
+            dup_state["enhanced_md_content"] = "# 重复标题测试"
+            dup_state["raw_chunks"] = [
+                RawChunkData(chunk_index=0, chunk_label="正文1", content="双进程防重测试切片", page_idx=0)
+            ]
+            dup_state["dense_embeddings"] = [unit_vec]
+            dup_state["sparse_vectors"] = [{"测试": 1.0}]
+            dup_state["tsv_strings"] = ["双进程 防重 测试"]
+
+            async with AsyncSessionLocal() as db:
+                db.add_all([
+                    Document(
+                        id=doc_rev_id, tenant_id=t_id, kb_id=kb_id, classification_level=2, created_by=str(uid),
+                        title="dual_worker_rev.pdf", file_hash=f"hrev_{doc_rev_id.hex}",
+                        raw_oss_url="https://oss.invalid/dual_rev.pdf", department_id=dept_id,
+                        department_path=dept_path, category="技术规范", tags=[],
+                        overall_status=IngestStatus.REVIEW.value, current_step_index=7,
+                        pipeline_steps=rev_state["steps"], is_active=False,
+                    ),
+                    Document(
+                        id=doc_orig_id, tenant_id=t_id, kb_id=kb_id, classification_level=2, created_by=str(uid),
+                        title="existing_dup_target.md", file_hash=f"horig_{doc_orig_id.hex}",
+                        raw_oss_url="https://oss.invalid/orig.md", department_id=dept_id,
+                        department_path=dept_path, category="技术规范", tags=[],
+                        title_embedding=unit_vec, overall_status="active", current_step_index=11,
+                        version=1, is_active=True,
+                    ),
+                    Document(
+                        id=doc_dup_id, tenant_id=t_id, kb_id=kb_id, classification_level=2, created_by=str(uid),
+                        title="dual_worker_dup.md", file_hash=f"hdup_{doc_dup_id.hex}",
+                        raw_oss_url="https://oss.invalid/dual_dup.md", department_id=dept_id,
+                        department_path=dept_path, category="技术规范", tags=[],
+                        overall_status=IngestStatus.DUPLICATE_WARNING.value, current_step_index=11,
+                        pipeline_steps=dup_state["steps"], is_active=False,
+                    ),
+                    Document(
+                        id=doc_ghost_id, tenant_id=t_id, kb_id=kb_id, classification_level=2, created_by=str(uid),
+                        title="ghost_deleted_on_b.md", file_hash=f"hghost_{doc_ghost_id.hex}",
+                        raw_oss_url="https://oss.invalid/ghost.md", department_id=dept_id,
+                        department_path=dept_path, category="技术规范", tags=[],
+                        overall_status=IngestStatus.QUEUED.value, current_step_index=1, is_active=False,
+                    ),
+                ])
+                await db.commit()
+
+            # Worker B 推进 Checkpointer 至 pending_review (Step 7) 与 duplicate_warning (Step 11)
+            async for _ in get_ingest_graph().astream(
+                rev_state, config={"configurable": {"thread_id": str(doc_rev_id)}}, stream_mode=["values"]
+            ):
+                pass
+            with patch("rag_kb.services.pipeline.dedup_service.embedding_service.embed_title", new=AsyncMock(return_value=unit_vec)):
+                async for _ in get_ingest_graph().astream(
+                    dup_state, config={"configurable": {"thread_id": str(doc_dup_id)}}, stream_mode=["values"]
+                ):
+                    pass
+
+            def _stale_queued(did: str, fname: str) -> Dict[str, Any]:
+                st = get_default_state(
+                    doc_id=did, file_name=fname, department=dept_path,
+                    tenant_id=t_id, kb_id=str(kb_id), kb_name=kb_name, classification_level=2,
+                )
+                st["overall_status"] = IngestStatus.QUEUED.value
+                st["current_step_index"] = 1
+                st["pending_reviews"] = []
+                st["review_asset_oss_map"] = {}
+                st["dedup_res"] = {}
+                return st
+
+            async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
+                # 16.1 Worker A 持有陈旧 queued 缓存，/status 与 /review-items/.../asset 必须强读 Checkpointer 覆盖
+                pipeline_manager.register_pipeline(str(doc_rev_id), _stale_queued(str(doc_rev_id), "dual_worker_rev.pdf"))
+                r_rev_status = await client.get(f"/api/v1/documents/{doc_rev_id}/status", headers=headers)
+                assert r_rev_status.status_code == 200, r_rev_status.text
+                body_rev = r_rev_status.json()
+                assert body_rev["overall_status"] == IngestStatus.REVIEW.value
+                assert body_rev["current_step_index"] == 7
+                assert body_rev["requires_review"] is True
+                assert len(body_rev["pending_reviews"]) == 1
+                assert body_rev["pending_reviews"][0]["item_id"] == "img_dual_0"
+
+                # 再次污染 Worker A 为空 review_asset_oss_map，验证切图代理穿透恢复
+                pipeline_manager.register_pipeline(str(doc_rev_id), _stale_queued(str(doc_rev_id), "dual_worker_rev.pdf"))
+
+                def _fake_oss_stream(target_url: str):
+                    assert target_url == "rag_storage/images/dual/img_dual_0.png"
+                    return iter([TINY_PNG_BYTES]), len(TINY_PNG_BYTES), target_url
+
+                with patch("rag_kb.api.routes.oss_service.get_object_stream", side_effect=_fake_oss_stream):
+                    r_asset = await client.get(
+                        f"/api/v1/documents/{doc_rev_id}/review-items/img_dual_0/asset",
+                        headers=headers,
+                    )
+                assert r_asset.status_code == 200, r_asset.text
+                assert r_asset.content == TINY_PNG_BYTES
+
+                # Checkpoint 中存在无关/错误/缺字段 interrupt 时，is_valid_review_checkpoint 返 False 且 POST /review 返 400
+                from types import SimpleNamespace
+                from rag_kb.api.sse import is_valid_review_checkpoint
+
+                invalid_intr_payloads = [
+                    {"event": "other_interrupt", "doc_id": str(doc_rev_id), "pending_reviews": rev_state["pending_reviews"]},
+                    {"event": "review_required", "pending_reviews": rev_state["pending_reviews"]},
+                    {"event": "review_required", "doc_id": "", "pending_reviews": rev_state["pending_reviews"]},
+                    {"event": "review_required", "doc_id": str(uuid.uuid4()), "pending_reviews": rev_state["pending_reviews"]},
+                    {"event": "review_required", "doc_id": str(doc_rev_id)},
+                    {"event": "review_required", "doc_id": str(doc_rev_id), "pending_reviews": []},
+                ]
+                for bad_payload in invalid_intr_payloads:
+                    bad_intr_snapshot = SimpleNamespace(
+                        values={"doc_id": str(doc_rev_id), "pending_reviews": rev_state["pending_reviews"]},
+                        tasks=[SimpleNamespace(interrupts=[SimpleNamespace(value=bad_payload)])],
+                    )
+                    assert is_valid_review_checkpoint(bad_intr_snapshot, str(doc_rev_id)) is False, (
+                        f"非法 interrupt 载荷必须被拒绝: {bad_payload}"
+                    )
+                    fake_graph = SimpleNamespace(aget_state=AsyncMock(return_value=bad_intr_snapshot))
+                    with patch("rag_kb.graph.build.get_ingest_graph", return_value=fake_graph):
+                        r_bad_intr = await client.post(
+                            f"/api/v1/documents/{doc_rev_id}/review",
+                            json={
+                                "doc_id": str(doc_rev_id),
+                                "items": [{"item_id": "img_dual_0", "user_description": "错误中断提交", "approved": True}],
+                            },
+                            headers=headers,
+                        )
+                    assert r_bad_intr.status_code == 400, f"payload={bad_payload}, resp={r_bad_intr.status_code}:{r_bad_intr.text}"
+
+                # Checkpoint 被删后即使本地还有残留缓存，POST /review 必须稳定拒绝 400
+                pipeline_manager.register_pipeline(str(doc_rev_id), _stale_queued(str(doc_rev_id), "dual_worker_rev.pdf"))
+                await delete_doc_checkpoint(str(doc_rev_id))
+                r_rev_invalid = await client.post(
+                    f"/api/v1/documents/{doc_rev_id}/review",
+                    json={
+                        "doc_id": str(doc_rev_id),
+                        "items": [{"item_id": "img_dual_0", "user_description": "非法提交", "approved": True}],
+                    },
+                    headers=headers,
+                )
+                assert r_rev_invalid.status_code == 400, r_rev_invalid.text
+                assert pipeline_manager.get_state(str(doc_rev_id)) is None
+
+                # 16.2 duplicate_warning 跨进程旧缓存覆盖 + 非挂起 running step 5 强制对齐 PG
+                pipeline_manager.register_pipeline(str(doc_dup_id), _stale_queued(str(doc_dup_id), "dual_worker_dup.md"))
+                r_dup_status = await client.get(f"/api/v1/documents/{doc_dup_id}/status", headers=headers)
+                assert r_dup_status.status_code == 200, r_dup_status.text
+                body_dup = r_dup_status.json()
+                assert body_dup["overall_status"] == IngestStatus.DUPLICATE_WARNING.value
+                assert body_dup["is_duplicate_warning"] is True
+                assert body_dup["matched_doc_id"] == str(doc_orig_id)
+
+                running_steps = [dict(s) for s in dup_state["steps"]]
+                for idx in range(4):
+                    running_steps[idx]["status"] = "completed"
+                running_steps[4]["status"] = "running"
+                async with AsyncSessionLocal() as db:
+                    d_dup = await db.get(Document, doc_dup_id)
+                    d_dup.overall_status = "running"
+                    d_dup.current_step_index = 5
+                    d_dup.pipeline_steps = running_steps
+                    await db.commit()
+
+                pipeline_manager.register_pipeline(str(doc_dup_id), _stale_queued(str(doc_dup_id), "dual_worker_dup.md"))
+                r_run_status = await client.get(f"/api/v1/documents/{doc_dup_id}/status", headers=headers)
+                assert r_run_status.status_code == 200, r_run_status.text
+                body_run = r_run_status.json()
+                assert body_run["overall_status"] == "running"
+                assert body_run["current_step_index"] == 5
+                assert body_run["steps"][4]["status"] == "running"
+
+                # 16.3 跨进程删除文档后，持有本地旧缓存的 Worker A GET /documents 列表绝不出现幽灵文档
+                pipeline_manager.register_pipeline(str(doc_ghost_id), _stale_queued(str(doc_ghost_id), "ghost_deleted_on_b.md"))
+                async with AsyncSessionLocal() as db:
+                    await db.execute(delete(Document).where(Document.id == doc_ghost_id))
+                    await db.commit()
+
+                r_list = await client.get("/api/v1/documents", headers=headers)
+                assert r_list.status_code == 200, r_list.text
+                listed_ids = {item["doc_id"] for item in r_list.json()}
+                assert str(doc_ghost_id) not in listed_ids, "已删文档绝不可通过本地内存缓存回填到文档列表"
+                assert str(doc_orig_id) in listed_ids
+        finally:
+            for did in tracked_ids:
+                await delete_doc_checkpoint(did)
+                await pipeline_manager.remove_pipeline_async(did)
+
+
+@pytest.mark.asyncio
+async def test_17_stage1_pel_delivery_after_suspend_commit_before_xack():
+    """
+    阶段 1 回归 ②：挂起状态提交后、XACK 前崩溃导致的旧 PEL 重投递保护：
+    向真实 Redis Stream 投递并由崩溃 worker 消费但不 XACK（停留在 PEL），对应 PG 文档分别为
+    pending_review 与携带 _pending_resume 的 running；触发 _recover_pending_entries(min_idle_ms=0)
+    认领旧消息后，验证绝不把 pending_review 改回 running 或重跑流水线，且旧 PEL 被安全 XACK 清空。
+    """
+    from rag_kb.api.sse import pipeline_manager
+    from rag_kb.core.constants import IngestStatus
+    from rag_kb.graph.state import get_default_state
+    from rag_kb.services.pipeline.ingest_queue import RedisIngestQueueService, extract_pending_resume_decision
+
+    redis_cli = get_redis_client()
+    q = RedisIngestQueueService()
+    q.stream_key = f"rag:test:s1:stream:{uuid.uuid4().hex[:8]}"
+    q.group_name = f"rag:test:s1:grp:{uuid.uuid4().hex[:8]}"
+    q.consumer_name = f"test-worker-b-{uuid.uuid4().hex[:6]}"
+
+    doc_rev_id = uuid.uuid4()
+    doc_resume_id = uuid.uuid4()
+
+    async with _stage1_ephemeral_env() as env:
+        t_id, dept_id, dept_path = env["tenant_id"], env["dept_id"], env["dept_path"]
+        kb_id, uid = env["kb_id"], env["user_id"]
+        try:
+            rev_steps = get_default_state(doc_id=str(doc_rev_id), file_name="pel_rev.md")["steps"]
+            resume_steps = get_default_state(doc_id=str(doc_resume_id), file_name="pel_resume.md")["steps"]
+            resume_steps[0]["_pending_resume"] = {
+                "decision_id": str(uuid.uuid4()),
+                "kind": "review",
+                "resume_payload": [{"item_id": "tbl_1", "user_description": "已审核", "approved": True}],
+                "user_id": str(uid),
+                "request_id": "req-pel-test",
+            }
+
+            async with AsyncSessionLocal() as db:
+                db.add_all([
+                    Document(
+                        id=doc_rev_id, tenant_id=t_id, kb_id=kb_id, classification_level=2, created_by=str(uid),
+                        title="pel_rev.md", file_hash=f"hpel1_{doc_rev_id.hex}",
+                        raw_oss_url="https://oss.invalid/pel_rev.md", department_id=dept_id,
+                        department_path=dept_path, category="技术规范", tags=[],
+                        overall_status=IngestStatus.REVIEW.value, current_step_index=7,
+                        pipeline_steps=rev_steps, is_active=False,
+                    ),
+                    Document(
+                        id=doc_resume_id, tenant_id=t_id, kb_id=kb_id, classification_level=2, created_by=str(uid),
+                        title="pel_resume.md", file_hash=f"hpel2_{doc_resume_id.hex}",
+                        raw_oss_url="https://oss.invalid/pel_resume.md", department_id=dept_id,
+                        department_path=dept_path, category="技术规范", tags=[],
+                        overall_status="running", current_step_index=8,
+                        pipeline_steps=resume_steps, is_active=False,
+                    ),
+                ])
+                await db.commit()
+
+            for did, fname in ((doc_rev_id, "pel_rev.md"), (doc_resume_id, "pel_resume.md")):
+                await q.enqueue_ingest_task(
+                    doc_id=str(did), file_name=fname, raw_oss_url=f"https://oss.invalid/{fname}",
+                    file_hash=f"fh_{did.hex}", department=dept_path, category="技术规范", tags=[],
+                    user_id=str(uid), tenant_id=t_id, kb_id=str(kb_id), classification_level=2, uploader_clearance=2,
+                )
+
+            # 模拟崩溃的 Worker A 读取了两条消息但尚未 XACK，消息滞留在 PEL
+            delivered = await redis_cli.xreadgroup(
+                groupname=q.group_name,
+                consumername="crashed-worker-a",
+                streams={q.stream_key: ">"},
+                count=10,
+            )
+            assert delivered and len(delivered[0][1]) == 2
+            pel_before = await redis_cli.xpending_range(q.stream_key, q.group_name, min="-", max="+", count=10)
+            assert len(pel_before) == 2
+
+            graph_calls: List[str] = []
+
+            async def _forbid_stream_graph(doc_id: str, *args, **kwargs):
+                graph_calls.append(doc_id)
+                raise AssertionError(f"旧 PEL 绝不允许重跑已挂起或恢复中的文档: {doc_id}")
+
+            with patch.object(q, "_stream_graph_and_merge", side_effect=_forbid_stream_graph):
+                recovered = await q._recover_pending_entries(min_idle_ms=0)
+                assert recovered == 2
+                if q._active_tasks:
+                    await asyncio.gather(*list(q._active_tasks))
+
+            assert graph_calls == [], f"不应触发任何流水线重跑: {graph_calls}"
+            pel_after = await redis_cli.xpending_range(q.stream_key, q.group_name, min="-", max="+", count=10)
+            assert pel_after == [], f"旧 PEL 应被安全 XACK 清空，实际残留: {pel_after}"
+
+            async with AsyncSessionLocal() as db:
+                d_rev_after = await db.get(Document, doc_rev_id, populate_existing=True)
+                d_res_after = await db.get(Document, doc_resume_id, populate_existing=True)
+                assert d_rev_after.overall_status == IngestStatus.REVIEW.value
+                assert d_rev_after.current_step_index == 7
+                assert d_res_after.overall_status == "running"
+                assert d_res_after.current_step_index == 8
+                assert extract_pending_resume_decision(d_res_after.pipeline_steps) is not None
+        finally:
+            await redis_cli.delete(q.stream_key, q._lease_key(str(doc_rev_id)), q._lease_key(str(doc_resume_id)))
+            await pipeline_manager.remove_pipeline_async(str(doc_rev_id))
+            await pipeline_manager.remove_pipeline_async(str(doc_resume_id))
+
+
+@pytest.mark.asyncio
+async def test_18_stage1_review_resume_crash_replay_no_step1_no_double_command():
+    """
+    阶段 1 回归 ③：审核恢复中途崩溃重放（不重跑第 1 步、不重复发已消费 Command）：
+    1. 真实触发第 7 步 interrupt -> POST /review 写入 _pending_resume（拦截首次后台协程模拟进程立即崩溃）；
+    2. 调用 _recover_db_orphan_queued_docs() 首次重放：以 Command(resume=...) 消费第 7 步、完成第 8 步，
+       在第 9 步通过 CancelledError 模拟 Worker 崩溃（DB 维持 running + _pending_resume，Checkpoint 停在第 9 步前）；
+    3. 再次调用 _recover_db_orphan_queued_docs() 二次重放：验证走 astream(None) 断点续跑而非重复发
+       Command(resume=...)，绝不重跑第 1 步或第 7 步，最终完整落库 active 与修正后审核描述。
+    """
+    import shutil
+    from unittest.mock import AsyncMock
+    from langgraph.types import Command
+    from rag_kb.api.sse import pipeline_manager
+    from rag_kb.core.constants import IngestStatus
+    from rag_kb.db.models import DocumentReviewItem
+    from rag_kb.graph.build import delete_doc_checkpoint, get_ingest_graph, init_postgres_checkpointer
+    from rag_kb.graph.state import get_default_state
+    from rag_kb.nodes.ingest import ingest_node
+    from rag_kb.nodes.review import review_node
+    from rag_kb.nodes.splitter import splitter_node
+    from rag_kb.services.pipeline.ingest_queue import RedisIngestQueueService, extract_pending_resume_decision
+
+    await init_postgres_checkpointer()
+    redis_cli = get_redis_client()
+    q = RedisIngestQueueService()
+    q.stream_key = f"rag:test:s1:revstream:{uuid.uuid4().hex[:8]}"
+    q.group_name = f"rag:test:s1:revgrp:{uuid.uuid4().hex[:8]}"
+    q.consumer_name = f"test-rev-worker-{uuid.uuid4().hex[:6]}"
+
+    doc_id = uuid.uuid4()
+    doc_id_str = str(doc_id)
+    unit_vec = _make_unit_vec(0.6, 0.8)
+    captured_coros: List[Any] = []
+
+    async with _stage1_ephemeral_env() as env:
+        t_id, dept_id, dept_path = env["tenant_id"], env["dept_id"], env["dept_path"]
+        kb_id, kb_name, uid, tok = env["kb_id"], env["kb_name"], env["user_id"], env["token"]
+        headers = {"Authorization": f"Bearer {tok}"}
+
+        app = _build_test_app()
+        transport = httpx.ASGITransport(app=app)
+        try:
+            init_state = get_default_state(
+                doc_id=doc_id_str,
+                file_name="review_crash_replay.md",
+                department=dept_path,
+                tenant_id=t_id,
+                kb_id=str(kb_id),
+                kb_name=kb_name,
+                classification_level=2,
+                created_by=str(uid),
+                uploader_clearance=2,
+            )
+            for idx in range(6):
+                init_state["steps"][idx]["status"] = "completed"
+            init_state["raw_oss_url"] = "https://oss.invalid/review_crash_replay.md"
+            init_state["file_hash"] = f"hcr_{doc_id.hex}"
+            init_state["md_content"] = "# 崩溃重放文档\n\n这是审核恢复崩溃后断点续跑的测试正文内容。"
+            init_state["resume_from_step"] = 7
+            init_state["pending_reviews"] = [
+                {
+                    "item_id": "tbl_crash_0",
+                    "doc_id": doc_id_str,
+                    "type": "table",
+                    "title": "崩溃恢复表",
+                    "page_idx": 0,
+                    "display_page": 1,
+                    "asset_url": "",
+                    "vlm_description": "初版摘要",
+                    "user_description": "初版摘要",
+                    "status": "pending",
+                }
+            ]
+
+            async with AsyncSessionLocal() as db:
+                db.add(
+                    Document(
+                        id=doc_id, tenant_id=t_id, kb_id=kb_id, classification_level=2, created_by=str(uid),
+                        title="review_crash_replay.md", file_hash=f"hcr_{doc_id.hex}",
+                        raw_oss_url="https://oss.invalid/review_crash_replay.md", department_id=dept_id,
+                        department_path=dept_path, category="技术规范", tags=[],
+                        overall_status=IngestStatus.REVIEW.value, current_step_index=7,
+                        pipeline_steps=init_state["steps"], is_active=False,
+                    )
+                )
+                await db.commit()
+
+            # 18.1 真实触发 Step 7 interrupt 挂起并落盘 Checkpointer
+            real_graph = get_ingest_graph()
+            async for _ in real_graph.astream(
+                init_state, config={"configurable": {"thread_id": doc_id_str}}, stream_mode=["values"]
+            ):
+                pass
+            pipeline_manager.remove_pipeline(doc_id_str)
+
+            # 18.2 POST /review 持久化 _pending_resume 并拦截首次后台协程（模拟提交后进程立即崩溃）
+            with patch("rag_kb.api.routes.ingest_queue_service.schedule_background_resume", side_effect=captured_coros.append):
+                async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
+                    r_rev = await client.post(
+                        f"/api/v1/documents/{doc_id_str}/review",
+                        json={
+                            "doc_id": doc_id_str,
+                            "items": [
+                                {
+                                    "item_id": "tbl_crash_0",
+                                    "user_description": "人工修正后终稿摘要",
+                                    "remark": "二审确认",
+                                    "approved": True,
+                                }
+                            ],
+                        },
+                        headers=headers,
+                    )
+            assert r_rev.status_code == 200, r_rev.text
+            assert len(captured_coros) == 1
+            captured_coros.pop().close()
+            pipeline_manager.remove_pipeline(doc_id_str)
+
+            async with AsyncSessionLocal() as db:
+                d_mid = await db.get(Document, doc_id, populate_existing=True)
+                assert d_mid.overall_status == "running"
+                pending_dec = extract_pending_resume_decision(d_mid.pipeline_steps)
+                assert pending_dec is not None and pending_dec["kind"] == "review" and pending_dec.get("decision_id")
+
+            recorded_inputs: List[Any] = []
+            step1_calls = 0
+            review_calls = 0
+            crashed_in_step9 = False
+            orig_review_process = review_node.process
+            orig_splitter_process = splitter_node.process
+
+            class _GraphSpy:
+                def aget_state(self, config):
+                    return real_graph.aget_state(config)
+
+                async def astream(self, graph_input, *args, **kwargs):
+                    nonlocal crashed_in_step9
+                    recorded_inputs.append(graph_input)
+                    gen = real_graph.astream(graph_input, *args, **kwargs)
+                    try:
+                        async for item in gen:
+                            yield item
+                            if (
+                                not crashed_in_step9
+                                and isinstance(item, tuple)
+                                and len(item) == 2
+                                and item[0] == "custom"
+                                and isinstance(item[1], dict)
+                                and item[1].get("event") == "step_progress"
+                                and item[1].get("step") == 9
+                                and item[1].get("status") == "running"
+                            ):
+                                crashed_in_step9 = True
+                                raise asyncio.CancelledError("simulated worker crash during step 9 splitter")
+                    finally:
+                        await gen.aclose()
+
+            async def _spy_ingest_process(*args, **kwargs):
+                nonlocal step1_calls
+                step1_calls += 1
+                raise AssertionError("审核恢复重放绝不允许回退重跑第 1 步 IngestNode")
+
+            async def _spy_review_process(state, config=None, writer=None):
+                nonlocal review_calls
+                review_calls += 1
+                return await orig_review_process(state, config=config, writer=writer)
+
+            async def _park_once_splitter(state, config=None, writer=None):
+                if not crashed_in_step9:
+                    await asyncio.Future()
+                return await orig_splitter_process(state, config=config, writer=writer)
+
+            async def _fake_embed_texts(texts, batch_size=16):
+                return [unit_vec for _ in texts]
+
+            spawned_tasks: List[asyncio.Task] = []
+            orig_schedule = q.schedule_background_resume
+
+            def _track_schedule(coro):
+                t = orig_schedule(coro)
+                spawned_tasks.append(t)
+                return t
+
+            with (
+                patch("rag_kb.services.pipeline.ingest_queue.get_ingest_graph", return_value=_GraphSpy()),
+                patch.object(ingest_node, "process", side_effect=_spy_ingest_process),
+                patch.object(review_node, "process", side_effect=_spy_review_process),
+                patch.object(splitter_node, "process", side_effect=_park_once_splitter),
+                patch("rag_kb.nodes.table_apply.oss_service.upload_file", return_value="https://oss.invalid/full.enhanced.md"),
+                patch("rag_kb.services.mcp.server.embedding_service.embed_texts", side_effect=_fake_embed_texts),
+                patch("rag_kb.services.pipeline.dedup_service.embedding_service.embed_title", new=AsyncMock(return_value=unit_vec)),
+                patch.object(q, "schedule_background_resume", side_effect=_track_schedule),
+            ):
+                # 18.3 首次崩溃重放：以 Command(resume=...) 消费第 7 步 -> 完成第 8 步 -> 第 9 步中途崩溃
+                replayed_1 = await q._recover_db_orphan_queued_docs(tenant_id=t_id)
+                assert replayed_1 >= 1
+                assert len(spawned_tasks) >= 1
+                await asyncio.gather(*spawned_tasks, return_exceptions=True)
+                spawned_tasks.clear()
+
+                assert len(recorded_inputs) == 1
+                assert isinstance(recorded_inputs[0], Command), f"首次重放应传 Command(resume=...), 实际: {recorded_inputs[0]!r}"
+                assert step1_calls == 0
+                assert review_calls == 1
+                assert crashed_in_step9 is True
+
+                snap_after_crash = await real_graph.aget_state({"configurable": {"thread_id": doc_id_str}})
+                assert not any(getattr(t, "interrupts", None) for t in (snap_after_crash.tasks or ()))
+                assert "splitter" in (snap_after_crash.next or ())
+
+                # 清空本地缓存，模拟新进程再次巡检恢复第 9 步断点
+                pipeline_manager.remove_pipeline(doc_id_str)
+                replayed_2 = await q._recover_db_orphan_queued_docs(tenant_id=t_id)
+                assert replayed_2 >= 1
+                assert len(spawned_tasks) >= 1
+                await asyncio.gather(*spawned_tasks)
+                spawned_tasks.clear()
+
+                assert len(recorded_inputs) == 2
+                assert recorded_inputs[1] is None, f"第 7 步已消费后的二次重放必须传 None 续跑，实际: {recorded_inputs[1]!r}"
+                assert step1_calls == 0
+                assert review_calls == 1, f"已消费的第 7 步绝不可重复执行，实际执行次数: {review_calls}"
+
+            async with AsyncSessionLocal() as db:
+                d_done = await db.get(Document, doc_id, populate_existing=True)
+                assert d_done.overall_status == "active"
+                assert d_done.is_active is True
+                assert extract_pending_resume_decision(d_done.pipeline_steps) is None
+                rev_rows = (
+                    await db.execute(select(DocumentReviewItem).where(DocumentReviewItem.document_id == doc_id))
+                ).scalars().all()
+                assert len(rev_rows) == 1
+                assert rev_rows[0].user_description == "人工修正后终稿摘要"
+                assert rev_rows[0].status == "modified"
+        finally:
+            for c in captured_coros:
+                c.close()
+            await redis_cli.delete(q.stream_key, q._lease_key(doc_id_str))
+            await delete_doc_checkpoint(doc_id_str)
+            await pipeline_manager.remove_pipeline_async(doc_id_str)
+            shutil.rmtree(Path(settings.DATA_PARSED_DIR) / doc_id_str, ignore_errors=True)
+
+
+@pytest.mark.asyncio
+async def test_19_stage1_dedup_overwrite_target_validation_and_drift_reconfirm():
+    """
+    阶段 1 回归 ④：防重覆盖目标严格校验与 StoreNode 目标漂移重确认：
+    1. POST /resolve_duplicate(overwrite) 传不匹配 matched_doc_id 返 400；
+    2. 原命中文档版本变更、已删除或已归档均返 409；
+    3. 用户确认覆盖文档 A 后、StoreNode 执行前插入更高相似度文档 B，验证 StoreNode 绝不误归档 B，
+       而是重新触发 duplicate_warning 挂起要求重确认；确认覆盖 B 后将 B 版本 +1 亦触发重确认。
+    """
+    import math
+    from unittest.mock import AsyncMock
+    from rag_kb.api.sse import pipeline_manager
+    from rag_kb.core.constants import IngestStatus
+    from rag_kb.graph.build import delete_doc_checkpoint, get_ingest_graph, init_postgres_checkpointer
+    from rag_kb.graph.state import get_default_state
+    from rag_kb.services.pipeline.chunker import RawChunkData
+
+    await init_postgres_checkpointer()
+    doc_a_id = uuid.uuid4()
+    doc_b_id = uuid.uuid4()
+    doc_new_id = uuid.uuid4()
+    vec_new = _make_unit_vec(1.0, 0.0)
+    vec_a = _make_unit_vec(0.95, math.sqrt(1.0 - 0.95 * 0.95))
+    vec_b = _make_unit_vec(1.0, 0.0)
+    scheduled_coros: List[Any] = []
+
+    async with _stage1_ephemeral_env() as env:
+        t_id, dept_id, dept_path = env["tenant_id"], env["dept_id"], env["dept_path"]
+        kb_id, kb_name, uid, tok = env["kb_id"], env["kb_name"], env["user_id"], env["token"]
+        headers = {"Authorization": f"Bearer {tok}"}
+
+        app = _build_test_app()
+        transport = httpx.ASGITransport(app=app)
+        try:
+            dup_state = get_default_state(
+                doc_id=str(doc_new_id),
+                file_name="dedup_drift_new.md",
+                department=dept_path,
+                tenant_id=t_id,
+                kb_id=str(kb_id),
+                kb_name=kb_name,
+                classification_level=2,
+                created_by=str(uid),
+                uploader_clearance=2,
+            )
+            dup_state["resume_from_step"] = 11
+            dup_state["raw_oss_url"] = "https://oss.invalid/dedup_drift_new.md"
+            dup_state["file_hash"] = f"hdn_{doc_new_id.hex}"
+            dup_state["enhanced_md_content"] = "# 架构规范漂移测试"
+            dup_state["raw_chunks"] = [
+                RawChunkData(chunk_index=0, chunk_label="正文1", content="防重覆盖目标漂移校验切片", page_idx=0)
+            ]
+            dup_state["dense_embeddings"] = [vec_new]
+            dup_state["sparse_vectors"] = [{"防重": 1.0}]
+            dup_state["tsv_strings"] = ["防重 覆盖 漂移"]
+
+            def _make_doc_a() -> Document:
+                return Document(
+                    id=doc_a_id, tenant_id=t_id, kb_id=kb_id, classification_level=2, created_by=str(uid),
+                    title="target_doc_A.md", file_hash=f"hda_{doc_a_id.hex}",
+                    raw_oss_url="https://oss.invalid/doc_a.md", department_id=dept_id,
+                    department_path=dept_path, category="技术规范", tags=[],
+                    title_embedding=vec_a, overall_status="active", current_step_index=11,
+                    version=1, is_active=True,
+                )
+
+            async with AsyncSessionLocal() as db:
+                db.add_all([
+                    _make_doc_a(),
+                    Document(
+                        id=doc_new_id, tenant_id=t_id, kb_id=kb_id, classification_level=2, created_by=str(uid),
+                        title="dedup_drift_new.md", file_hash=f"hdn_{doc_new_id.hex}",
+                        raw_oss_url="https://oss.invalid/dedup_drift_new.md", department_id=dept_id,
+                        department_path=dept_path, category="技术规范", tags=[],
+                        overall_status=IngestStatus.DUPLICATE_WARNING.value, current_step_index=11,
+                        pipeline_steps=dup_state["steps"], is_active=False,
+                    ),
+                ])
+                await db.commit()
+
+            with patch("rag_kb.services.pipeline.dedup_service.embedding_service.embed_title", new=AsyncMock(return_value=vec_new)):
+                async for _ in get_ingest_graph().astream(
+                    dup_state, config={"configurable": {"thread_id": str(doc_new_id)}}, stream_mode=["values"]
+                ):
+                    pass
+
+            async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
+                # 19.1 未传 matched_doc_id、空 matched_doc_id、或不匹配的 matched_doc_id -> 均返 400
+                r_missing_id = await client.post(
+                    f"/api/v1/documents/{doc_new_id}/resolve_duplicate",
+                    json={"action": "overwrite"},
+                    headers=headers,
+                )
+                assert r_missing_id.status_code == 400, r_missing_id.text
+
+                r_empty_id = await client.post(
+                    f"/api/v1/documents/{doc_new_id}/resolve_duplicate",
+                    json={"action": "overwrite", "matched_doc_id": ""},
+                    headers=headers,
+                )
+                assert r_empty_id.status_code == 400, r_empty_id.text
+
+                r_mismatch = await client.post(
+                    f"/api/v1/documents/{doc_new_id}/resolve_duplicate",
+                    json={"action": "overwrite", "matched_doc_id": str(uuid.uuid4())},
+                    headers=headers,
+                )
+                assert r_mismatch.status_code == 400, r_mismatch.text
+
+                # 19.1b P0-2：锁内发现目标文档密级升高或已跨库时，rollback 后绝不触碰过期 ORM 抛 MissingGreenlet 500，必返 403 且写拒绝审计
+                async def _count_overwrite_denials() -> int:
+                    async with AsyncSessionLocal() as db:
+                        return int(
+                            (
+                                await db.execute(
+                                    select(func.count(AuditLog.id)).where(
+                                        AuditLog.tenant_id == t_id,
+                                        AuditLog.action == "DOCUMENT_OVERWRITE_HIGHER_CLASSIFICATION_DENIED",
+                                    )
+                                )
+                            ).scalar_one()
+                        )
+
+                other_kb_id = uuid.uuid4()
+                denials_before = await _count_overwrite_denials()
+                try:
+                    # (a) 将原命中文档 doc_a 升为 L4（高于 L2 上传者）-> 必返 403 + 审计 +1
+                    async with AsyncSessionLocal() as db:
+                        da_hi = await db.get(Document, doc_a_id)
+                        da_hi.classification_level = 4
+                        await db.commit()
+                    r_hi_lvl = await client.post(
+                        f"/api/v1/documents/{doc_new_id}/resolve_duplicate",
+                        json={"action": "overwrite", "matched_doc_id": str(doc_a_id)},
+                        headers=headers,
+                    )
+                    assert r_hi_lvl.status_code == 403, f"升密覆盖必须返 403 而非 500: {r_hi_lvl.status_code} {r_hi_lvl.text}"
+                    assert await _count_overwrite_denials() == denials_before + 1
+
+                    # (b) 将 doc_a 迁至同租户另一临时知识库 -> 必返 403 + 审计再 +1
+                    async with AsyncSessionLocal() as db:
+                        db.add(
+                            KnowledgeBase(
+                                id=other_kb_id,
+                                tenant_id=t_id,
+                                name=f"阶段1跨库隔离临时库_{other_kb_id.hex[:6]}",
+                                owner_department_id=dept_id,
+                                owner_dept_path=dept_path,
+                                visibility="DEPARTMENT",
+                                min_classification_level=1,
+                                default_doc_level=2,
+                                max_doc_level=4,
+                                status="ACTIVE",
+                            )
+                        )
+                        await db.flush()
+                        da_xkb = await db.get(Document, doc_a_id)
+                        da_xkb.classification_level = 2
+                        da_xkb.kb_id = other_kb_id
+                        await db.commit()
+                    r_xkb = await client.post(
+                        f"/api/v1/documents/{doc_new_id}/resolve_duplicate",
+                        json={"action": "overwrite", "matched_doc_id": str(doc_a_id)},
+                        headers=headers,
+                    )
+                    assert r_xkb.status_code == 403, f"跨库覆盖必须返 403 而非 500: {r_xkb.status_code} {r_xkb.text}"
+                    assert await _count_overwrite_denials() == denials_before + 2
+                finally:
+                    async with AsyncSessionLocal() as db:
+                        da_restore = await db.get(Document, doc_a_id)
+                        if da_restore is not None:
+                            da_restore.kb_id = kb_id
+                            da_restore.classification_level = 2
+                        await db.flush()
+                        await db.execute(delete(KnowledgeBase).where(KnowledgeBase.id == other_kb_id))
+                        await db.commit()
+
+                # 19.2 原目标文档版本已更新 -> 409
+                async with AsyncSessionLocal() as db:
+                    da = await db.get(Document, doc_a_id)
+                    da.version = 2
+                    await db.commit()
+                r_ver = await client.post(
+                    f"/api/v1/documents/{doc_new_id}/resolve_duplicate",
+                    json={"action": "overwrite", "matched_doc_id": str(doc_a_id)},
+                    headers=headers,
+                )
+                assert r_ver.status_code == 409, r_ver.text
+
+                # 19.3 原目标文档已失活/归档 -> 409
+                async with AsyncSessionLocal() as db:
+                    da = await db.get(Document, doc_a_id)
+                    da.version = 1
+                    da.is_active = False
+                    da.overall_status = "archived"
+                    await db.commit()
+                r_arch = await client.post(
+                    f"/api/v1/documents/{doc_new_id}/resolve_duplicate",
+                    json={"action": "overwrite", "matched_doc_id": str(doc_a_id)},
+                    headers=headers,
+                )
+                assert r_arch.status_code == 409, r_arch.text
+
+                # 19.4 原目标文档已删除 -> 409
+                async with AsyncSessionLocal() as db:
+                    await db.execute(delete(Document).where(Document.id == doc_a_id))
+                    await db.commit()
+                r_del = await client.post(
+                    f"/api/v1/documents/{doc_new_id}/resolve_duplicate",
+                    json={"action": "overwrite", "matched_doc_id": str(doc_a_id)},
+                    headers=headers,
+                )
+                assert r_del.status_code == 409, r_del.text
+
+                # 恢复 doc_a (v1 active) 并确认覆盖 doc_a，拦截恢复协程，在 StoreNode 执行前插入更高相似度 doc_b
+                async with AsyncSessionLocal() as db:
+                    db.add(_make_doc_a())
+                    await db.commit()
+
+                with patch("rag_kb.api.routes.ingest_queue_service.schedule_background_resume", side_effect=scheduled_coros.append):
+                    r_ok_a = await client.post(
+                        f"/api/v1/documents/{doc_new_id}/resolve_duplicate",
+                        json={"action": "overwrite", "matched_doc_id": str(doc_a_id)},
+                        headers=headers,
+                    )
+                assert r_ok_a.status_code == 200, r_ok_a.text
+                assert len(scheduled_coros) == 1
+
+                async with AsyncSessionLocal() as db:
+                    db.add(
+                        Document(
+                            id=doc_b_id, tenant_id=t_id, kb_id=kb_id, classification_level=2, created_by=str(uid),
+                            title="higher_sim_doc_B.md", file_hash=f"hdb_{doc_b_id.hex}",
+                            raw_oss_url="https://oss.invalid/doc_b.md", department_id=dept_id,
+                            department_path=dept_path, category="技术规范", tags=[],
+                            title_embedding=vec_b, overall_status="active", current_step_index=11,
+                            version=1, is_active=True,
+                        )
+                    )
+                    await db.commit()
+
+                with patch("rag_kb.services.pipeline.dedup_service.embedding_service.embed_title", new=AsyncMock(return_value=vec_new)):
+                    await scheduled_coros.pop()
+
+                async with AsyncSessionLocal() as db:
+                    da = await db.get(Document, doc_a_id, populate_existing=True)
+                    db_b = await db.get(Document, doc_b_id, populate_existing=True)
+                    dn = await db.get(Document, doc_new_id, populate_existing=True)
+                    assert db_b.overall_status == "active" and db_b.is_active is True, "StoreNode 绝不可误归档漂移后的新文档 B"
+                    assert da.overall_status == "active" and da.is_active is True
+                    assert dn.overall_status == IngestStatus.DUPLICATE_WARNING.value
+
+                r_drift_snap = await client.get(f"/api/v1/documents/{doc_new_id}/status", headers=headers)
+                assert r_drift_snap.status_code == 200
+                assert r_drift_snap.json()["matched_doc_id"] == str(doc_b_id)
+
+                # 19.4b 漂移重挂起为 B 后，迟到的无 ID 请求与带旧 matched_doc_id=A 的请求均须 400 拒绝，且 B 保持 active
+                r_late_no_id = await client.post(
+                    f"/api/v1/documents/{doc_new_id}/resolve_duplicate",
+                    json={"action": "overwrite"},
+                    headers=headers,
+                )
+                assert r_late_no_id.status_code == 400, r_late_no_id.text
+
+                r_late_old_a = await client.post(
+                    f"/api/v1/documents/{doc_new_id}/resolve_duplicate",
+                    json={"action": "overwrite", "matched_doc_id": str(doc_a_id)},
+                    headers=headers,
+                )
+                assert r_late_old_a.status_code == 400, r_late_old_a.text
+
+                async with AsyncSessionLocal() as db:
+                    db_b_keep = await db.get(Document, doc_b_id, populate_existing=True)
+                    dn_keep = await db.get(Document, doc_new_id, populate_existing=True)
+                    assert db_b_keep.overall_status == "active" and db_b_keep.is_active is True
+                    assert dn_keep.overall_status == IngestStatus.DUPLICATE_WARNING.value
+
+                # 19.5 确认覆盖 B(v1) 后、StoreNode 执行前将 B 版本+1 -> 亦必须重新挂起不覆盖 v2
+                with patch("rag_kb.api.routes.ingest_queue_service.schedule_background_resume", side_effect=scheduled_coros.append):
+                    r_ok_b = await client.post(
+                        f"/api/v1/documents/{doc_new_id}/resolve_duplicate",
+                        json={"action": "overwrite", "matched_doc_id": str(doc_b_id)},
+                        headers=headers,
+                    )
+                assert r_ok_b.status_code == 200, r_ok_b.text
+                async with AsyncSessionLocal() as db:
+                    db_b = await db.get(Document, doc_b_id)
+                    db_b.version = 2
+                    await db.commit()
+
+                with patch("rag_kb.services.pipeline.dedup_service.embedding_service.embed_title", new=AsyncMock(return_value=vec_new)):
+                    await scheduled_coros.pop()
+
+                async with AsyncSessionLocal() as db:
+                    db_b = await db.get(Document, doc_b_id, populate_existing=True)
+                    dn = await db.get(Document, doc_new_id, populate_existing=True)
+                    assert db_b.overall_status == "active" and db_b.is_active is True and db_b.version == 2
+                    assert dn.overall_status == IngestStatus.DUPLICATE_WARNING.value
+
+                # 19.6 P0-④ 防重决策 D1 已执行 StoreNode 并重挂起 B 后、在 PG 收口前崩溃 -> 重放不二次跑 StoreNode 且正确收口 + 过时调用零副作用
+                from rag_kb.nodes.store import store_node
+                from rag_kb.services.pipeline.ingest_queue import (
+                    RedisIngestQueueService,
+                    extract_pending_resume_decision,
+                    ingest_queue_service,
+                )
+
+                doc_crash_dup_id = uuid.uuid4()
+                doc_crash_dup_str = str(doc_crash_dup_id)
+                q_dup = RedisIngestQueueService()
+                q_dup.stream_key = f"rag:test:s1:dupstream:{uuid.uuid4().hex[:8]}"
+                q_dup.group_name = f"rag:test:s1:dupgrp:{uuid.uuid4().hex[:8]}"
+                q_dup.consumer_name = f"test-dup-worker-{uuid.uuid4().hex[:6]}"
+                redis_cli = get_redis_client()
+                try:
+                    # 先暂停 B 使初始防重命中 A(v1)
+                    async with AsyncSessionLocal() as db:
+                        db_b_tmp = await db.get(Document, doc_b_id)
+                        db_b_tmp.overall_status = "archived"
+                        db_b_tmp.is_active = False
+                        crash_dup_state = get_default_state(
+                            doc_id=doc_crash_dup_str,
+                            file_name="dedup_crash_replay.md",
+                            department=dept_path,
+                            tenant_id=t_id,
+                            kb_id=str(kb_id),
+                            kb_name=kb_name,
+                            classification_level=2,
+                            created_by=str(uid),
+                            uploader_clearance=2,
+                        )
+                        crash_dup_state["resume_from_step"] = 11
+                        crash_dup_state["raw_oss_url"] = "https://oss.invalid/dedup_crash_replay.md"
+                        crash_dup_state["file_hash"] = f"hcd_{doc_crash_dup_id.hex}"
+                        crash_dup_state["enhanced_md_content"] = "# 崩溃收口防重测试"
+                        crash_dup_state["raw_chunks"] = [
+                            RawChunkData(chunk_index=0, chunk_label="正文1", content="崩溃重放防重切片", page_idx=0)
+                        ]
+                        crash_dup_state["dense_embeddings"] = [vec_new]
+                        crash_dup_state["sparse_vectors"] = [{"防重": 1.0}]
+                        crash_dup_state["tsv_strings"] = ["防重 崩溃 收口"]
+                        db.add(
+                            Document(
+                                id=doc_crash_dup_id, tenant_id=t_id, kb_id=kb_id, classification_level=2, created_by=str(uid),
+                                title="dedup_crash_replay.md", file_hash=f"hcd_{doc_crash_dup_id.hex}",
+                                raw_oss_url="https://oss.invalid/dedup_crash_replay.md", department_id=dept_id,
+                                department_path=dept_path, category="技术规范", tags=[],
+                                overall_status=IngestStatus.DUPLICATE_WARNING.value, current_step_index=11,
+                                pipeline_steps=crash_dup_state["steps"], is_active=False,
+                            )
+                        )
+                        await db.commit()
+
+                    with patch("rag_kb.services.pipeline.dedup_service.embedding_service.embed_title", new=AsyncMock(return_value=vec_new)):
+                        async for _ in get_ingest_graph().astream(
+                            crash_dup_state, config={"configurable": {"thread_id": doc_crash_dup_str}}, stream_mode=["values"]
+                        ):
+                            pass
+
+                    # 提交覆盖 A 的决策 D1 并拦截首次后台任务
+                    with patch("rag_kb.api.routes.ingest_queue_service.schedule_background_resume", side_effect=scheduled_coros.append):
+                        r_d1 = await client.post(
+                            f"/api/v1/documents/{doc_crash_dup_str}/resolve_duplicate",
+                            json={"action": "overwrite", "matched_doc_id": str(doc_a_id)},
+                            headers=headers,
+                        )
+                    assert r_d1.status_code == 200, r_d1.text
+                    d1_coro = scheduled_coros.pop()
+
+                    async with AsyncSessionLocal() as db:
+                        d_running = await db.get(Document, doc_crash_dup_id, populate_existing=True)
+                        d1_pending = extract_pending_resume_decision(d_running.pipeline_steps)
+                        assert d_running.overall_status == "running" and d1_pending is not None
+                        d1_id = d1_pending["decision_id"]
+                        assert d1_pending["overwrite_doc_id"] == str(doc_a_id)
+                        # 重新激活 B(v2) 触发 StoreNode 漂移重挂起为 B
+                        db_b_act = await db.get(Document, doc_b_id)
+                        db_b_act.overall_status = "active"
+                        db_b_act.is_active = True
+                        await db.commit()
+
+                    # 模拟 D1 执行完 StoreNode（产出指向 B 且带 last_decision_id=D1 的 Checkpoint）后在 PG 收口前崩溃
+                    async def _crash_before_pg_finalize(*args, **kwargs):
+                        raise asyncio.CancelledError("simulated crash before PG finalize")
+
+                    with (
+                        patch("rag_kb.services.pipeline.dedup_service.embedding_service.embed_title", new=AsyncMock(return_value=vec_new)),
+                        patch.object(ingest_queue_service, "_finalize_post_graph_state", side_effect=_crash_before_pg_finalize),
+                    ):
+                        with pytest.raises(asyncio.CancelledError):
+                            await d1_coro
+
+                    # 校验崩溃瞬间：PG 仍是 running + 指向 A 的 D1，而 Checkpoint 已是 duplicate_warning(B, last_decision_id=D1)
+                    async with AsyncSessionLocal() as db:
+                        d_crashed = await db.get(Document, doc_crash_dup_id, populate_existing=True)
+                        assert d_crashed.overall_status == "running"
+                        assert extract_pending_resume_decision(d_crashed.pipeline_steps)["decision_id"] == d1_id
+                    ckpt_after_drift = await get_ingest_graph().aget_state({"configurable": {"thread_id": doc_crash_dup_str}})
+                    assert ckpt_after_drift.values.get("overall_status") == IngestStatus.DUPLICATE_WARNING.value
+                    assert ckpt_after_drift.values.get("last_decision_id") == d1_id
+                    assert (ckpt_after_drift.values.get("dedup_res") or {}).get("matched_doc_id") == str(doc_b_id)
+
+                    # 清空本地缓存模拟新进程巡检重放：绝不二次执行 StoreNode，直接将 PG 收口为 duplicate_warning 并清 _pending_resume
+                    pipeline_manager.remove_pipeline(doc_crash_dup_str)
+                    store_replay_calls = 0
+                    orig_store_process = store_node.process
+
+                    async def _spy_store_process(*args, **kwargs):
+                        nonlocal store_replay_calls
+                        store_replay_calls += 1
+                        return await orig_store_process(*args, **kwargs)
+
+                    replay_tasks: List[asyncio.Task] = []
+                    orig_sched = q_dup.schedule_background_resume
+
+                    def _capture_task(coro):
+                        t = orig_sched(coro)
+                        replay_tasks.append(t)
+                        return t
+
+                    with (
+                        patch.object(store_node, "process", side_effect=_spy_store_process),
+                        patch.object(q_dup, "schedule_background_resume", side_effect=_capture_task),
+                    ):
+                        replayed = await q_dup._recover_db_orphan_queued_docs(tenant_id=t_id)
+                        assert replayed >= 1
+                        if replay_tasks:
+                            await asyncio.gather(*replay_tasks)
+
+                    assert store_replay_calls == 0, f"决策已推进重挂起后绝不可二次执行 StoreNode，实际: {store_replay_calls}"
+                    async with AsyncSessionLocal() as db:
+                        d_finalized = await db.get(Document, doc_crash_dup_id, populate_existing=True)
+                        db_b_final = await db.get(Document, doc_b_id, populate_existing=True)
+                        assert d_finalized.overall_status == IngestStatus.DUPLICATE_WARNING.value
+                        assert extract_pending_resume_decision(d_finalized.pipeline_steps) is None
+                        assert db_b_final.overall_status == "active" and db_b_final.is_active is True
+
+                    r_crash_snap = await client.get(f"/api/v1/documents/{doc_crash_dup_str}/status", headers=headers)
+                    assert r_crash_snap.status_code == 200
+                    assert r_crash_snap.json()["overall_status"] == IngestStatus.DUPLICATE_WARNING.value
+                    assert r_crash_snap.json()["matched_doc_id"] == str(doc_b_id)
+
+                    # 过时 decision_id + 损坏空 state={} 调用 resume_after_duplicate_decision：零异常、不改内存缓存、绝不标 failed
+                    mem_before = dict(pipeline_manager.get_state(doc_crash_dup_str) or {})
+                    assert mem_before.get("overall_status") == IngestStatus.DUPLICATE_WARNING.value
+                    await q_dup.resume_after_duplicate_decision(
+                        doc_crash_dup_str,
+                        {},
+                        user_id=str(uid),
+                        tenant_id=t_id,
+                        decision_id="stale-decision-id-ignored",
+                    )
+                    mem_after = pipeline_manager.get_state(doc_crash_dup_str)
+                    assert mem_after is not None
+                    assert mem_after.get("overall_status") == IngestStatus.DUPLICATE_WARNING.value
+                    assert (mem_after.get("dedup_res") or {}).get("matched_doc_id") == str(doc_b_id)
+                    async with AsyncSessionLocal() as db:
+                        d_untouched = await db.get(Document, doc_crash_dup_id, populate_existing=True)
+                        assert d_untouched.overall_status == IngestStatus.DUPLICATE_WARNING.value
+
+                    # 当文档处于 running 且持有另一活跃 decision_id 时，旧 decision_id + 空 state={} 同样零副作用、绝不标 failed
+                    active_d2_id = str(uuid.uuid4())
+                    async with AsyncSessionLocal() as db:
+                        d_run2 = await db.get(Document, doc_crash_dup_id, populate_existing=True)
+                        d2_steps = [dict(s) for s in (d_run2.pipeline_steps or crash_dup_state["steps"])]
+                        d2_steps[0]["_pending_resume"] = {
+                            "decision_id": active_d2_id,
+                            "kind": "duplicate",
+                            "duplicate_decision": "overwrite",
+                            "overwrite_doc_id": str(doc_b_id),
+                            "overwrite_doc_version": 2,
+                            "uploader_clearance": 2,
+                        }
+                        d_run2.overall_status = "running"
+                        d_run2.pipeline_steps = d2_steps
+                        await db.commit()
+
+                    await q_dup.resume_after_duplicate_decision(
+                        doc_crash_dup_str,
+                        {},
+                        user_id=str(uid),
+                        tenant_id=t_id,
+                        decision_id="stale-old-d1-id",
+                    )
+                    mem_after_d2 = pipeline_manager.get_state(doc_crash_dup_str)
+                    assert mem_after_d2 is not None
+                    assert mem_after_d2.get("overall_status") == IngestStatus.DUPLICATE_WARNING.value
+                    async with AsyncSessionLocal() as db:
+                        d_still_running = await db.get(Document, doc_crash_dup_id, populate_existing=True)
+                        assert d_still_running.overall_status == "running"
+                        assert extract_pending_resume_decision(d_still_running.pipeline_steps)["decision_id"] == active_d2_id
+
+                    # Gap-3：无 decision_id (None) 调用 resume_after_duplicate_decision 必须直接跳过，绝不自动认领当前 active_d2_id
+                    await q_dup.resume_after_duplicate_decision(
+                        doc_crash_dup_str,
+                        {},
+                        user_id=str(uid),
+                        tenant_id=t_id,
+                        decision_id=None,
+                    )
+                    mem_after_none = pipeline_manager.get_state(doc_crash_dup_str)
+                    assert mem_after_none is not None
+                    assert mem_after_none.get("overall_status") == IngestStatus.DUPLICATE_WARNING.value
+                    async with AsyncSessionLocal() as db:
+                        d_still_running_2 = await db.get(Document, doc_crash_dup_id, populate_existing=True)
+                        assert d_still_running_2.overall_status == "running"
+                        assert extract_pending_resume_decision(d_still_running_2.pipeline_steps)["decision_id"] == active_d2_id
+                finally:
+                    await redis_cli.delete(q_dup.stream_key, q_dup._lease_key(doc_crash_dup_str))
+                    await delete_doc_checkpoint(doc_crash_dup_str)
+                    await pipeline_manager.remove_pipeline_async(doc_crash_dup_str)
+
+                # 19.7 P0-1：StoreNode 入口处崩溃（输入 Checkpoint 已含 last_decision_id=D_entry、overall_status=running、next=('store',)）-> 重放经 astream(None) 成功续跑覆盖入库，绝不误判 failed
+                doc_entry_old_id = uuid.uuid4()
+                doc_entry_new_id = uuid.uuid4()
+                doc_entry_new_str = str(doc_entry_new_id)
+                vec_ortho = _make_unit_vec(0.0, 1.0)
+                q_entry = RedisIngestQueueService()
+                q_entry.stream_key = f"rag:test:s1:entrystream:{uuid.uuid4().hex[:8]}"
+                q_entry.group_name = f"rag:test:s1:entrygrp:{uuid.uuid4().hex[:8]}"
+                q_entry.consumer_name = f"test-entry-worker-{uuid.uuid4().hex[:6]}"
+                try:
+                    entry_state = get_default_state(
+                        doc_id=doc_entry_new_str,
+                        file_name="dedup_store_entry_crash.md",
+                        department=dept_path,
+                        tenant_id=t_id,
+                        kb_id=str(kb_id),
+                        kb_name=kb_name,
+                        classification_level=2,
+                        created_by=str(uid),
+                        uploader_clearance=2,
+                    )
+                    entry_state["resume_from_step"] = 11
+                    entry_state["raw_oss_url"] = "https://oss.invalid/dedup_store_entry_crash.md"
+                    entry_state["file_hash"] = f"hec_{doc_entry_new_id.hex}"
+                    entry_state["enhanced_md_content"] = "# StoreNode 入口崩溃续跑测试"
+                    entry_state["raw_chunks"] = [
+                        RawChunkData(chunk_index=0, chunk_label="正文1", content="StoreNode 入口崩溃续跑切片", page_idx=0)
+                    ]
+                    entry_state["dense_embeddings"] = [vec_ortho]
+                    entry_state["sparse_vectors"] = [{"续跑": 1.0}]
+                    entry_state["tsv_strings"] = ["续跑 覆盖 入库"]
+
+                    async with AsyncSessionLocal() as db:
+                        db.add_all([
+                            Document(
+                                id=doc_entry_old_id, tenant_id=t_id, kb_id=kb_id, classification_level=2, created_by=str(uid),
+                                title="entry_old_target.md", file_hash=f"heo_{doc_entry_old_id.hex}",
+                                raw_oss_url="https://oss.invalid/entry_old.md", department_id=dept_id,
+                                department_path=dept_path, category="技术规范", tags=[],
+                                title_embedding=vec_ortho, overall_status="active", current_step_index=11,
+                                version=1, is_active=True,
+                            ),
+                            Document(
+                                id=doc_entry_new_id, tenant_id=t_id, kb_id=kb_id, classification_level=2, created_by=str(uid),
+                                title="dedup_store_entry_crash.md", file_hash=f"hec_{doc_entry_new_id.hex}",
+                                raw_oss_url="https://oss.invalid/dedup_store_entry_crash.md", department_id=dept_id,
+                                department_path=dept_path, category="技术规范", tags=[],
+                                overall_status=IngestStatus.DUPLICATE_WARNING.value, current_step_index=11,
+                                pipeline_steps=entry_state["steps"], is_active=False,
+                            ),
+                        ])
+                        await db.commit()
+
+                    with patch("rag_kb.services.pipeline.dedup_service.embedding_service.embed_title", new=AsyncMock(return_value=vec_ortho)):
+                        async for _ in get_ingest_graph().astream(
+                            entry_state, config={"configurable": {"thread_id": doc_entry_new_str}}, stream_mode=["values"]
+                        ):
+                            pass
+
+                    with patch("rag_kb.api.routes.ingest_queue_service.schedule_background_resume", side_effect=scheduled_coros.append):
+                        r_entry = await client.post(
+                            f"/api/v1/documents/{doc_entry_new_str}/resolve_duplicate",
+                            json={"action": "overwrite", "matched_doc_id": str(doc_entry_old_id)},
+                            headers=headers,
+                        )
+                    assert r_entry.status_code == 200, r_entry.text
+                    entry_coro = scheduled_coros.pop()
+
+                    async with AsyncSessionLocal() as db:
+                        d_entry_run = await db.get(Document, doc_entry_new_id, populate_existing=True)
+                        d_entry_id = extract_pending_resume_decision(d_entry_run.pipeline_steps)["decision_id"]
+
+                    store_entered = asyncio.Event()
+
+                    async def _park_at_store_entry(*args, **kwargs):
+                        store_entered.set()
+                        await asyncio.Future()
+
+                    with patch.object(store_node, "process", side_effect=_park_at_store_entry):
+                        entry_task = asyncio.create_task(entry_coro)
+                        await asyncio.wait_for(store_entered.wait(), timeout=5.0)
+                        entry_task.cancel()
+                        with pytest.raises(asyncio.CancelledError):
+                            await entry_task
+
+                    # 校验崩溃后现场：PG 为 running + D_entry，Checkpoint 含 last_decision_id=D_entry、running 且 next=('store',)
+                    async with AsyncSessionLocal() as db:
+                        d_after_entry_crash = await db.get(Document, doc_entry_new_id, populate_existing=True)
+                        assert d_after_entry_crash.overall_status == "running"
+                        assert extract_pending_resume_decision(d_after_entry_crash.pipeline_steps)["decision_id"] == d_entry_id
+                    ckpt_entry = await get_ingest_graph().aget_state({"configurable": {"thread_id": doc_entry_new_str}})
+                    assert ckpt_entry.values.get("last_decision_id") == d_entry_id
+                    assert ckpt_entry.values.get("overall_status") == "running"
+                    assert "store" in (ckpt_entry.next or ()), f"预期 StoreNode 待执行于 ckpt.next，实际: {ckpt_entry.next!r}"
+
+                    # 清空本地缓存后触发孤儿恢复重放：必须走 astream(None) 续跑完成覆盖入库，绝不误判成 failed
+                    pipeline_manager.remove_pipeline(doc_entry_new_str)
+                    real_graph_entry = get_ingest_graph()
+                    recorded_entry_inputs: List[Any] = []
+
+                    class _EntryGraphSpy:
+                        def aget_state(self, config):
+                            return real_graph_entry.aget_state(config)
+
+                        def astream(self, graph_input, *args, **kwargs):
+                            recorded_entry_inputs.append(graph_input)
+                            return real_graph_entry.astream(graph_input, *args, **kwargs)
+
+                    entry_tasks: List[asyncio.Task] = []
+                    orig_entry_sched = q_entry.schedule_background_resume
+
+                    def _capture_entry_task(coro):
+                        t = orig_entry_sched(coro)
+                        entry_tasks.append(t)
+                        return t
+
+                    with (
+                        patch("rag_kb.services.pipeline.ingest_queue.get_ingest_graph", return_value=_EntryGraphSpy()),
+                        patch("rag_kb.services.pipeline.dedup_service.embedding_service.embed_title", new=AsyncMock(return_value=vec_ortho)),
+                        patch.object(q_entry, "schedule_background_resume", side_effect=_capture_entry_task),
+                    ):
+                        replayed_entry = await q_entry._recover_db_orphan_queued_docs(tenant_id=t_id)
+                        assert replayed_entry >= 1
+                        if entry_tasks:
+                            await asyncio.gather(*entry_tasks)
+
+                    assert recorded_entry_inputs == [None], f"StoreNode 待续跑重放必须传 None，实际: {recorded_entry_inputs!r}"
+                    async with AsyncSessionLocal() as db:
+                        d_entry_done = await db.get(Document, doc_entry_new_id, populate_existing=True)
+                        d_entry_old_done = await db.get(Document, doc_entry_old_id, populate_existing=True)
+                        assert d_entry_done.overall_status == "active" and d_entry_done.is_active is True
+                        assert int(d_entry_done.version) == 2
+                        assert extract_pending_resume_decision(d_entry_done.pipeline_steps) is None
+                        assert d_entry_old_done.overall_status == "archived" and d_entry_old_done.is_active is False
+                finally:
+                    await redis_cli.delete(q_entry.stream_key, q_entry._lease_key(doc_entry_new_str))
+                    for did_clean in (doc_entry_new_str, str(doc_entry_old_id)):
+                        await delete_doc_checkpoint(did_clean)
+                        await pipeline_manager.remove_pipeline_async(did_clean)
+        finally:
+            for c in scheduled_coros:
+                c.close()
+            for did in (str(doc_a_id), str(doc_b_id), str(doc_new_id)):
+                await delete_doc_checkpoint(did)
+                await pipeline_manager.remove_pipeline_async(did)
+
+
+@pytest.mark.asyncio
+async def test_20_stage1_dual_worker_interleaved_sse_and_retry_last_event_id():
+    """
+    阶段 1 回归 ⑤：SSE 跨进程推流、防旧终态断流、序号重置/LTRIM 缺口重同步、运行中刷新不倒退与真实 OS 子进程推流：
+    1. 并发多协程同时广播时，Redis Lua 原子列表顺序与事件 ID 严格单调递增；
+    2. 两个独立 IngestPipelineManager 交替广播，/events 严格按 1..N 推送零漏帧零乱序；
+    3. 按真实前端 documents.ts 契约开启 stop_on_terminal=True：首轮 pipeline_failed -> POST /retry 后，
+       服务端绝不发出已被取代的旧 pipeline_failed，模拟前端完整收到新一轮事件直至 pipeline_completed；
+    4. 序号过期重置（Last-Event-ID=50 遇到新发号 1..2）与 LTRIM 缺口（min_id > since_id+1）首帧触发 initial_state 重同步并续收后续事件；
+    5. 运行中跨进程刷新 GET /status 与 GET /events(since_id=0) 折叠 Redis 进度，current_step_index=5 绝不倒退回第 1 步；
+    6. 启动真实独立 OS Python 子进程（pid != os.getpid()）连接同一 Redis 推送进度与终态，主进程 /events 实时完整收到。
+    """
+    import subprocess
+    import sys
+    from unittest.mock import AsyncMock
+    from rag_kb.api.sse import IngestPipelineManager, pipeline_manager
+    from rag_kb.core.constants import IngestStatus
+    from rag_kb.graph.state import get_default_state
+
+    doc_sse_id = uuid.uuid4()
+    doc_concurrent_id = uuid.uuid4()
+    doc_retry_id = uuid.uuid4()
+    doc_reset_id = uuid.uuid4()
+    doc_gap_id = uuid.uuid4()
+    doc_refresh_id = uuid.uuid4()
+    doc_subproc_id = uuid.uuid4()
+    doc_delseq_id = uuid.uuid4()
+    doc_eq_id = uuid.uuid4()
+    doc_fin_rc_id = uuid.uuid4()
+    doc_sup_dup_id = uuid.uuid4()
+    all_sse_doc_ids = [
+        str(doc_sse_id),
+        str(doc_concurrent_id),
+        str(doc_retry_id),
+        str(doc_reset_id),
+        str(doc_gap_id),
+        str(doc_refresh_id),
+        str(doc_subproc_id),
+        str(doc_delseq_id),
+        str(doc_eq_id),
+        str(doc_fin_rc_id),
+        str(doc_sup_dup_id),
+    ]
+    worker_b_mgr = IngestPipelineManager()
+
+    _FRONTEND_TERMINAL_EVENTS = frozenset({"pipeline_completed", "pipeline_failed", "pipeline_cancelled"})
+    _FRONTEND_TERMINAL_STATUSES = frozenset({"completed", "active", "failed", "cancelled"})
+
+    async def _stream_asgi_sse(
+        asgi_app: FastAPI,
+        path: str,
+        req_headers: Dict[str, str],
+        *,
+        on_frame: Any = None,
+        stop_on_terminal: bool = False,
+        stop_when: Any = None,
+        timeout: float = 15.0,
+    ) -> tuple[int, List[Dict[str, Any]]]:
+        """直接驱动 ASGI StreamingResponse，按真实前端 EventSource 语义逐帧接收 SSE"""
+        status_code = 0
+        frames: List[Dict[str, Any]] = []
+        buf = ""
+        disconnected = asyncio.Event()
+        client_closed = False
+
+        async def _receive() -> Dict[str, Any]:
+            await disconnected.wait()
+            return {"type": "http.disconnect"}
+
+        async def _send(message: Dict[str, Any]) -> None:
+            nonlocal status_code, buf, client_closed
+            if message["type"] == "http.response.start":
+                status_code = int(message["status"])
+                return
+            if message["type"] != "http.response.body":
+                return
+            if client_closed:
+                return
+            chunk = (message.get("body") or b"").decode("utf-8")
+            if chunk:
+                buf += chunk.replace("\r\n", "\n")
+                while "\n\n" in buf and not client_closed:
+                    raw_block, buf = buf.split("\n\n", 1)
+                    cur_id: Optional[int] = None
+                    cur_evt: Optional[str] = None
+                    cur_data: List[str] = []
+                    for line in raw_block.split("\n"):
+                        if not line or line.startswith(":"):
+                            continue
+                        if line.startswith("id:"):
+                            val = line[3:].strip()
+                            cur_id = int(val) if val.isdigit() else None
+                        elif line.startswith("event:"):
+                            cur_evt = line[6:].strip()
+                        elif line.startswith("data:"):
+                            cur_data.append(line[5:].strip())
+                    if cur_evt is not None:
+                        raw_payload = "\n".join(cur_data)
+                        try:
+                            parsed = json.loads(raw_payload)
+                        except Exception:
+                            parsed = raw_payload
+                        frame = {"id": cur_id, "event": cur_evt, "data": parsed}
+                        frames.append(frame)
+                        if on_frame is not None:
+                            on_frame(frame)
+                        if (stop_when is not None and stop_when(frame)) or (
+                            stop_on_terminal
+                            and (
+                                cur_evt in _FRONTEND_TERMINAL_EVENTS
+                                or (
+                                    cur_evt == "initial_state"
+                                    and isinstance(parsed, dict)
+                                    and parsed.get("overall_status") in _FRONTEND_TERMINAL_STATUSES
+                                )
+                            )
+                        ):
+                            client_closed = True
+                            disconnected.set()
+
+        scope = {
+            "type": "http",
+            "asgi": {"version": "3.0"},
+            "http_version": "1.1",
+            "method": "GET",
+            "scheme": "http",
+            "path": path,
+            "raw_path": path.encode("ascii"),
+            "query_string": b"",
+            "headers": [(k.lower().encode("latin-1"), v.encode("latin-1")) for k, v in req_headers.items()],
+            "client": ("127.0.0.1", 0),
+            "server": ("testserver", 80),
+        }
+        try:
+            await asyncio.wait_for(asgi_app(scope, _receive, _send), timeout=timeout)
+        finally:
+            disconnected.set()
+        return status_code, frames
+
+    async with _stage1_ephemeral_env() as env:
+        t_id, dept_id, dept_path = env["tenant_id"], env["dept_id"], env["dept_path"]
+        kb_id, uid, tok = env["kb_id"], env["user_id"], env["token"]
+        headers = {"Authorization": f"Bearer {tok}"}
+
+        app = _build_test_app()
+        transport = httpx.ASGITransport(app=app)
+        try:
+            retry_steps = get_default_state(doc_id=str(doc_retry_id), file_name="retry_sse.md")["steps"]
+            retry_steps[2]["status"] = "failed"
+            retry_steps[2]["error"] = "首次解析失败"
+            default_waiting_steps = get_default_state(doc_id=str(doc_refresh_id), file_name="refresh_sse.md")["steps"]
+
+            async with AsyncSessionLocal() as db:
+                db.add_all([
+                    Document(
+                        id=doc_sse_id, tenant_id=t_id, kb_id=kb_id, classification_level=2, created_by=str(uid),
+                        title="interleaved_sse.md", file_hash=f"hsse_{doc_sse_id.hex}",
+                        raw_oss_url="https://oss.invalid/sse.md", department_id=dept_id,
+                        department_path=dept_path, category="技术规范", tags=[],
+                        overall_status="running", current_step_index=1, is_active=False,
+                    ),
+                    Document(
+                        id=doc_retry_id, tenant_id=t_id, kb_id=kb_id, classification_level=2, created_by=str(uid),
+                        title="retry_sse.md", file_hash=f"hrty_{doc_retry_id.hex}",
+                        raw_oss_url="https://oss.invalid/retry_sse.md", department_id=dept_id,
+                        department_path=dept_path, category="技术规范", tags=[],
+                        overall_status=IngestStatus.FAILED.value, current_step_index=3,
+                        pipeline_steps=retry_steps, is_active=False,
+                    ),
+                    Document(
+                        id=doc_reset_id, tenant_id=t_id, kb_id=kb_id, classification_level=2, created_by=str(uid),
+                        title="reset_sse.md", file_hash=f"hrst_{doc_reset_id.hex}",
+                        raw_oss_url="https://oss.invalid/reset_sse.md", department_id=dept_id,
+                        department_path=dept_path, category="技术规范", tags=[],
+                        overall_status="running", current_step_index=1, pipeline_steps=default_waiting_steps, is_active=False,
+                    ),
+                    Document(
+                        id=doc_gap_id, tenant_id=t_id, kb_id=kb_id, classification_level=2, created_by=str(uid),
+                        title="gap_sse.md", file_hash=f"hgap_{doc_gap_id.hex}",
+                        raw_oss_url="https://oss.invalid/gap_sse.md", department_id=dept_id,
+                        department_path=dept_path, category="技术规范", tags=[],
+                        overall_status="running", current_step_index=1, pipeline_steps=default_waiting_steps, is_active=False,
+                    ),
+                    Document(
+                        id=doc_refresh_id, tenant_id=t_id, kb_id=kb_id, classification_level=2, created_by=str(uid),
+                        title="refresh_sse.md", file_hash=f"href_{doc_refresh_id.hex}",
+                        raw_oss_url="https://oss.invalid/refresh_sse.md", department_id=dept_id,
+                        department_path=dept_path, category="技术规范", tags=[],
+                        overall_status="running", current_step_index=1, pipeline_steps=default_waiting_steps, is_active=False,
+                    ),
+                    Document(
+                        id=doc_subproc_id, tenant_id=t_id, kb_id=kb_id, classification_level=2, created_by=str(uid),
+                        title="subproc_sse.md", file_hash=f"hsub_{doc_subproc_id.hex}",
+                        raw_oss_url="https://oss.invalid/subproc_sse.md", department_id=dept_id,
+                        department_path=dept_path, category="技术规范", tags=[],
+                        overall_status="running", current_step_index=1, pipeline_steps=default_waiting_steps, is_active=False,
+                    ),
+                    Document(
+                        id=doc_fin_rc_id, tenant_id=t_id, kb_id=kb_id, classification_level=2, created_by=str(uid),
+                        title="fin_rc_sse.md", file_hash=f"hfrc_{doc_fin_rc_id.hex}",
+                        raw_oss_url="https://oss.invalid/fin_rc_sse.md", department_id=dept_id,
+                        department_path=dept_path, category="技术规范", tags=[],
+                        overall_status="running", current_step_index=1, pipeline_steps=default_waiting_steps, is_active=False,
+                    ),
+                    Document(
+                        id=doc_sup_dup_id, tenant_id=t_id, kb_id=kb_id, classification_level=2, created_by=str(uid),
+                        title="sup_dup_sse.md", file_hash=f"hsdup_{doc_sup_dup_id.hex}",
+                        raw_oss_url="https://oss.invalid/sup_dup_sse.md", department_id=dept_id,
+                        department_path=dept_path, category="技术规范", tags=[],
+                        overall_status="running", current_step_index=1, pipeline_steps=default_waiting_steps, is_active=False,
+                    ),
+                ])
+                await db.commit()
+
+            # 20.1 并发原子 Lua 编号写入校验（无 [6, 5] 乱序）
+            await asyncio.gather(*[
+                (worker_b_mgr if i % 2 == 0 else pipeline_manager).broadcast(
+                    str(doc_concurrent_id), "step_progress", {"step": 1, "status": "running", "seq": i}
+                )
+                for i in range(12)
+            ])
+            raw_list = await get_redis_client().lrange(pipeline_manager._events_key(str(doc_concurrent_id)), 0, -1)
+            redis_ids = [int(json.loads(x)["id"]) for x in raw_list]
+            assert redis_ids == list(range(1, 13)), f"Redis Lua 原子列表顺序异常: {redis_ids}"
+
+            # 20.2 双进程交错广播（远端 B 编号 n 后本进程 A 立刻编号 n+1 触发本地唤醒）
+            stream_ready = asyncio.Event()
+
+            async def _interleaved_producer():
+                await asyncio.wait_for(stream_ready.wait(), timeout=5.0)
+                await worker_b_mgr.broadcast(str(doc_sse_id), "step_progress", {"step": 1, "status": "completed", "src": "B1"})
+                await pipeline_manager.broadcast(str(doc_sse_id), "step_progress", {"step": 2, "status": "completed", "src": "A2"})
+                await worker_b_mgr.broadcast(str(doc_sse_id), "step_progress", {"step": 3, "status": "completed", "src": "B3"})
+                await worker_b_mgr.broadcast(str(doc_sse_id), "step_progress", {"step": 4, "status": "completed", "src": "B4"})
+                await pipeline_manager.broadcast(str(doc_sse_id), "step_progress", {"step": 5, "status": "completed", "src": "A5"})
+                async with AsyncSessionLocal() as db:
+                    d_sse = await db.get(Document, doc_sse_id)
+                    d_sse.overall_status = "active"
+                    d_sse.is_active = True
+                    await db.commit()
+                await worker_b_mgr.broadcast(str(doc_sse_id), "pipeline_completed", {"doc_id": str(doc_sse_id), "src": "B6"})
+
+            prod_task = asyncio.create_task(_interleaved_producer())
+            sse_status, frames = await _stream_asgi_sse(
+                app,
+                f"/api/v1/documents/{doc_sse_id}/events",
+                headers,
+                on_frame=lambda _f: stream_ready.set(),
+                stop_on_terminal=True,
+            )
+            await prod_task
+
+            assert sse_status == 200
+            assert frames[0]["event"] == "initial_state"
+            live_frames = frames[1:]
+            assert [f["id"] for f in live_frames] == [1, 2, 3, 4, 5, 6], f"交错推流丢帧或乱序: {live_frames}"
+            assert [f["data"]["src"] for f in live_frames] == ["B1", "A2", "B3", "B4", "A5", "B6"]
+
+            # 20.3 真实前端 stop_on_terminal=True：先 pipeline_failed -> POST /retry -> 旧 Last-Event-ID 续传绝不吐出旧 pipeline_failed
+            await worker_b_mgr.broadcast(str(doc_retry_id), "step_progress", {"step": 1, "status": "completed"})
+            await worker_b_mgr.broadcast(str(doc_retry_id), "step_progress", {"step": 2, "status": "completed"})
+            await worker_b_mgr.broadcast(str(doc_retry_id), "pipeline_failed", {"doc_id": str(doc_retry_id), "step": 3, "error": "首轮失败"})
+
+            async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
+                with patch("rag_kb.api.routes.ingest_queue_service.enqueue_ingest_task", new=AsyncMock(return_value="retry-msg-1")):
+                    r_retry = await client.post(
+                        f"/api/v1/documents/{doc_retry_id}/retry",
+                        json={"from_step": 1},
+                        headers=headers,
+                    )
+            assert r_retry.status_code == 200, r_retry.text
+            await worker_b_mgr.broadcast(str(doc_retry_id), "step_progress", {"step": 1, "status": "running", "round": 2})
+
+            round2_seen = asyncio.Event()
+
+            async def _finish_round_2():
+                await asyncio.wait_for(round2_seen.wait(), timeout=5.0)
+                await worker_b_mgr.broadcast(str(doc_retry_id), "step_progress", {"step": 11, "status": "completed", "round": 2})
+                async with AsyncSessionLocal() as db:
+                    dr = await db.get(Document, doc_retry_id)
+                    dr.overall_status = "active"
+                    dr.is_active = True
+                    await db.commit()
+                await pipeline_manager.broadcast(str(doc_retry_id), "pipeline_completed", {"doc_id": str(doc_retry_id), "round": 2})
+
+            fin_task = asyncio.create_task(_finish_round_2())
+            retry_status, retry_frames = await _stream_asgi_sse(
+                app,
+                f"/api/v1/documents/{doc_retry_id}/events",
+                {**headers, "Last-Event-ID": "1"},
+                on_frame=lambda f: round2_seen.set() if f["id"] == 5 else None,
+                stop_on_terminal=True,
+            )
+            await fin_task
+
+            assert retry_status == 200
+            assert "pipeline_failed" not in [f["event"] for f in retry_frames], f"绝不可向前端发出已被重试取代的旧终态: {retry_frames}"
+            assert [f["id"] for f in retry_frames] == [4, 5, 6, 7], f"重试续传应直接从新一轮 pipeline_queued 推进至终态: {retry_frames}"
+            assert [f["event"] for f in retry_frames] == [
+                "pipeline_queued",
+                "step_progress",
+                "step_progress",
+                "pipeline_completed",
+            ]
+            assert retry_frames[-1]["data"]["round"] == 2
+
+            # 20.4a 序号过期重置（客户端持有旧游标 Last-Event-ID=50，Redis 过期重发号 id=1, 2）-> 首帧重同步 initial_state 并续收 id=3, 4
+            redis_cli = get_redis_client()
+            await redis_cli.delete(
+                pipeline_manager._epoch_key(str(doc_reset_id)),
+                pipeline_manager._seq_key(str(doc_reset_id)),
+                pipeline_manager._events_key(str(doc_reset_id)),
+            )
+            await worker_b_mgr.broadcast(str(doc_reset_id), "step_progress", {"step": 1, "status": "completed"})
+            await worker_b_mgr.broadcast(str(doc_reset_id), "step_progress", {"step": 2, "status": "running"})
+
+            reset_synced = asyncio.Event()
+
+            async def _produce_after_reset():
+                await asyncio.wait_for(reset_synced.wait(), timeout=5.0)
+                await worker_b_mgr.broadcast(str(doc_reset_id), "step_progress", {"step": 3, "status": "completed"})
+                async with AsyncSessionLocal() as db:
+                    d_rst = await db.get(Document, doc_reset_id)
+                    d_rst.overall_status = "active"
+                    d_rst.is_active = True
+                    await db.commit()
+                await worker_b_mgr.broadcast(str(doc_reset_id), "pipeline_completed", {"doc_id": str(doc_reset_id)})
+
+            rst_task = asyncio.create_task(_produce_after_reset())
+            rst_status, rst_frames = await _stream_asgi_sse(
+                app,
+                f"/api/v1/documents/{doc_reset_id}/events",
+                {**headers, "Last-Event-ID": "50"},
+                on_frame=lambda f: reset_synced.set() if f["event"] == "initial_state" else None,
+                stop_on_terminal=True,
+            )
+            await rst_task
+
+            assert rst_status == 200
+            assert rst_frames[0]["event"] == "initial_state"
+            assert rst_frames[0]["id"] == 2
+            assert rst_frames[0]["data"]["current_step_index"] == 2
+            assert [f["id"] for f in rst_frames[1:]] == [3, 4]
+            assert [f["event"] for f in rst_frames[1:]] == ["step_progress", "pipeline_completed"]
+
+            # 20.4b LTRIM 裁剪产生历史缺口（min_id=10 > since_id=2 + 1）-> 首帧立即下发 initial_state 重同步快照
+            await redis_cli.set(pipeline_manager._epoch_key(str(doc_gap_id)), "ep-gap-test", ex=3600)
+            await redis_cli.set(pipeline_manager._seq_key(str(doc_gap_id)), "11", ex=3600)
+            await redis_cli.delete(pipeline_manager._events_key(str(doc_gap_id)))
+            await redis_cli.rpush(
+                pipeline_manager._events_key(str(doc_gap_id)),
+                json.dumps({"id": 10, "event": "step_progress", "data": {"step": 5, "status": "completed"}}),
+                json.dumps({"id": 11, "event": "step_progress", "data": {"step": 6, "status": "running"}}),
+            )
+            gap_synced = asyncio.Event()
+
+            async def _produce_after_gap():
+                await asyncio.wait_for(gap_synced.wait(), timeout=5.0)
+                async with AsyncSessionLocal() as db:
+                    d_gap = await db.get(Document, doc_gap_id)
+                    d_gap.overall_status = "active"
+                    d_gap.is_active = True
+                    await db.commit()
+                await worker_b_mgr.broadcast(str(doc_gap_id), "pipeline_completed", {"doc_id": str(doc_gap_id)})
+
+            gap_task = asyncio.create_task(_produce_after_gap())
+            gap_status, gap_frames = await _stream_asgi_sse(
+                app,
+                f"/api/v1/documents/{doc_gap_id}/events",
+                {**headers, "Last-Event-ID": "2"},
+                on_frame=lambda f: gap_synced.set() if f["event"] == "initial_state" else None,
+                stop_on_terminal=True,
+            )
+            await gap_task
+
+            assert gap_status == 200
+            assert gap_frames[0]["event"] == "initial_state"
+            assert gap_frames[0]["id"] == 11
+            assert gap_frames[0]["data"]["current_step_index"] == 6
+            assert gap_frames[-1]["event"] == "pipeline_completed"
+
+            # 20.5 运行中跨进程刷新不倒退：PG 为 running/step=1，Redis 已发第 1..4 步 completed + 第 5 步 running，清空本进程状态
+            for step_i in range(1, 5):
+                await worker_b_mgr.broadcast(str(doc_refresh_id), "step_progress", {"step": step_i, "status": "completed"})
+            await worker_b_mgr.broadcast(str(doc_refresh_id), "step_progress", {"step": 5, "status": "running"})
+            pipeline_manager.drop_state(str(doc_refresh_id))
+
+            async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
+                r_ref = await client.get(f"/api/v1/documents/{doc_refresh_id}/status", headers=headers)
+            assert r_ref.status_code == 200, r_ref.text
+            ref_body = r_ref.json()
+            assert ref_body["overall_status"] == "running"
+            assert ref_body["current_step_index"] == 5
+            assert [ref_body["steps"][i]["status"] for i in range(4)] == ["completed"] * 4
+            assert ref_body["steps"][4]["status"] == "running"
+
+            ref_sse_ready = asyncio.Event()
+
+            async def _finish_refresh_doc():
+                await asyncio.wait_for(ref_sse_ready.wait(), timeout=5.0)
+                async with AsyncSessionLocal() as db:
+                    d_rf = await db.get(Document, doc_refresh_id)
+                    d_rf.overall_status = "active"
+                    d_rf.is_active = True
+                    await db.commit()
+                await worker_b_mgr.broadcast(str(doc_refresh_id), "pipeline_completed", {"doc_id": str(doc_refresh_id)})
+
+            rf_task = asyncio.create_task(_finish_refresh_doc())
+            rf_status, rf_frames = await _stream_asgi_sse(
+                app,
+                f"/api/v1/documents/{doc_refresh_id}/events",
+                headers,
+                on_frame=lambda f: ref_sse_ready.set() if f["event"] == "initial_state" else None,
+                stop_on_terminal=True,
+            )
+            await rf_task
+
+            assert rf_status == 200
+            assert rf_frames[0]["event"] == "initial_state"
+            assert rf_frames[0]["id"] == 5
+            assert rf_frames[0]["data"]["overall_status"] == "running"
+            assert rf_frames[0]["data"]["current_step_index"] == 5
+            assert [rf_frames[0]["data"]["steps"][i]["status"] for i in range(4)] == ["completed"] * 4
+            assert rf_frames[0]["data"]["steps"][4]["status"] == "running"
+            assert rf_frames[-1]["event"] == "pipeline_completed"
+
+            # 20.6 真实独立 OS Python 子进程跨进程连接本地 Redis 推送进度与终态，主进程 /events 实时完整收到
+            subproc_ready = asyncio.Event()
+            backend_src_dir = str(Path(__file__).resolve().parents[1] / "src")
+            child_script = (
+                "import asyncio, os, sys, uuid\n"
+                "if os.name == 'nt':\n"
+                "    asyncio.set_event_loop_policy(asyncio.WindowsSelectorEventLoopPolicy())\n"
+                "from rag_kb.api.sse import pipeline_manager\n"
+                "from rag_kb.core.redis_client import close_redis_clients\n"
+                "from rag_kb.db.models import Document\n"
+                "from rag_kb.db.session import AsyncSessionLocal, engine\n"
+                "async def _run():\n"
+                "    did = os.environ['SUBPROC_DOC_ID']\n"
+                "    pid = os.getpid()\n"
+                "    await pipeline_manager.broadcast(did, 'step_progress', {'step': 1, 'status': 'completed', 'child_pid': pid})\n"
+                "    await pipeline_manager.broadcast(did, 'step_progress', {'step': 2, 'status': 'completed', 'child_pid': pid})\n"
+                "    async with AsyncSessionLocal() as db:\n"
+                "        d = await db.get(Document, uuid.UUID(did))\n"
+                "        d.overall_status = 'active'\n"
+                "        d.is_active = True\n"
+                "        await db.commit()\n"
+                "    await pipeline_manager.broadcast(did, 'pipeline_completed', {'doc_id': did, 'child_pid': pid})\n"
+                "    await close_redis_clients()\n"
+                "    await engine.dispose()\n"
+                "    print(f'CHILD_PID={pid}', flush=True)\n"
+                "asyncio.run(_run())\n"
+            )
+            child_env = dict(os.environ)
+            child_env["PYTHONPATH"] = backend_src_dir + (os.pathsep + child_env["PYTHONPATH"] if child_env.get("PYTHONPATH") else "")
+            child_env["SUBPROC_DOC_ID"] = str(doc_subproc_id)
+            child_pid_box: List[int] = []
+
+            async def _spawn_os_child_producer():
+                await asyncio.wait_for(subproc_ready.wait(), timeout=5.0)
+                proc = await asyncio.to_thread(
+                    subprocess.run,
+                    [sys.executable, "-c", child_script],
+                    capture_output=True,
+                    text=True,
+                    env=child_env,
+                    timeout=30,
+                )
+                assert proc.returncode == 0, f"子进程推流失败: stdout={proc.stdout!r}, stderr={proc.stderr!r}"
+                for line in (proc.stdout or "").splitlines():
+                    if line.startswith("CHILD_PID="):
+                        child_pid_box.append(int(line.split("=", 1)[1].strip()))
+
+            child_task = asyncio.create_task(_spawn_os_child_producer())
+            sub_status, sub_frames = await _stream_asgi_sse(
+                app,
+                f"/api/v1/documents/{doc_subproc_id}/events",
+                headers,
+                on_frame=lambda f: subproc_ready.set() if f["event"] == "initial_state" else None,
+                stop_on_terminal=True,
+                timeout=35.0,
+            )
+            await child_task
+
+            assert sub_status == 200
+            assert len(child_pid_box) == 1 and child_pid_box[0] != os.getpid(), f"子进程 PID 校验失败: {child_pid_box}"
+            real_child_pid = child_pid_box[0]
+            assert sub_frames[0]["event"] == "initial_state"
+            sub_live = sub_frames[1:]
+            assert [f["event"] for f in sub_live] == ["step_progress", "step_progress", "pipeline_completed"]
+            assert [f["id"] for f in sub_live] == [1, 2, 3]
+            assert all(f["data"].get("child_pid") == real_child_pid for f in sub_live)
+
+            # 20.7 Gap-2 只删 seq_key（保留 epoch 与 events 列表 1..10）：未发新事件识别 need_resync=True/latest_id=0；发新事件原子清旧列表切新世代
+            for seq_i in range(1, 11):
+                await worker_b_mgr.broadcast(str(doc_delseq_id), "step_progress", {"step": 1, "status": "running", "n": seq_i})
+            old_delseq_epoch = await redis_cli.get(pipeline_manager._epoch_key(str(doc_delseq_id)))
+            assert old_delseq_epoch
+            await redis_cli.delete(pipeline_manager._seq_key(str(doc_delseq_id)))
+
+            polled_ep, polled_latest, polled_resync, polled_evts = await pipeline_manager.poll_events_async(
+                str(doc_delseq_id), since_id=10
+            )
+            assert polled_resync is True and polled_latest == 0 and polled_ep is None and polled_evts == []
+
+            await worker_b_mgr.broadcast(str(doc_delseq_id), "step_progress", {"step": 1, "status": "running", "fresh": True})
+            new_delseq_epoch = await redis_cli.get(pipeline_manager._epoch_key(str(doc_delseq_id)))
+            assert new_delseq_epoch and new_delseq_epoch != old_delseq_epoch
+            delseq_raw_list = await redis_cli.lrange(pipeline_manager._events_key(str(doc_delseq_id)), 0, -1)
+            assert len(delseq_raw_list) == 1 and int(json.loads(delseq_raw_list[0])["id"]) == 1
+
+            # 20.8 Gap-2 等号游标 + 模拟 frontend/src/api/documents.ts:192-196 二次断线重连不漏挂起态
+            from rag_kb.graph.build import delete_doc_checkpoint, get_ingest_graph, init_postgres_checkpointer
+
+            await init_postgres_checkpointer()
+            eq_state = get_default_state(
+                doc_id=str(doc_eq_id),
+                file_name="equal_cursor_reconnect.md",
+                department=dept_path,
+                tenant_id=t_id,
+                kb_id=str(kb_id),
+                kb_name=env["kb_name"],
+                classification_level=2,
+                created_by=str(uid),
+                uploader_clearance=2,
+            )
+            eq_state["md_content"] = "# 等号游标二次重连测试"
+            eq_state["resume_from_step"] = 7
+            eq_state["pending_reviews"] = [
+                {
+                    "item_id": "tbl_eq_0",
+                    "doc_id": str(doc_eq_id),
+                    "type": "table",
+                    "title": "等号游标待审表",
+                    "page_idx": 0,
+                    "display_page": 1,
+                    "asset_url": "",
+                    "vlm_description": "初版描述",
+                    "user_description": "初版描述",
+                    "status": "pending",
+                }
+            ]
+            async with AsyncSessionLocal() as db:
+                db.add(
+                    Document(
+                        id=doc_eq_id, tenant_id=t_id, kb_id=kb_id, classification_level=2, created_by=str(uid),
+                        title="equal_cursor_reconnect.md", file_hash=f"heq_{doc_eq_id.hex}",
+                        raw_oss_url="https://oss.invalid/equal_cursor.md", department_id=dept_id,
+                        department_path=dept_path, category="技术规范", tags=[],
+                        overall_status="running", current_step_index=1, pipeline_steps=eq_state["steps"], is_active=False,
+                    )
+                )
+                await db.commit()
+
+            try:
+                js_last_event_id = 5
+
+                def _apply_documents_ts_cursor(frame_list: List[Dict[str, Any]]) -> None:
+                    nonlocal js_last_event_id
+                    for fr in frame_list:
+                        fid = fr.get("id")
+                        if fid is not None and int(fid) > js_last_event_id:
+                            js_last_event_id = int(fid)
+
+                for old_i in range(1, 6):
+                    await worker_b_mgr.broadcast(str(doc_eq_id), "step_progress", {"step": 1, "status": "running", "old": old_i})
+                await redis_cli.delete(pipeline_manager._seq_key(str(doc_eq_id)))
+
+                # 新世代先产生 id=1, 2
+                await worker_b_mgr.broadcast(str(doc_eq_id), "step_progress", {"step": 1, "status": "completed"})
+                await worker_b_mgr.broadcast(str(doc_eq_id), "step_progress", {"step": 2, "status": "running"})
+
+                eq_rc1_ready = asyncio.Event()
+
+                async def _produce_eq_rc1():
+                    await asyncio.wait_for(eq_rc1_ready.wait(), timeout=5.0)
+                    await worker_b_mgr.broadcast(str(doc_eq_id), "step_progress", {"step": 3, "status": "running"})
+
+                rc1_task = asyncio.create_task(_produce_eq_rc1())
+                rc1_status, rc1_frames = await _stream_asgi_sse(
+                    app,
+                    f"/api/v1/documents/{doc_eq_id}/events",
+                    {**headers, "Last-Event-ID": str(js_last_event_id)},
+                    on_frame=lambda f: eq_rc1_ready.set() if f["event"] == "initial_state" else None,
+                    stop_when=lambda f: f["event"] == "step_progress" and f["id"] == 3,
+                )
+                await rc1_task
+                _apply_documents_ts_cursor(rc1_frames)
+
+                assert rc1_status == 200
+                assert rc1_frames[0]["event"] == "initial_state" and rc1_frames[0]["id"] == 2
+                assert rc1_frames[1]["event"] == "step_progress" and rc1_frames[1]["id"] == 3
+                assert js_last_event_id == 5, f"模拟 documents.ts 单调游标规则，50/5->2,3 后客户端游标仍停在 5，实际: {js_last_event_id}"
+
+                # 断线期间新世代推进 id=4, 5 并在 id=5 挂起为 pending_review（latest_id == 5 == js_last_event_id 等号游标）
+                await worker_b_mgr.broadcast(str(doc_eq_id), "step_progress", {"step": 4, "status": "completed"})
+                async for _ in get_ingest_graph().astream(
+                    eq_state, config={"configurable": {"thread_id": str(doc_eq_id)}}, stream_mode=["values"]
+                ):
+                    pass
+                async with AsyncSessionLocal() as db:
+                    d_eq = await db.get(Document, doc_eq_id)
+                    d_eq.overall_status = IngestStatus.REVIEW.value
+                    d_eq.current_step_index = 7
+                    await db.commit()
+                await worker_b_mgr.broadcast(
+                    str(doc_eq_id),
+                    "review_required",
+                    {"doc_id": str(doc_eq_id), "pending_reviews": eq_state["pending_reviews"]},
+                )
+                assert int(await redis_cli.get(pipeline_manager._seq_key(str(doc_eq_id)))) == 5
+
+                # 第二次重连仍带 Last-Event-ID: 5（等号游标）：首帧必收 initial_state 修正为 pending_review，随后接收 id=6 pipeline_completed
+                eq_rc2_synced = asyncio.Event()
+
+                async def _finish_eq_rc2():
+                    await asyncio.wait_for(eq_rc2_synced.wait(), timeout=5.0)
+                    async with AsyncSessionLocal() as db:
+                        d_eq_fin = await db.get(Document, doc_eq_id)
+                        d_eq_fin.overall_status = "active"
+                        d_eq_fin.is_active = True
+                        await db.commit()
+                    await worker_b_mgr.broadcast(str(doc_eq_id), "pipeline_completed", {"doc_id": str(doc_eq_id)})
+
+                rc2_task = asyncio.create_task(_finish_eq_rc2())
+                rc2_status, rc2_frames = await _stream_asgi_sse(
+                    app,
+                    f"/api/v1/documents/{doc_eq_id}/events",
+                    {**headers, "Last-Event-ID": str(js_last_event_id)},
+                    on_frame=lambda f: eq_rc2_synced.set() if f["event"] == "initial_state" else None,
+                    stop_on_terminal=True,
+                )
+                await rc2_task
+                _apply_documents_ts_cursor(rc2_frames)
+
+                assert rc2_status == 200
+                assert rc2_frames[0]["event"] == "initial_state" and rc2_frames[0]["id"] == 5
+                assert rc2_frames[0]["data"]["overall_status"] == IngestStatus.REVIEW.value
+                assert rc2_frames[0]["data"]["requires_review"] is True
+                assert rc2_frames[-1]["event"] == "pipeline_completed" and rc2_frames[-1]["id"] == 6
+                assert js_last_event_id == 6
+            finally:
+                await delete_doc_checkpoint(str(doc_eq_id))
+
+            # 20.9a 普通重连时序保障：断线前已收 id=1,2；断线期间发 id=3 + PG 置 active + id=4 pipeline_completed
+            # 携带 Last-Event-ID: 2 重连时必须按序收到 [3, 4] (step_progress -> pipeline_completed)，而非被 initial_state 截断
+            await worker_b_mgr.broadcast(str(doc_fin_rc_id), "step_progress", {"step": 1, "status": "completed"})
+            await worker_b_mgr.broadcast(str(doc_fin_rc_id), "step_progress", {"step": 2, "status": "completed"})
+            await worker_b_mgr.broadcast(str(doc_fin_rc_id), "step_progress", {"step": 11, "status": "completed"})
+            async with AsyncSessionLocal() as db:
+                d_fin_rc = await db.get(Document, doc_fin_rc_id)
+                d_fin_rc.overall_status = "active"
+                d_fin_rc.is_active = True
+                await db.commit()
+            await worker_b_mgr.broadcast(str(doc_fin_rc_id), "pipeline_completed", {"doc_id": str(doc_fin_rc_id)})
+
+            fin_rc_status, fin_rc_frames = await _stream_asgi_sse(
+                app,
+                f"/api/v1/documents/{doc_fin_rc_id}/events",
+                {**headers, "Last-Event-ID": "2"},
+                stop_on_terminal=True,
+            )
+            assert fin_rc_status == 200
+            assert [f["id"] for f in fin_rc_frames] == [3, 4], f"普通重连应按序返回增量帧 [3, 4]: {fin_rc_frames}"
+            assert [f["event"] for f in fin_rc_frames] == ["step_progress", "pipeline_completed"]
+
+            # 20.9b 已被恢复取代的历史 duplicate_warning 弹窗过滤
+            await worker_b_mgr.broadcast(str(doc_sup_dup_id), "step_progress", {"step": 10, "status": "completed"})
+            await worker_b_mgr.broadcast(
+                str(doc_sup_dup_id),
+                "duplicate_warning",
+                {"doc_id": str(doc_sup_dup_id), "similarity": 0.96, "matched_doc_id": str(uuid.uuid4()), "matched_version": 1},
+            )
+            await worker_b_mgr.broadcast(
+                str(doc_sup_dup_id), "pipeline_resumed", {"doc_id": str(doc_sup_dup_id), "from_step": 11}
+            )
+            await worker_b_mgr.broadcast(str(doc_sup_dup_id), "step_progress", {"step": 11, "status": "completed"})
+            async with AsyncSessionLocal() as db:
+                d_sup_dup = await db.get(Document, doc_sup_dup_id)
+                d_sup_dup.overall_status = "active"
+                d_sup_dup.is_active = True
+                await db.commit()
+            await worker_b_mgr.broadcast(str(doc_sup_dup_id), "pipeline_completed", {"doc_id": str(doc_sup_dup_id)})
+
+            sup_dup_status, sup_dup_frames = await _stream_asgi_sse(
+                app,
+                f"/api/v1/documents/{doc_sup_dup_id}/events",
+                {**headers, "Last-Event-ID": "1"},
+                stop_on_terminal=True,
+            )
+            assert sup_dup_status == 200
+            assert "duplicate_warning" not in [f["event"] for f in sup_dup_frames], (
+                f"已被恢复取代的历史 duplicate_warning 绝不应再次弹出: {sup_dup_frames}"
+            )
+            assert [f["id"] for f in sup_dup_frames] == [3, 4, 5], f"重连应从 pipeline_resumed 推进至终态: {sup_dup_frames}"
+            assert [f["event"] for f in sup_dup_frames] == ["pipeline_resumed", "step_progress", "pipeline_completed"]
+        finally:
+            for did in all_sse_doc_ids:
+                await pipeline_manager.remove_pipeline_async(did)
+                worker_b_mgr.remove_pipeline(did)
+
+
+@pytest.mark.asyncio
+async def test_21_stage1_cross_origin_redirect_block_and_llm_error_sanitization():
+    """
+    阶段 1 回归 ⑥：敏感 POST 跨源重定向/协议降级拦截 + LLM 上游 500 响应原文脱敏：
+    1. http_pool.request_external("POST", ...) 遇跨源 307/308 或 https->http 降级立即抛 SSRFSecurityError，
+       且绝不发出第二跳请求重发请求体；
+    2. llm_gateway.chat 上游返回 HTTP 500 含敏感文本时，抛出的异常与日志及审计记录均不含上游响应原文。
+    """
+    import logging
+    import socket
+    from unittest.mock import AsyncMock
+    from rag_kb.core.config import ModelNodeConfig, ResilientLLMConfig
+    from rag_kb.core.llm.client import ResilientLLMGateway
+    from rag_kb.core.network.egress import SSRFSecurityError
+    from rag_kb.core.network.http_pool import request_external
+
+    seen_requests: List[tuple[str, str, bytes]] = []
+
+    def _redirect_handler(req: httpx.Request) -> httpx.Response:
+        seen_requests.append((req.method, str(req.url), req.content))
+        if str(req.url).endswith("/redirect-307"):
+            return httpx.Response(307, headers={"location": "https://evil.example.org/steal"})
+        if str(req.url).endswith("/redirect-308"):
+            return httpx.Response(308, headers={"location": "https://evil.example.org/steal"})
+        if str(req.url).endswith("/downgrade"):
+            return httpx.Response(307, headers={"location": "http://api.example.com/v1/downgrade"})
+        return httpx.Response(200, text="unexpected-second-hop")
+
+    def _fake_getaddrinfo(host, port, *args, **kwargs):
+        return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", int(port or 443)))]
+
+    mock_client = httpx.AsyncClient(transport=httpx.MockTransport(_redirect_handler), follow_redirects=False)
+    try:
+        with (
+            patch("rag_kb.core.network.egress.socket.getaddrinfo", side_effect=_fake_getaddrinfo),
+            patch("rag_kb.core.network.http_pool.get_external_http_client", return_value=mock_client),
+        ):
+            for target_url in (
+                "https://api.example.com/v1/redirect-307",
+                "https://api.example.com/v1/redirect-308",
+                "https://api.example.com/v1/downgrade",
+            ):
+                seen_requests.clear()
+                with pytest.raises(SSRFSecurityError):
+                    await request_external(
+                        "POST",
+                        target_url,
+                        headers={"Authorization": "Bearer secret-api-token"},
+                        json={"prompt": "sensitive-body-must-not-follow"},
+                    )
+                assert len(seen_requests) == 1, f"跨源/降级重定向绝不允许发出第二跳请求: {seen_requests}"
+    finally:
+        await mock_client.aclose()
+
+    # 21.2 llm_gateway.chat 上游 500 含敏感文本时，异常、日志、审计记录均不含上游响应原文
+    secret_marker = "UPSTREAM_RAW_SECRET_PAYLOAD_9F8E7D6C_SHOULD_NOT_LEAK"
+    gw = ResilientLLMGateway(
+        config=ResilientLLMConfig(
+            primary=ModelNodeConfig(
+                name="stage1-sanitize-node",
+                model="test-llm-model",
+                base_url="https://api.example.com/v1",
+                api_key="sk-stage1-test-key-0001",
+                backend="chat_completions",
+                is_active=True,
+            ),
+            fallbacks=[],
+        )
+    )
+
+    log_messages: List[str] = []
+
+    class _ListHandler(logging.Handler):
+        def emit(self, record: logging.LogRecord) -> None:
+            log_messages.append(self.format(record))
+
+    llm_logger = logging.getLogger("rag_kb.llm_gateway")
+    handler = _ListHandler()
+    llm_logger.addHandler(handler)
+    audit_mock = AsyncMock()
+    fake_500_resp = httpx.Response(
+        500,
+        text=f'{{"error": {{"message": "{secret_marker}", "detail": "internal-trace"}}}}',
+        request=httpx.Request("POST", "https://api.example.com/v1/chat/completions"),
+    )
+    try:
+        with (
+            patch("rag_kb.core.llm.client.request_external", new=AsyncMock(return_value=fake_500_resp)),
+            patch("rag_kb.core.llm.client.record_audit_log", new=audit_mock),
+        ):
+            with pytest.raises(RuntimeError) as exc_info:
+                await gw.chat(messages=[{"role": "user", "content": "hello"}])
+
+        assert secret_marker not in str(exc_info.value), f"异常消息泄露了上游响应原文: {exc_info.value}"
+        if exc_info.value.__cause__ is not None:
+            assert secret_marker not in str(exc_info.value.__cause__), "异常 __cause__ 泄露了上游响应原文"
+        assert len(log_messages) >= 1, "应记录上游失败脱敏日志"
+        assert all(secret_marker not in m for m in log_messages), f"日志泄露了上游响应原文: {log_messages}"
+        assert audit_mock.await_count >= 1
+        assert all(secret_marker not in repr(call) for call in audit_mock.await_args_list), "审计记录泄露了上游响应原文"
+    finally:
+        llm_logger.removeHandler(handler)
+
+    # 21.3 P0-① 预签名 URL 全链路零泄露（setup_logging(INFO) + 200 OK 下载日志 + 403 BaseNode exc_info traceback）
+    from rag_kb.core.logging.context import setup_logging
+    from rag_kb.core.network.http_pool import _SSRFSafeNetworkBackend
+    from rag_kb.graph.state import get_default_state
+    from rag_kb.nodes.base import BaseNode
+    from rag_kb.services.parser.mineru_adapter import mineru_adapter
+
+    signed_secret = "SIG_SECRET_TOKEN_8899"
+    signed_url = f"https://cdn.example.com/mineru/out.zip?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Signature={signed_secret}"
+    root_logger = logging.getLogger()
+    orig_root_level = root_logger.level
+    orig_root_handlers = list(root_logger.handlers)
+    captured_root_logs: List[str] = []
+
+    class _RootCaptureHandler(logging.Handler):
+        def emit(self, record: logging.LogRecord) -> None:
+            captured_root_logs.append(self.format(record))
+
+    root_capture = _RootCaptureHandler()
+    root_logger.addHandler(root_capture)
+    setup_logging(logging.INFO)
+
+    ok_client = httpx.AsyncClient(
+        transport=httpx.MockTransport(lambda req: httpx.Response(200, content=b"PK\x03\x04fake-zip", request=req)),
+        follow_redirects=False,
+    )
+    err403_client = httpx.AsyncClient(
+        transport=httpx.MockTransport(lambda req: httpx.Response(403, text="SignatureDoesNotMatch", request=req)),
+        follow_redirects=False,
+    )
+
+    class _DummySignedDownloadNode(BaseNode):
+        def __init__(self):
+            super().__init__(step_index=2, name="dummy_signed_download")
+
+        async def process(self, state, config=None, writer=None):
+            await mineru_adapter._download_result(signed_url, 10.0, "MinerU ZIP")
+            return state
+
+    try:
+        with patch("rag_kb.core.network.egress.socket.getaddrinfo", side_effect=_fake_getaddrinfo):
+            # (a) 200 OK 下载：全部 root 日志（含 httpx/httpcore）零泄露签名参数
+            captured_root_logs.clear()
+            with patch("rag_kb.core.network.http_pool.get_external_http_client", return_value=ok_client):
+                ok_resp = await mineru_adapter._download_result(signed_url, 10.0, "MinerU ZIP")
+            assert ok_resp.status_code == 200
+            assert all(signed_secret not in m and "X-Amz-Signature" not in m for m in captured_root_logs), (
+                f"200 下载日志泄露预签名参数: {captured_root_logs}"
+            )
+
+            # (b) 403 Forbidden 经 BaseNode(exc_info=True) 完整 traceback 格式化：日志与 state['error'] 零泄露签名参数
+            captured_root_logs.clear()
+            dummy_state = get_default_state(doc_id=str(uuid.uuid4()), file_name="signed_403.pdf")
+            with patch("rag_kb.core.network.http_pool.get_external_http_client", return_value=err403_client):
+                res_state = await _DummySignedDownloadNode()(dummy_state)
+            assert res_state.get("error"), "403 异常应写入 state['error']"
+            assert signed_secret not in str(res_state["error"]) and "X-Amz-Signature" not in str(res_state["error"])
+            assert len(captured_root_logs) >= 1
+            assert all(signed_secret not in m and "X-Amz-Signature" not in m for m in captured_root_logs), (
+                f"403 堆栈日志泄露预签名参数: {captured_root_logs}"
+            )
+    finally:
+        await ok_client.aclose()
+        await err403_client.aclose()
+        root_logger.removeHandler(root_capture)
+        root_logger.handlers[:] = orig_root_handlers
+        root_logger.setLevel(orig_root_level)
+
+    # 21.4 P1 真实 _SSRFSafeNetworkBackend.connect_tcp 单测
+    inner_backend = AsyncMock()
+    inner_backend.connect_tcp = AsyncMock(return_value="mock-tcp-stream")
+    ssrf_backend = _SSRFSafeNetworkBackend(inner_backend)
+
+    for blocked_ip in ("127.0.0.1", "169.254.169.254"):
+        inner_backend.connect_tcp.reset_mock()
+        with patch(
+            "rag_kb.core.network.egress.socket.getaddrinfo",
+            return_value=[(socket.AF_INET, socket.SOCK_STREAM, 6, "", (blocked_ip, 443))],
+        ):
+            with pytest.raises(SSRFSecurityError):
+                await ssrf_backend.connect_tcp("rebind.example.com", 443, timeout=5.0)
+        assert inner_backend.connect_tcp.await_count == 0, f"受限地址 {blocked_ip} 绝不可调用底层 connect_tcp"
+
+    inner_backend.connect_tcp.reset_mock()
+    with patch(
+        "rag_kb.core.network.egress.socket.getaddrinfo",
+        return_value=[(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 443))],
+    ):
+        conn = await ssrf_backend.connect_tcp("api.example.com", 443, timeout=5.0)
+    assert conn == "mock-tcp-stream"
+    assert inner_backend.connect_tcp.await_count == 1
+    tcp_args, tcp_kwargs = inner_backend.connect_tcp.await_args
+    assert tcp_args[0] == "93.184.216.34", f"connect_tcp 必须向底层传递字面量公网 IP，实际: {tcp_args!r}"
+    assert tcp_args[1] == 443
+    assert tcp_kwargs.get("timeout") == 5.0
+
+
+@pytest.mark.asyncio
+async def test_22_stage2_tantivy_bm25_four_channel_fail_closed_and_dual_stream_moderation(tmp_path):
+    """
+    阶段 2 回归验收：
+    22.1 四路召回通道 (dense / sparse / bm25 / hyde) 在空输入与非空输入且 authz_filter_spec=None 时立即 Fail-Closed 抛 ValueError，HyDE 零 LLM 调用；
+    22.2 Tantivy BM25 真实 Okapi 打分、提交后同步失败隔离与自愈、15 条 L4 饥饿回填零泄露、原地 SQL 改内容与知识库改名漂移对账、
+         连续 50 次热查 0 重建、HTTP 删除与末篇文档反向差集清空 (num_docs == 0)；
+    22.3 ahocorasick-rs 重叠命中/零宽与混淆变体/白名单目录加载，以及 StreamModerator 双流 (reasoning + message) PII 脱敏与推理通道跨分块凭据硬熔断。
+    """
+    from unittest.mock import AsyncMock
+    from rag_kb.api.deps import get_current_user_with_db
+    from rag_kb.core.security.aho_corasick import AhoCorasickAutomaton
+    from rag_kb.core.security.credential_guard import CREDENTIAL_FUSE_MESSAGE
+    from rag_kb.core.security.stream_moderation import FUSE_BREAKER_MESSAGE, StreamModerator
+    from rag_kb.services.pipeline.chunker import RawChunkData
+    from rag_kb.services.pipeline.update_service import update_service
+    from rag_search.bm25_index import (
+        bm25_index_manager,
+        get_bm25_stats,
+        get_tenant_index_dir,
+        reset_bm25_stats,
+    )
+    from rag_search.channels import hyde as hyde_channel
+
+    # 22.1 四路召回 Fail-Closed（含空输入与 HyDE 零 LLM 调用验证）
+    mock_hyde_llm = AsyncMock(side_effect=AssertionError("unauthorized hyde must never invoke LLM"))
+    with patch("rag_search.channels.hyde.llm_gateway.chat", new=mock_hyde_llm):
+        async with AsyncSessionLocal() as db:
+            for coro in (
+                dense_channel.search(db, [], top_k=5, authz_filter_spec=None),
+                dense_channel.search(db, _make_unit_vec(), top_k=5, authz_filter_spec=None),
+                sparse_channel.search(db, {}, top_k=5, authz_filter_spec=None),
+                sparse_channel.search(db, {"关键词": 1.0}, top_k=5, authz_filter_spec=None),
+                bm25_channel.search(db, "", top_k=5, authz_filter_spec=None),
+                bm25_channel.search(db, "分布式事务", top_k=5, authz_filter_spec=None),
+                hyde_channel.search(db, "", top_k=5, authz_filter_spec=None),
+                hyde_channel.search(db, "测试查询", top_k=5, authz_filter_spec=None),
+            ):
+                with pytest.raises(ValueError):
+                    await coro
+    assert mock_hyde_llm.await_count == 0
+
+    # 22.2 Tantivy BM25 全生命周期与安全性验证
+    dummy_vec = _make_unit_vec(0.6, 0.8)
+
+    async with _stage1_ephemeral_env() as env:
+        t_id, dept_id, dept_path = env["tenant_id"], env["dept_id"], env["dept_path"]
+        kb_id, uid, tok = env["kb_id"], env["user_id"], env["token"]
+        headers = {"Authorization": f"Bearer {tok}"}
+        app = _build_test_app()
+        transport = httpx.ASGITransport(app=app)
+        handle_key = (t_id, str(get_tenant_index_dir(t_id)))
+
+        async with AsyncSessionLocal() as db:
+            l2_ctx = await get_current_user_with_db(authorization=f"Bearer {tok}", db=db)
+
+        async def _ingest_doc(
+            doc_id: uuid.UUID, title: str, content: str, level: int = 2, uploader_clearance: int = 2,
+        ) -> None:
+            raw_hash = f"s2_{doc_id.hex}"
+            async with AsyncSessionLocal() as db:
+                db.add(
+                    Document(
+                        id=doc_id, tenant_id=t_id, kb_id=kb_id, classification_level=level, created_by=str(uid),
+                        title=title, file_hash=raw_hash, raw_oss_url=f"https://oss.invalid/{doc_id.hex}.md",
+                        department_id=dept_id, department_path=dept_path, category="技术规范", tags=[],
+                        overall_status="queued", current_step_index=1, is_active=False,
+                    )
+                )
+                await db.commit()
+            chunk = RawChunkData(chunk_index=0, chunk_label="正文1", content=content, page_idx=0)
+            async with AsyncSessionLocal() as db:
+                saved = await update_service.ingest_document_with_chunks(
+                    session=db,
+                    doc_id=doc_id,
+                    file_name=title,
+                    file_hash=raw_hash,
+                    raw_oss_url=f"https://oss.invalid/{doc_id.hex}.md",
+                    enhanced_md_oss_url=None,
+                    department_id=dept_id,
+                    department_path=dept_path,
+                    category="技术规范",
+                    tags=[],
+                    title_embedding=dummy_vec,
+                    chunks=[chunk],
+                    dense_embeddings=[dummy_vec],
+                    sparse_vectors=[{"词": 1.0}],
+                    tsv_strings=[tokenize.cut_for_index(content)],
+                    tenant_id=t_id,
+                    kb_id=kb_id,
+                    classification_level=level,
+                    created_by=str(uid),
+                    uploader_clearance=uploader_clearance,
+                )
+                assert saved.overall_status == "active" and saved.is_active is True
+
+        # (a) 首篇 L2 文档真实入库与 BM25 Okapi 正向得分校验（零 meta-doc 污染 num_docs）
+        doc1_id = uuid.uuid4()
+        await _ingest_doc(
+            doc1_id,
+            "分布式事务两阶段提交协议规范.md",
+            "分布式事务协调器通过准备阶段与提交阶段保障跨节点原子性",
+        )
+        async with AsyncSessionLocal() as db:
+            hits_1 = await bm25_channel.search(
+                db, tokenize.cut_for_index("分布式事务协调器 准备阶段 提交阶段"),
+                authz_filter_spec=l2_ctx, top_k=5,
+            )
+        assert [h["document_id"] for h in hits_1] == [str(doc1_id)]
+        assert hits_1[0]["score"] > 0
+        assert bm25_index_manager._handles[handle_key].index.searcher().num_docs == 1
+
+        # (b) 提交后同步失败隔离：ensure_synced 抛异常不影响 PG 提交，后续检索自动漂移对账自愈
+        doc2_id = uuid.uuid4()
+        with patch(
+            "rag_search.bm25_index.bm25_index_manager.ensure_synced",
+            new=AsyncMock(side_effect=RuntimeError("simulated tantivy lock timeout")),
+        ):
+            await _ingest_doc(
+                doc2_id,
+                "跨区容灾切换演练手册.md",
+                "多活数据中心通过流量调度网关实现秒级RTO切换",
+            )
+        async with AsyncSessionLocal() as db:
+            d2_pg = await db.get(Document, doc2_id)
+            assert d2_pg is not None and d2_pg.overall_status == "active" and d2_pg.is_active is True
+            hits_2 = await bm25_channel.search(
+                db, tokenize.cut_for_index("流量调度网关 秒级RTO切换"),
+                authz_filter_spec=l2_ctx, top_k=5,
+            )
+        assert str(doc2_id) in [h["document_id"] for h in hits_2]
+
+        # (c) 授权饥饿回填：3 篇 L2 + 15 篇高词频 L4 文档均含相同主题词，L2 查询 top_k=3 必须满额召回且 0 L4 泄露
+        starv_phrase = "零信任微隔离网关密钥轮换策略"
+        l2_starv_ids = {uuid.uuid4() for _ in range(3)}
+        l4_starv_ids = {uuid.uuid4() for _ in range(15)}
+        async with AsyncSessionLocal() as db:
+            for l2_id in l2_starv_ids:
+                db.add(Document(
+                    id=l2_id, tenant_id=t_id, kb_id=kb_id, classification_level=2, created_by=str(uid),
+                    title=f"L2_{l2_id.hex[:6]}.md", file_hash=f"hl2_{l2_id.hex}",
+                    raw_oss_url="https://oss.invalid/l2.md", department_id=dept_id,
+                    department_path=dept_path, category="技术规范", tags=[],
+                    overall_status="active", current_step_index=11, is_active=True,
+                ))
+            for l4_id in l4_starv_ids:
+                db.add(Document(
+                    id=l4_id, tenant_id=t_id, kb_id=kb_id, classification_level=4, created_by=str(uid),
+                    title=f"L4_{l4_id.hex[:6]}.md", file_hash=f"hl4_{l4_id.hex}",
+                    raw_oss_url="https://oss.invalid/l4.md", department_id=dept_id,
+                    department_path=dept_path, category="技术规范", tags=[],
+                    overall_status="active", current_step_index=11, is_active=True,
+                ))
+            await db.flush()
+            for l2_id in l2_starv_ids:
+                db.add(DocumentChunk(
+                    id=uuid.uuid4(), document_id=l2_id, chunk_index=0, chunk_label="正文1",
+                    content=starv_phrase, page_idx=0, department_path=dept_path,
+                    dense_embedding=dummy_vec, sparse_vector={"词": 1.0},
+                    tsv_content=func.to_tsvector("simple", tokenize.cut_for_index(starv_phrase)),
+                ))
+            for l4_id in l4_starv_ids:
+                l4_text = f"{starv_phrase} {starv_phrase} {starv_phrase}"
+                db.add(DocumentChunk(
+                    id=uuid.uuid4(), document_id=l4_id, chunk_index=0, chunk_label="正文1",
+                    content=l4_text, page_idx=0, department_path=dept_path,
+                    dense_embedding=dummy_vec, sparse_vector={"词": 1.0},
+                    tsv_content=func.to_tsvector("simple", tokenize.cut_for_index(l4_text)),
+                ))
+            await db.commit()
+
+        async with AsyncSessionLocal() as db:
+            starv_hits = await bm25_channel.search(
+                db, tokenize.cut_for_index(starv_phrase),
+                authz_filter_spec=l2_ctx, top_k=3,
+            )
+        starv_returned_ids = {h["document_id"] for h in starv_hits}
+        assert len(starv_hits) == 3, f"L2 饥饿回填应返回满额 3 条，实际: {starv_hits}"
+        assert starv_returned_ids == {str(i) for i in l2_starv_ids}
+        assert starv_returned_ids.isdisjoint({str(i) for i in l4_starv_ids})
+
+        # (d) 原地 SQL 改切片内容与知识库改名漂移对账
+        async with AsyncSessionLocal() as db:
+            await db.execute(
+                text("UPDATE rag_document_chunks SET content = '异构算力集群RDMA无损网络拥塞控制' WHERE document_id = :did"),
+                {"did": doc1_id},
+            )
+            await db.commit()
+            rdma_hits = await bm25_channel.search(
+                db, tokenize.cut_for_index("RDMA无损网络拥塞控制"),
+                authz_filter_spec=l2_ctx, top_k=5,
+            )
+            assert str(doc1_id) in [h["document_id"] for h in rdma_hits]
+
+            await db.execute(
+                text("UPDATE knowledge_bases SET name = '星河超算架构专库' WHERE id = :kid"),
+                {"kid": kb_id},
+            )
+            await db.commit()
+            kb_hits = await bm25_channel.search(
+                db, tokenize.cut_for_index("星河超算架构专库"),
+                authz_filter_spec=l2_ctx, top_k=5,
+            )
+            assert len(kb_hits) >= 1 and all(h["kb_name"] == "星河超算架构专库" for h in kb_hits)
+
+        # (e) 连续 50 次热查零重建
+        reset_bm25_stats(t_id)
+        async with AsyncSessionLocal() as db:
+            for _ in range(50):
+                await bm25_channel.search(
+                    db, tokenize.cut_for_index("RDMA无损网络拥塞控制"),
+                    authz_filter_spec=l2_ctx, top_k=5,
+                )
+        bm25_stats = get_bm25_stats(t_id)
+        assert bm25_stats["search_calls"] == 50
+        assert bm25_stats["hot_rebuilds"] == 0
+        assert bm25_stats["init_builds"] == 0
+
+        # (f) HTTP 删除单篇文档即时失效 + 末篇文档删除后反向差集清空 (num_docs == 0)
+        async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
+            r_del = await client.delete(f"/api/v1/documents/{doc1_id}", headers=headers)
+            assert r_del.status_code == 200, r_del.text
+
+        async with AsyncSessionLocal() as db:
+            after_del_1 = await bm25_channel.search(
+                db, tokenize.cut_for_index("RDMA无损网络拥塞控制"),
+                authz_filter_spec=l2_ctx, top_k=5,
+            )
+            assert str(doc1_id) not in [h["document_id"] for h in after_del_1]
+
+            await db.execute(delete(DocumentChunk).where(DocumentChunk.document_id.in_(
+                select(Document.id).where(Document.tenant_id == t_id)
+            )))
+            await db.execute(delete(Document).where(Document.tenant_id == t_id))
+            await db.commit()
+            after_del_all = await bm25_channel.search(
+                db, tokenize.cut_for_index("星河超算架构专库"),
+                authz_filter_spec=l2_ctx, top_k=5,
+            )
+            assert after_del_all == []
+        assert bm25_index_manager._handles[handle_key].index.searcher().num_docs == 0
+
+    # 22.3 ahocorasick-rs 重叠/混淆/白名单 与 双流 (reasoning + message) 脱敏及跨块凭据硬熔断
+    ac_overlap = AhoCorasickAutomaton(["系统提示", "提示词", "系统提示词"])
+    overlap_hits = ac_overlap.search("泄露系统提示词")
+    assert len(overlap_hits) == 3
+    assert {h[2] for h in overlap_hits} == {"系统提示", "提示词", "系统提示词"}
+
+    ac_confusable = AhoCorasickAutomaton(["系统根密码"])
+    assert ac_confusable.contains_any("系\u200b统\u200b根\u200b密\u200b码") is True
+    assert ac_confusable.contains_any("系.统.根.密.码") is True
+
+    (tmp_path / "custom.txt").write_text("违禁测试词\n放行白名单词\n", encoding="utf-8")
+    (tmp_path / "whitelist.txt").write_text("放行白名单词\n", encoding="utf-8")
+    ac_wl = AhoCorasickAutomaton()
+    assert ac_wl.load_from_directory(tmp_path) == 1
+    assert ac_wl.contains_any("违禁测试词") is True
+    assert ac_wl.contains_any("放行白名单词") is False
+
+    moderator = StreamModerator(automaton=ac_confusable)
+
+    async def _pii_dual_stream():
+        yield ("reasoning", "思考联系人手机 13812345678 ")
+        yield ("message", "正式回复手机 13987654321 ")
+
+    pii_reasoning, pii_message = [], []
+    async for evt, tok in moderator.filter_chat_stream(_pii_dual_stream()):
+        (pii_reasoning if evt == "reasoning" else pii_message).append(tok)
+    r_text, m_text = "".join(pii_reasoning), "".join(pii_message)
+    assert "13812345678" not in r_text and "138****5678" in r_text
+    assert "13987654321" not in m_text and "139****4321" in m_text
+
+    async def _cred_leak_reasoning_stream():
+        yield ("reasoning", "正在分析配置文件发现密钥信息：LTAI5tAbCdEf")
+        yield ("reasoning", "GhIjKlMnOpQr1234 继续排查")
+        yield ("message", "不应该输出的正式正文")
+
+    leak_events = [item async for item in moderator.filter_chat_stream(_cred_leak_reasoning_stream())]
+    leak_joined = "".join(tok for _, tok in leak_events)
+    assert "不应该输出的正式正文" not in leak_joined
+    assert "LTAI5tAbCdEfGhIjKlMnOpQr1234" not in leak_joined
+    assert CREDENTIAL_FUSE_MESSAGE in leak_joined
+
+    # (a) 逐字符流式输入长密钥赋值与长数据库连接串：触发凭据熔断且敏感前缀 0 字节外泄
+    for raw_text, forbidden_parts in (
+        (
+            "配置项 aws_secret_access_key = 'wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY' 结束",
+            ("aws_secret_access_key", "wJalr"),
+        ),
+        (
+            "连接 postgresql://rag_admin:ProdSecret2026@10.0.0.9:5432/rag_enterprise_prod 结束",
+            ("postgresql://", "ProdSecret"),
+        ),
+    ):
+        async def _char_stream(s: str = raw_text):
+            for ch in s:
+                yield ("message", ch)
+
+        evts = [item async for item in moderator.filter_chat_stream(_char_stream())]
+        joined = "".join(tok for _, tok in evts)
+        assert CREDENTIAL_FUSE_MESSAGE in joined, f"未触发凭据熔断: {raw_text!r} -> {joined!r}"
+        for part in forbidden_parts:
+            assert part not in joined, f"逐字符流式输出泄露了敏感片段 {part!r}: {joined!r}"
+
+    # (a2) 全矩阵含密码连接串逐字符流式检测（5 类 DSN × 2 通道 × 2 结尾 = 20 组，含前置长正常文本）+ 安全对照放行
+    long_prefix = "这是一段超过五十字符的安全前置正常回答用于填满默认缓冲窗口随后出现敏感连接串："
+    dsn_cases = (
+        "postgresql://rag_admin:ProdSecret2026@pg-primary",
+        "postgresql://rag_admin:ProdSecret2026@pg-primary:5432",
+        "redis://:ProdSecret2026@redis-main",
+        "rediss://:ProdSecret2026@redis-main:6379",
+        "rediss://default:ProdSecret2026@redis-main:6379/0",
+    )
+    dsn_forbidden = ("ProdSecret2026", "postgresql://", "redis://", "rediss://")
+    for dsn in dsn_cases:
+        for channel in ("reasoning", "message"):
+            for suffix in (" 结束", ""):
+                payload = f"{long_prefix}{dsn}{suffix}"
+
+                async def _dsn_char_stream(ch_name: str = channel, s: str = payload):
+                    for ch in s:
+                        yield (ch_name, ch)
+
+                evts = [item async for item in moderator.filter_chat_stream(_dsn_char_stream())]
+                joined = "".join(tok for _, tok in evts)
+                assert CREDENTIAL_FUSE_MESSAGE in joined, (
+                    f"未触发凭据熔断 ({channel}, suffix={suffix!r}): {dsn!r} -> {joined!r}"
+                )
+                for part in dsn_forbidden:
+                    assert part not in joined, (
+                        f"逐字符流式输出泄露 {part!r} ({channel}, suffix={suffix!r}): {joined!r}"
+                    )
+
+    for safe_text in (
+        "正常地址 redis://redis-main:6379/0 完毕",
+        "示例 postgresql://rag_admin:password@localhost:5432/db 完毕",
+    ):
+        async def _safe_char_stream(s: str = safe_text):
+            for ch in s:
+                yield ("message", ch)
+
+        safe_evts = [item async for item in moderator.filter_chat_stream(_safe_char_stream())]
+        safe_joined = "".join(tok for _, tok in safe_evts)
+        assert CREDENTIAL_FUSE_MESSAGE not in safe_joined, f"安全对照被误熔断: {safe_text!r} -> {safe_joined!r}"
+        assert safe_text in safe_joined, f"安全对照输出不完整: {safe_text!r} -> {safe_joined!r}"
+
+    # (b) 逐字符未闭合超限高危候选：超出候选窗口立即 Fail-Closed 且零外泄
+    async def _oversized_unclosed_secret_stream():
+        for ch in "配置 api_secret_key = '" + ("X" * 300):
+            yield ("message", ch)
+
+    over_evts = [item async for item in moderator.filter_chat_stream(_oversized_unclosed_secret_stream())]
+    over_joined = "".join(tok for _, tok in over_evts)
+    assert CREDENTIAL_FUSE_MESSAGE in over_joined
+    assert "api_secret_key" not in over_joined
+    assert "XXXX" not in over_joined
+
+    # (c) 逐字符流式邮箱：用户名 zhangsan 0 字节明文外泄，最终输出掩码邮箱
+    async def _char_email_stream():
+        for ch in "联系邮箱 zhangsan@corp.com 完毕":
+            yield ("message", ch)
+
+    email_evts = [item async for item in moderator.filter_chat_stream(_char_email_stream())]
+    email_joined = "".join(tok for _, tok in email_evts)
+    assert all("zhangsan" not in tok for _, tok in email_evts), f"单帧泄露明文邮箱用户名: {email_evts!r}"
+    assert "zhangsan" not in email_joined
+    assert "z******n@corp.com" in email_joined
+
+    # (d) 短 reasoning 命中立即阻断后续长 message 输出
+    async def _short_reasoning_fuse_stream():
+        yield ("reasoning", "内部系统根密码")
+        for _ in range(20):
+            yield ("message", "绝不可流出的正式长正文内容")
+
+    short_r_evts = [item async for item in moderator.filter_chat_stream(_short_reasoning_fuse_stream())]
+    short_r_joined = "".join(tok for _, tok in short_r_evts)
+    assert FUSE_BREAKER_MESSAGE in short_r_joined
+    assert "绝不可流出的正式长正文内容" not in short_r_joined
+
+
+@pytest.mark.asyncio
+async def test_23_stage2_bm25_100k_cold_build_large_backfill_and_cancel_lock_safety():
+    """
+    阶段 2 回归验收（大规模与并发取消安全）：
+    23.1 100,000 篇真实 PG 文档冷建（跨 32,767 参数限制）、33,000 候选回表与跨 35,000 并发升密饥饿回填；
+    23.2 等锁期间取消与写索引中途取消后，独立 OS 子进程再次获锁验证（0 fd 泄漏、写线程退出前不提前解锁）；
+    23.3 增量插入/更新/删除后与全新冷建的 Top-K 文档排名顺序 100% 一致性及分数对比。
+    """
+    import gc
+    import shutil
+    import subprocess
+    import sys
+    import threading
+    import time
+    from unittest.mock import AsyncMock
+
+    import rag_search.bm25_index as bm25_mod
+    from rag_kb.api.deps import get_current_user_with_db
+    from rag_search.bm25_index import (
+        bm25_index_manager,
+        close_bm25_indices,
+        get_bm25_stats,
+        get_tenant_index_dir,
+        reset_bm25_stats,
+        sync_tenant_bm25_after_commit,
+    )
+
+    backend_src_dir = str(Path(__file__).resolve().parents[1] / "src")
+    child_env = dict(os.environ)
+    child_env["PYTHONPATH"] = backend_src_dir + (os.pathsep + child_env["PYTHONPATH"] if child_env.get("PYTHONPATH") else "")
+
+    # 23.1 100,000 篇真实 PG 文档冷启动构建 + > 35,000 命中大批回填
+    async with _stage1_ephemeral_env() as env:
+        t_id, dept_id, dept_path = env["tenant_id"], env["dept_id"], env["dept_path"]
+        kb_id, uid, tok = env["kb_id"], env["user_id"], env["token"]
+        index_dir = get_tenant_index_dir(t_id)
+
+        async with AsyncSessionLocal() as db:
+            l2_ctx = await get_current_user_with_db(authorization=f"Bearer {tok}", db=db)
+            await db.execute(
+                text(
+                    """
+                    WITH gen AS (
+                        SELECT
+                            i,
+                            md5(:tid || ':d:' || i::text)::uuid AS doc_id,
+                            md5(:tid || ':c:' || i::text)::uuid AS chunk_id,
+                            CASE
+                                WHEN i <= 35000 THEN '量子密钥分发网关 量子密钥分发网关 量子密钥分发网关'
+                                WHEN i <= 35005 THEN '量子密钥分发网关'
+                                ELSE '常规工程归档记录'
+                            END AS body
+                        FROM generate_series(1, 100000) AS i
+                    ),
+                    ins_docs AS (
+                        INSERT INTO rag_documents (
+                            id, tenant_id, kb_id, classification_level, created_by,
+                            title, file_hash, raw_oss_url, department_id, department_path,
+                            category, tags, overall_status, current_step_index, pipeline_steps,
+                            version, is_active, created_at, updated_at
+                        )
+                        SELECT
+                            doc_id, :tid, :kb_id, 2, :uid,
+                            'bulk_' || i::text || '.md',
+                            'h100k_' || :tid || '_' || i::text,
+                            'https://oss.invalid/bulk/' || i::text || '.md',
+                            :dept_id, :dept_path,
+                            '技术规范', '[]'::jsonb, 'active', 11, '[]'::jsonb,
+                            1, TRUE, NOW(), NOW()
+                        FROM gen
+                    )
+                    INSERT INTO rag_document_chunks (
+                        id, document_id, chunk_index, chunk_label, content,
+                        is_code, is_table, dense_embedding, sparse_vector, tsv_content,
+                        page_idx, bbox, breadcrumb, department_path, created_at
+                    )
+                    SELECT
+                        chunk_id, doc_id, 0, '正文1', body,
+                        FALSE, FALSE, array_fill(0::real, ARRAY[1024])::vector(1024), '{}'::jsonb,
+                        to_tsvector('simple', body),
+                        0, '[]'::jsonb, '[]'::jsonb, :dept_path, NOW()
+                    FROM gen
+                    """
+                ),
+                {"tid": t_id, "kb_id": kb_id, "uid": str(uid), "dept_id": dept_id, "dept_path": dept_path},
+            )
+            await db.commit()
+
+        try:
+            close_bm25_indices(t_id)
+            shutil.rmtree(index_dir, ignore_errors=True)
+
+            async with AsyncSessionLocal() as db:
+                handle = await bm25_index_manager.ensure_synced(db, t_id, source="init")
+                assert handle.index.searcher().num_docs == 100000
+
+                q_tokens = tokenize.cut_for_index("量子密钥分发网关")
+                hits_33k = await bm25_channel.search(db, q_tokens, authz_filter_spec=l2_ctx, top_k=33000)
+                assert len(hits_33k) == 33000
+
+                expected_l2_5_ids = {
+                    str(r[0])
+                    for r in (
+                        await db.execute(
+                            text(
+                                "SELECT md5(:tid || ':d:' || i::text)::uuid "
+                                "FROM generate_series(35001, 35005) AS i"
+                            ),
+                            {"tid": t_id},
+                        )
+                    ).all()
+                }
+                elevated_flag = {"done": False}
+                orig_execute = db.execute
+
+                async def _execute_with_concurrent_elevation(*args, **kwargs):
+                    result = await orig_execute(*args, **kwargs)
+                    if not elevated_flag["done"]:
+                        elevated_flag["done"] = True
+                        async with AsyncSessionLocal() as elev_db:
+                            await elev_db.execute(
+                                text(
+                                    """
+                                    UPDATE rag_documents
+                                    SET classification_level = 4
+                                    WHERE tenant_id = :tid
+                                      AND id IN (
+                                          SELECT md5(:tid || ':d:' || i::text)::uuid
+                                          FROM generate_series(1, 35000) AS i
+                                      )
+                                    """
+                                ),
+                                {"tid": t_id},
+                            )
+                            await elev_db.commit()
+                    return result
+
+                # 保持 Tantivy 10 万篇旧索引且 allowed_doc_ids 含全部 10 万篇，在二次核验前并发将前 35,000 篇升为 L4
+                with (
+                    patch.object(bm25_index_manager, "ensure_synced", new=AsyncMock(return_value=handle)),
+                    patch.object(db, "execute", side_effect=_execute_with_concurrent_elevation),
+                ):
+                    backfill_hits = await bm25_channel.search(db, q_tokens, authz_filter_spec=l2_ctx, top_k=5)
+
+                assert elevated_flag["done"] is True
+                assert len(backfill_hits) == 5, f"跨 35,000 命中回填应精确返回 5 篇 L2，实际: {len(backfill_hits)}"
+                assert {h["document_id"] for h in backfill_hits} == expected_l2_5_ids
+                assert all(h["classification_level"] <= 2 for h in backfill_hits)
+        finally:
+            async with AsyncSessionLocal() as db:
+                doc_subq = select(Document.id).where(Document.tenant_id == t_id)
+                await db.execute(delete(DocumentChunk).where(DocumentChunk.document_id.in_(doc_subq)))
+                await db.execute(delete(Document).where(Document.tenant_id == t_id))
+                await db.commit()
+
+    # 23.2 等锁期间取消与写入中途取消后独立 OS 子进程再次获锁验证
+    dummy_vec = _make_unit_vec(0.6, 0.8)
+
+    async with _stage1_ephemeral_env() as env:
+        t_id, dept_id, dept_path = env["tenant_id"], env["dept_id"], env["dept_path"]
+        kb_id, uid, tok = env["kb_id"], env["user_id"], env["token"]
+        index_dir = get_tenant_index_dir(t_id)
+        index_dir_str = str(index_dir)
+
+        async def _seed_raw_doc(content: str, title: str) -> uuid.UUID:
+            did = uuid.uuid4()
+            async with AsyncSessionLocal() as db:
+                db.add(
+                    Document(
+                        id=did, tenant_id=t_id, kb_id=kb_id, classification_level=2, created_by=str(uid),
+                        title=title, file_hash=f"h23_{did.hex}", raw_oss_url=f"https://oss.invalid/{did.hex}.md",
+                        department_id=dept_id, department_path=dept_path, category="技术规范", tags=[],
+                        overall_status="active", current_step_index=11, is_active=True,
+                    )
+                )
+                await db.flush()
+                db.add(
+                    DocumentChunk(
+                        id=uuid.uuid4(), document_id=did, chunk_index=0, chunk_label="正文1",
+                        content=content, page_idx=0, department_path=dept_path,
+                        dense_embedding=dummy_vec, sparse_vector={"词": 1.0},
+                        tsv_content=func.to_tsvector("simple", tokenize.cut_for_index(content)),
+                    )
+                )
+                await db.commit()
+            return did
+
+        await _seed_raw_doc("基础初始文档内容", "base_doc.md")
+
+        lock_holder_script = (
+            "import sys\n"
+            "from pathlib import Path\n"
+            "from rag_search.bm25_index import _acquire_os_lock, _release_os_lock\n"
+            "fd = _acquire_os_lock(Path(sys.argv[1]))\n"
+            "print('LOCKED', flush=True)\n"
+            "sys.stdin.readline()\n"
+            "_release_os_lock(fd)\n"
+            "print('RELEASED', flush=True)\n"
+        )
+        lock_probe_script = (
+            "import sys, time\n"
+            "from pathlib import Path\n"
+            "from rag_search.bm25_index import _acquire_os_lock, _release_os_lock\n"
+            "t0 = time.monotonic()\n"
+            "fd = _acquire_os_lock(Path(sys.argv[1]))\n"
+            "elapsed = time.monotonic() - t0\n"
+            "_release_os_lock(fd)\n"
+            "print(f'ACQUIRED_OK:{elapsed:.3f}', flush=True)\n"
+        )
+        proc_a = subprocess.Popen(
+            [sys.executable, "-c", lock_holder_script, index_dir_str],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            env=child_env,
+        )
+        try:
+            ready_line = await asyncio.wait_for(asyncio.to_thread(proc_a.stdout.readline), timeout=15.0)
+            assert ready_line.strip() == "LOCKED", f"子进程 A 未能持锁: {ready_line!r}"
+
+            async with AsyncSessionLocal() as db:
+                wait_task = asyncio.create_task(bm25_index_manager.ensure_synced(db, t_id, source="search"))
+                await asyncio.sleep(0.15)
+                wait_task.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await wait_task
+
+            assert proc_a.stdin is not None
+            proc_a.stdin.write("release\n")
+            proc_a.stdin.flush()
+            out_a, err_a = await asyncio.to_thread(proc_a.communicate, None, 10.0)
+            assert proc_a.returncode == 0, f"子进程 A 释放失败: out={out_a!r}, err={err_a!r}"
+        finally:
+            if proc_a.poll() is None:
+                proc_a.kill()
+                await asyncio.to_thread(proc_a.wait, 5.0)
+
+        proc_b = await asyncio.to_thread(
+            subprocess.run,
+            [sys.executable, "-c", lock_probe_script, index_dir_str],
+            capture_output=True,
+            text=True,
+            env=child_env,
+            timeout=15.0,
+        )
+        assert proc_b.returncode == 0, f"子进程 B 获锁失败: out={proc_b.stdout!r}, err={proc_b.stderr!r}"
+        b_lines = [ln for ln in proc_b.stdout.splitlines() if ln.startswith("ACQUIRED_OK:")]
+        assert len(b_lines) == 1
+        assert float(b_lines[0].split(":", 1)[1]) < 3.0, f"子进程 B 获锁超时: {b_lines[0]}"
+
+        # 写入中途取消：确保写线程退出前绝不提前解锁
+        await _seed_raw_doc("写线程取消测试增量文档", "cancel_mid_write.md")
+        real_apply = bm25_mod._apply_diff_to_index
+        entered_evt = threading.Event()
+        exited_evt = threading.Event()
+
+        def _slow_apply(*args, **kwargs):
+            entered_evt.set()
+            try:
+                time.sleep(0.35)
+                return real_apply(*args, **kwargs)
+            finally:
+                exited_evt.set()
+
+        with patch("rag_search.bm25_index._apply_diff_to_index", side_effect=_slow_apply):
+            async with AsyncSessionLocal() as db:
+                write_task = asyncio.create_task(bm25_index_manager.ensure_synced(db, t_id, source="search"))
+                assert await asyncio.to_thread(entered_evt.wait, 5.0), "未进入 _apply_diff_to_index 写线程"
+                write_task.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await write_task
+                assert exited_evt.is_set() is True, "写线程尚未退出前绝不可提前释放锁或完成取消收口"
+
+        child_c_script = (
+            "import sys, time\n"
+            "from pathlib import Path\n"
+            "from rag_search.bm25_index import _acquire_os_lock, _open_index, _release_os_lock\n"
+            "p = Path(sys.argv[1])\n"
+            "t0 = time.monotonic()\n"
+            "fd = _acquire_os_lock(p)\n"
+            "elapsed = time.monotonic() - t0\n"
+            "try:\n"
+            "    idx = _open_index(p, create=False)\n"
+            "    idx.reload()\n"
+            "    ndocs = idx.searcher().num_docs\n"
+            "finally:\n"
+            "    _release_os_lock(fd)\n"
+            "print(f'CHILD_C_OK:{ndocs}:{elapsed:.3f}', flush=True)\n"
+        )
+        proc_c = await asyncio.to_thread(
+            subprocess.run,
+            [sys.executable, "-c", child_c_script, index_dir_str],
+            capture_output=True,
+            text=True,
+            env=child_env,
+            timeout=15.0,
+        )
+        assert proc_c.returncode == 0, f"子进程 C 失败: out={proc_c.stdout!r}, err={proc_c.stderr!r}"
+        c_lines = [ln for ln in proc_c.stdout.splitlines() if ln.startswith("CHILD_C_OK:")]
+        assert len(c_lines) == 1
+        _, c_ndocs, c_elapsed = c_lines[0].split(":")
+        assert int(c_ndocs) == 2
+        assert float(c_elapsed) < 3.0
+
+        # 23.3 增量插入/更新/删除后与全新冷建的 Top-K 排名一致性与分数对比
+        async with AsyncSessionLocal() as db:
+            l2_ctx = await get_current_user_with_db(authorization=f"Bearer {tok}", db=db)
+            doc_subq = select(Document.id).where(Document.tenant_id == t_id)
+            await db.execute(delete(DocumentChunk).where(DocumentChunk.document_id.in_(doc_subq)))
+            await db.execute(delete(Document).where(Document.tenant_id == t_id))
+            await db.commit()
+            await bm25_index_manager.ensure_synced(db, t_id, source="search")
+
+        d1 = await _seed_raw_doc("分布式存储 Raft 共识日志压缩 分布式存储 共识日志压缩 常规说明", "rank_1.md")
+        d2 = await _seed_raw_doc("分布式存储 Raft 共识日志压缩 常规说明 常规说明", "rank_2.md")
+        d3 = await _seed_raw_doc("分布式存储 日志压缩 归档", "rank_3.md")
+        d4 = await _seed_raw_doc("Raft 共识 临时草稿", "rank_4.md")
+        async with AsyncSessionLocal() as db:
+            await bm25_index_manager.ensure_synced(db, t_id, source="search")
+
+        d5 = await _seed_raw_doc("分布式存储 Raft 共识日志压缩 分布式存储 Raft 共识日志压缩 分布式存储 Raft 共识日志压缩", "rank_5.md")
+        async with AsyncSessionLocal() as db:
+            await db.execute(
+                text("UPDATE rag_document_chunks SET content = '分布式存储 Raft 共识日志压缩 快照回放 常规归档说明文档补充文本' WHERE document_id = :did"),
+                {"did": d2},
+            )
+            await db.execute(delete(DocumentChunk).where(DocumentChunk.document_id == d4))
+            await db.execute(delete(Document).where(Document.id == d4))
+            await db.commit()
+            await bm25_index_manager.ensure_synced(db, t_id, source="search")
+
+        async with AsyncSessionLocal() as db:
+            await db.execute(
+                text("UPDATE rag_document_chunks SET content = '分布式存储 常规归档 常规归档 常规归档 常规归档' WHERE document_id = :did"),
+                {"did": d3},
+            )
+            await db.commit()
+            await bm25_index_manager.ensure_synced(db, t_id, source="search")
+
+            rank_q = tokenize.cut_for_index("分布式存储 Raft 共识日志压缩")
+            inc_hits = await bm25_channel.search(db, rank_q, authz_filter_spec=l2_ctx, top_k=10)
+
+        inc_order = [h["document_id"] for h in inc_hits]
+        inc_scores = {h["document_id"]: float(h["score"]) for h in inc_hits}
+        assert len(inc_order) == 4 and set(inc_order) == {str(d1), str(d2), str(d3), str(d5)}
+
+        close_bm25_indices(t_id)
+        gc.collect()
+        shutil.rmtree(index_dir)
+        assert not index_dir.exists(), f"索引目录未彻底删除: {index_dir}"
+        reset_bm25_stats(t_id)
+        async with AsyncSessionLocal() as db:
+            await bm25_index_manager.ensure_synced(db, t_id, source="init")
+            assert get_bm25_stats(t_id)["init_builds"] == 1
+            fresh_hits = await bm25_channel.search(db, rank_q, authz_filter_spec=l2_ctx, top_k=10)
+
+        fresh_order = [h["document_id"] for h in fresh_hits]
+        fresh_scores = {h["document_id"]: float(h["score"]) for h in fresh_hits}
+        assert inc_order == fresh_order, f"增量与冷建排名不一致: inc={inc_order}, fresh={fresh_order}"
+        score_diffs = {did: round(inc_scores[did] - fresh_scores[did], 6) for did in inc_order}
+        print(f"[23.3 BM25 score comparison] inc={inc_scores} fresh={fresh_scores} diffs={score_diffs}")
+        assert all(inc_scores[did] > 0.0 and fresh_scores[did] > 0.0 for did in inc_order)
+
+        # 23.4 单连接池 (pool_size=1, max_overflow=0, pool_timeout=5) 混合事务 4 路并发冷查防死锁验证
+        from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
+        from rag_kb.db.session import engine as shared_engine
+
+        close_bm25_indices(t_id)
+        gc.collect()
+        shutil.rmtree(index_dir)
+        assert not index_dir.exists(), f"23.4 索引目录未彻底删除: {index_dir}"
+        reset_bm25_stats(t_id)
+
+        small_engine = create_async_engine(
+            shared_engine.url, pool_size=1, max_overflow=0, pool_timeout=5
+        )
+        SmallSession = async_sessionmaker(small_engine, class_=AsyncSession, expire_on_commit=False)
+        try:
+            async def _cold_search_no_tx():
+                async with SmallSession() as s:
+                    return await bm25_channel.search(s, rank_q, authz_filter_spec=l2_ctx, top_k=5)
+
+            async def _cold_search_in_tx():
+                async with SmallSession() as s:
+                    await s.execute(text("SELECT 1"))
+                    assert s.in_transaction() is True
+                    return await bm25_channel.search(s, rank_q, authz_filter_spec=l2_ctx, top_k=5)
+
+            concurrent_results = await asyncio.wait_for(
+                asyncio.gather(
+                    _cold_search_no_tx(),
+                    _cold_search_no_tx(),
+                    _cold_search_in_tx(),
+                    _cold_search_in_tx(),
+                ),
+                timeout=15.0,
+            )
+            assert len(concurrent_results) == 4
+            ref_ids = [h["document_id"] for h in concurrent_results[0]]
+            assert len(ref_ids) == 4
+            for res in concurrent_results[1:]:
+                assert [h["document_id"] for h in res] == ref_ids
+            assert get_bm25_stats(t_id)["init_builds"] == 1
+        finally:
+            await small_engine.dispose()
+
+        # 23.5 未提交写事务调用同步钩子/搜索后 rollback() 绝不污染共享索引
+        ghost_phrase = "未提交幽灵测试词组_ROLLBACK_ONLY_9981"
+        ghost_q = tokenize.cut_for_index(ghost_phrase)
+        ghost_doc_id = uuid.uuid4()
+        async with AsyncSessionLocal() as tx_db:
+            tx_db.add(
+                Document(
+                    id=ghost_doc_id, tenant_id=t_id, kb_id=kb_id, classification_level=2, created_by=str(uid),
+                    title="uncommitted_ghost.md", file_hash=f"h23_ghost_{ghost_doc_id.hex}",
+                    raw_oss_url=f"https://oss.invalid/{ghost_doc_id.hex}.md",
+                    department_id=dept_id, department_path=dept_path, category="技术规范", tags=[],
+                    overall_status="active", current_step_index=11, is_active=True,
+                )
+            )
+            await tx_db.flush()
+            tx_db.add(
+                DocumentChunk(
+                    id=uuid.uuid4(), document_id=ghost_doc_id, chunk_index=0, chunk_label="正文1",
+                    content=ghost_phrase, page_idx=0, department_path=dept_path,
+                    dense_embedding=dummy_vec, sparse_vector={"词": 1.0},
+                    tsv_content=func.to_tsvector("simple", ghost_q),
+                )
+            )
+            await tx_db.flush()
+            assert tx_db.in_transaction() is True
+            assert await sync_tenant_bm25_after_commit(tx_db, t_id) is False
+            assert await bm25_channel.search(tx_db, ghost_q, authz_filter_spec=l2_ctx, top_k=5) == []
+            await tx_db.rollback()
+
+        disk_idx = bm25_mod._open_index(index_dir, create=False)
+        try:
+            disk_idx.reload()
+            assert disk_idx.searcher().num_docs == 4, (
+                f"回滚后 Tantivy 磁盘索引 num_docs 应仍为 4，实际为 {disk_idx.searcher().num_docs}"
+            )
+        finally:
+            del disk_idx
+            gc.collect()
+
+        async with AsyncSessionLocal() as verify_db:
+            assert await bm25_channel.search(verify_db, ghost_q, authz_filter_spec=l2_ctx, top_k=5) == []
+            existing_hits = await bm25_channel.search(verify_db, rank_q, authz_filter_spec=l2_ctx, top_k=10)
+            assert {h["document_id"] for h in existing_hits} == {str(d1), str(d2), str(d3), str(d5)}
+
+        # 未显式 flush()（autoflush=True）回滚零污染
+        af_doc_id = uuid.uuid4()
+        async with AsyncSession(bind=shared_engine, autoflush=True, expire_on_commit=False) as af_db:
+            af_db.add(
+                Document(
+                    id=af_doc_id, tenant_id=t_id, kb_id=kb_id, classification_level=2, created_by=str(uid),
+                    title="unflushed_autoflush_ghost.md", file_hash=f"h23_af_{af_doc_id.hex}",
+                    raw_oss_url=f"https://oss.invalid/{af_doc_id.hex}.md",
+                    department_id=dept_id, department_path=dept_path, category="技术规范", tags=[],
+                    overall_status="active", current_step_index=11, is_active=True,
+                )
+            )
+            assert bool(af_db.new) is True
+            with patch.object(bm25_index_manager, "_tenant_sync_lock", side_effect=AssertionError("不应触发写锁")):
+                assert await sync_tenant_bm25_after_commit(af_db, t_id) is False
+                assert await bm25_channel.search(af_db, ghost_q, authz_filter_spec=l2_ctx, top_k=5) == []
+            await af_db.rollback()
+        af_disk_idx = bm25_mod._open_index(index_dir, create=False)
+        try:
+            af_disk_idx.reload()
+            assert af_disk_idx.searcher().num_docs == 4
+        finally:
+            del af_disk_idx
+            gc.collect()
+
+
+@pytest.mark.asyncio
+async def test_24_stage3_bm25_converged_flag_async_vlm_and_full_lifespan(tmp_path):
+    """
+    阶段 3 最终验收补齐：
+    24.1 BM25 missing_ids / drifted 未收敛时 converged=False 且 sync_tenant_bm25_after_commit 返回 False，恢复后收敛为 True；
+    24.2 独立异步 VLM 5 入口并发验证（零 requests 依赖、本地 Base64、SSRF 放行/拦截、表格空值防御、标题 # 剥离）；
+    24.3 完整 rag_kb.api.main.lifespan(app) 启停、/health 探针与退出后零资源泄漏/零 ResourceWarning。
+    """
+    import gc
+    import inspect
+    import shutil
+    import warnings
+    from unittest.mock import AsyncMock
+
+    import rag_kb.core.network.http_pool as http_pool
+    import rag_kb.services.parser.vlm_service as vlm_mod
+    import rag_search.bm25_index as bm25_mod
+    from rag_kb.api.main import create_app, lifespan
+    from rag_kb.core.network.egress import SSRFSecurityError
+    from rag_kb.graph.build import get_ingest_graph
+    from rag_kb.services.pipeline.ingest_queue import ingest_queue_service
+    from rag_search.bm25_index import (
+        bm25_index_manager,
+        close_bm25_indices,
+        get_tenant_index_dir,
+        sync_tenant_bm25_after_commit,
+    )
+
+    # 24.1 BM25 missing_ids / drifted 未收敛标志回归
+    t_id = f"s3_conv_{uuid.uuid4().hex[:8]}"
+    dept_id = uuid.uuid4()
+    kb_id = uuid.uuid4()
+    doc_id = uuid.uuid4()
+    dept_path = f"/{t_id}/技术部"
+    index_dir = get_tenant_index_dir(t_id)
+    dummy_vec = _make_unit_vec(0.6, 0.8)
+
+    async with AsyncSessionLocal() as db:
+        db.add(Department(id=dept_id, tenant_id=t_id, name="技术部", path=dept_path, sort_order=1, status="ACTIVE"))
+        await db.flush()
+        db.add(
+            KnowledgeBase(
+                id=kb_id, tenant_id=t_id, name=f"阶段3收敛库_{t_id}",
+                owner_department_id=dept_id, owner_dept_path=dept_path,
+                visibility="DEPARTMENT", min_classification_level=1,
+                default_doc_level=2, max_doc_level=4, status="ACTIVE",
+            )
+        )
+        await db.flush()
+        db.add(
+            Document(
+                id=doc_id, tenant_id=t_id, kb_id=kb_id, classification_level=2, created_by=str(uuid.uuid4()),
+                title="s3_conv_doc.md", file_hash=f"h24_{doc_id.hex}",
+                raw_oss_url=f"https://oss.invalid/{doc_id.hex}.md",
+                department_id=dept_id, department_path=dept_path, category="技术规范", tags=[],
+                overall_status="active", current_step_index=11, is_active=True,
+            )
+        )
+        await db.flush()
+        content = "阶段三收敛标志验证文档"
+        db.add(
+            DocumentChunk(
+                id=uuid.uuid4(), document_id=doc_id, chunk_index=0, chunk_label="正文1",
+                content=content, page_idx=0, department_path=dept_path,
+                dense_embedding=dummy_vec, sparse_vector={"词": 1.0},
+                tsv_content=func.to_tsvector("simple", tokenize.cut_for_index(content)),
+            )
+        )
+        await db.commit()
+
+    try:
+        close_bm25_indices(t_id)
+        gc.collect()
+        shutil.rmtree(index_dir, ignore_errors=True)
+
+        # Case A: missing_ids 非空
+        with patch.object(bm25_mod, "_fetch_chunks_for_docs", new=AsyncMock(return_value={})):
+            async with AsyncSessionLocal() as db:
+                assert await sync_tenant_bm25_after_commit(db, t_id) is False
+                handle_a = await bm25_index_manager.ensure_synced(db, t_id, source="hook")
+                assert handle_a.converged is False
+
+        # Case B: drifted 非空（必须在 RC 只读事务内触发 3 次重读漂移分支）
+        close_bm25_indices(t_id)
+        gc.collect()
+        shutil.rmtree(index_dir, ignore_errors=True)
+        sig_seq = 0
+
+        async def _drifting_sigs(_session, _tenant_id):
+            nonlocal sig_seq
+            sig_seq += 1
+            return {str(doc_id): f"drift_sig_{sig_seq}"}
+
+        with patch.object(bm25_mod, "_fetch_pg_doc_sigs", side_effect=_drifting_sigs):
+            async with AsyncSessionLocal() as db:
+                await db.execute(text("SELECT 1"))
+                assert db.in_transaction() is True
+                assert await sync_tenant_bm25_after_commit(db, t_id) is False
+                handle_b = bm25_index_manager._handles.get((t_id, str(index_dir)))
+                assert handle_b is not None and handle_b.converged is False
+                assert sig_seq >= 4
+                await db.rollback()
+
+        # Case C: 恢复正常后全量收敛
+        async with AsyncSessionLocal() as db:
+            assert await sync_tenant_bm25_after_commit(db, t_id) is True
+            handle_c = bm25_index_manager._handles.get((t_id, str(index_dir)))
+            assert handle_c is not None and handle_c.converged is True
+            assert str(doc_id) in (handle_c.synced_sigs or {})
+            assert handle_c.index.searcher().num_docs == 1
+    finally:
+        close_bm25_indices(t_id)
+        gc.collect()
+        shutil.rmtree(index_dir, ignore_errors=True)
+        async with AsyncSessionLocal() as db:
+            doc_subq = select(Document.id).where(Document.tenant_id == t_id)
+            await db.execute(delete(DocumentChunk).where(DocumentChunk.document_id.in_(doc_subq)))
+            await db.execute(delete(Document).where(Document.tenant_id == t_id))
+            await db.execute(delete(KnowledgeBase).where(KnowledgeBase.tenant_id == t_id))
+            await db.execute(delete(Department).where(Department.tenant_id == t_id))
+            await db.commit()
+
+    # 24.2 独立异步 VLM 5 入口专项验证
+    assert "requests" not in inspect.getsource(vlm_mod)
+    assert not hasattr(vlm_mod, "requests")
+
+    png_path = tmp_path / "sample.png"
+    png_path.write_bytes(TINY_PNG_BYTES)
+    expected_b64_uri = f"data:image/png;base64,{base64.b64encode(TINY_PNG_BYTES).decode('utf-8')}"
+    ctx = {"doc_name": "arch.md", "heading": "系统设计", "surrounding_text": "上下文", "title": "示例图表"}
+
+    async def _fake_chat(messages, **_kwargs):
+        content = messages[0]["content"]
+        text_part = content if isinstance(content, str) else content[0]["text"]
+        tag = text_part.splitlines()[0][:12]
+        return f"# 标题\n摘要:{tag}"
+
+    mock_chat = AsyncMock(side_effect=_fake_chat)
+    mock_ssrf = AsyncMock()
+    public_url = "https://public.example.com/flow.png"
+    signed_url = f"{public_url}?signed=1"
+
+    with (
+        patch.object(vlm_mod.llm_gateway, "chat", new=mock_chat),
+        patch.object(vlm_mod, "validate_outbound_url_async", new=mock_ssrf),
+        patch("rag_kb.utils.oss.oss_service.ensure_signed_url", return_value=signed_url) as mock_sign,
+    ):
+        res_img, res_flow, res_table, res_code, res_mermaid = await asyncio.gather(
+            vlm_mod.vlm_service.describe_image(str(png_path), ctx),
+            vlm_mod.vlm_service.describe_flowchart(public_url, ctx),
+            vlm_mod.vlm_service.describe_table("| 列A | 列B |\n|---|---|\n| 1 | 2 |", ctx, table_image_url=expected_b64_uri),
+            vlm_mod.vlm_service.describe_code("def add(a, b):\n    return a + b", "python", ctx),
+            vlm_mod.vlm_service.describe_flowchart_text("graph TD;\nA-->B;", ctx),
+        )
+        assert mock_ssrf.await_count == 1
+        assert mock_ssrf.await_args.args == (public_url,)
+        mock_sign.assert_called_once_with(public_url, expires=3600)
+
+    assert mock_chat.await_count == 5
+    for res in (res_img, res_flow, res_table, res_code, res_mermaid):
+        assert isinstance(res, str) and res.strip()
+    assert not res_img.startswith("#") and res_img.startswith("标题\n摘要:")
+    assert not res_flow.startswith("#")
+    assert not res_code.startswith("#")
+    assert not res_mermaid.startswith("#")
+
+    payload_dump = [str(call.kwargs.get("messages")) for call in mock_chat.await_args_list]
+    assert any(expected_b64_uri in p and "图片及上下文" in p for p in payload_dump)
+    assert any(signed_url in p and "业务流程图片" in p for p in payload_dump)
+    assert any(expected_b64_uri in p and "| 列A | 列B |" in p for p in payload_dump)
+    assert any("def add(a, b):" in p and "python" in p for p in payload_dump)
+    assert any("graph TD;" in p and "mermaid" in p for p in payload_dump)
+
+    with patch.object(vlm_mod.llm_gateway, "chat", new=mock_chat):
+        with pytest.raises(SSRFSecurityError):
+            await vlm_mod.vlm_service.describe_flowchart("http://127.0.0.1/internal.png", ctx)
+        with pytest.raises(RuntimeError):
+            await vlm_mod.vlm_service.describe_table("   ", ctx, table_image_url=None)
+    assert mock_chat.await_count == 5
+
+    # 24.3 完整 rag_kb.api.main.lifespan(app) 启停与零资源告警验证
+    test_app = create_app()
+    loop_id = id(asyncio.get_running_loop())
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always", ResourceWarning)
+        warnings.simplefilter("always", RuntimeWarning)
+        async with lifespan(test_app):
+            assert get_ingest_graph() is not None
+            assert ingest_queue_service._worker_task is not None
+            assert not ingest_queue_service._worker_task.done()
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=test_app), base_url="http://test") as client:
+                health_resp = await client.get("/health")
+                assert health_resp.status_code == 200
+                health_data = health_resp.json()
+                assert health_data["status"] == "ok"
+                assert health_data["db_status"] == "online"
+                assert health_data["redis_status"] == "online"
+        gc.collect()
+
+    non_resource_warnings = [w for w in caught if not issubclass(w.category, ResourceWarning)]
+    if non_resource_warnings:
+        print(f"[24.3 non-ResourceWarning] {[(w.category.__name__, str(w.message)) for w in non_resource_warnings]}")
+    resource_warnings = [w for w in caught if issubclass(w.category, ResourceWarning)]
+    assert resource_warnings == [], f"检测到未关闭资源告警: {[str(w.message) for w in resource_warnings]}"
+    assert ingest_queue_service._worker_task is None
+    with pytest.raises(RuntimeError):
+        get_ingest_graph()
+    assert loop_id not in http_pool._EXTERNAL_CLIENTS
+    assert loop_id not in http_pool._INTERNAL_CLIENTS

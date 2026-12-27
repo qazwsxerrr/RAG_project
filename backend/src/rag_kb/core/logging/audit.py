@@ -4,11 +4,10 @@
 1. record_security_audit_in_tx(db, ...): 授权变更与单文档改密审计必须与业务写操作处于同一数据库事务，失败立即抛出异常回滚；
 2. record_mandatory_security_audit(...): L3/L4 高密内容交付前必须持久化访问记录，写入失败立即抛出 AuditWriteError 阻断内容交付（绝不吞异常只记 warning）；
 3. record_denial_audit(...): 403 越权拦截留痕，即使审计写入异常也绝不能把拒绝变成放行；
-4. record_audit_log / record_audit_log_sync: 一般性业务可观测日志。
+4. record_audit_log: 一般性异步业务可观测日志。
 """
 
 import uuid
-import asyncio
 import logging
 from typing import Optional, Dict, Any
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -18,23 +17,9 @@ from rag_kb.core.logging.context import get_request_id, get_tenant_id, get_user_
 
 logger = logging.getLogger("rag_kb.audit")
 
-_MAIN_EVENT_LOOP: Optional[asyncio.AbstractEventLoop] = None
-
 
 class AuditWriteError(RuntimeError):
     """安全审计写入失败异常（用于强一致审计与 L3/L4 交付前阻断）"""
-
-
-def bind_main_event_loop(loop: Optional[asyncio.AbstractEventLoop] = None) -> None:
-    """在应用 lifespan 启动或主协程首次调用时绑定主事件循环"""
-    global _MAIN_EVENT_LOOP
-    if loop is not None:
-        _MAIN_EVENT_LOOP = loop
-        return
-    try:
-        _MAIN_EVENT_LOOP = asyncio.get_running_loop()
-    except RuntimeError:
-        pass
 
 
 def _build_audit_entry(
@@ -188,9 +173,6 @@ async def record_audit_log(
     user_id: Optional[str] = None,
 ) -> Optional[uuid.UUID]:
     """一般性异步业务审计日志写入"""
-    if _MAIN_EVENT_LOOP is None:
-        bind_main_event_loop()
-
     entry = _build_audit_entry(
         action=action,
         resource_id=resource_id,
@@ -210,61 +192,3 @@ async def record_audit_log(
     except Exception as e:
         logger.warning(f"[{entry.request_id}] 异步写入审计日志失败 (非阻塞): {e}")
         return None
-
-
-def record_audit_log_sync(
-    action: str,
-    resource_id: Optional[str] = None,
-    duration_ms: int = 0,
-    status: str = "SUCCESS",
-    error_msg: Optional[str] = None,
-    details: Optional[Dict[str, Any]] = None,
-    request_id: Optional[str] = None,
-    tenant_id: Optional[str] = None,
-    user_id: Optional[str] = None,
-) -> None:
-    """同步安全写入一般性业务审计日志"""
-    effective_req_id = request_id or get_request_id()
-    effective_tenant_id = tenant_id or get_tenant_id()
-    effective_user_id = user_id or get_user_id()
-
-    coro_kwargs = dict(
-        action=action,
-        resource_id=resource_id,
-        duration_ms=duration_ms,
-        status=status,
-        error_msg=error_msg,
-        details=details,
-        request_id=effective_req_id,
-        tenant_id=effective_tenant_id,
-        user_id=effective_user_id,
-    )
-
-    try:
-        try:
-            running_loop = asyncio.get_running_loop()
-        except RuntimeError:
-            running_loop = None
-
-        if running_loop and running_loop.is_running():
-            running_loop.create_task(record_audit_log(**coro_kwargs))
-            return
-
-        if _MAIN_EVENT_LOOP and _MAIN_EVENT_LOOP.is_running():
-            asyncio.run_coroutine_threadsafe(record_audit_log(**coro_kwargs), _MAIN_EVENT_LOOP)
-            return
-
-        async def _standalone_write():
-            from sqlalchemy.ext.asyncio import create_async_engine, AsyncSession as StandaloneSession
-            from rag_kb.core.config import settings
-            temp_engine = create_async_engine(settings.async_database_url, echo=False)
-            try:
-                async with StandaloneSession(temp_engine, expire_on_commit=False) as s:
-                    s.add(_build_audit_entry(**coro_kwargs))
-                    await s.commit()
-            finally:
-                await temp_engine.dispose()
-
-        asyncio.run(_standalone_write())
-    except Exception as e:
-        logger.warning(f"[{effective_req_id}] 同步写入审计日志失败 (非阻塞): {e}")

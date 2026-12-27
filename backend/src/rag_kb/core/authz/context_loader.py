@@ -30,11 +30,6 @@ from rag_kb.db.models import (
 logger = logging.getLogger("rag_kb.authz.context_loader")
 
 
-def invalidate_authz_cache(tenant_id: Optional[str] = None, user_id: Optional[str] = None) -> None:
-    """兼容空函数：已移除进程内权限缓存，始终实时直查 PostgreSQL。"""
-    return None
-
-
 def _clean_perms(raw: Optional[Sequence[str]]) -> List[str]:
     out: List[str] = []
     seen = set()

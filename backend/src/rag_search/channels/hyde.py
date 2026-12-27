@@ -1,8 +1,8 @@
 """src/rag_search/channels/hyde.py —— 四路召回中的假设性搜索通道 (HyDE)。"""
 
-import uuid
-import logging
 import asyncio
+import logging
+import uuid
 from typing import Any, Dict, List, Optional, Sequence
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -10,6 +10,7 @@ from rag_kb.core.config import settings
 from rag_kb.core.llm import llm_gateway
 from rag_kb.utils.embedding import embedding_service
 from rag_search.channels import dense
+from rag_search.channels.base import assert_authz_context
 
 logger = logging.getLogger(__name__)
 
@@ -18,6 +19,7 @@ NAME = "hyde"
 
 async def generate_hypothetical_document(query: str, timeout_seconds: float = 90.0) -> str:
     """调用大模型网关生成 150~250 字假想技术解答"""
+    _ = timeout_seconds
     system_prompt = (
         "你是一名资深的技术架构师与专业知识库解答顾问。请针对用户提出的问题，直接撰写一段 150~250 字的专业、严谨的技术假想解答文档。"
         "该假想解答用于高维向量空间特征匹配，请包含核心术语、技术要点和关键概念。\n"
@@ -43,15 +45,14 @@ async def search(
     top_k: int = 15,
 ) -> List[Dict[str, Any]]:
     """执行带超时熔断保护的 HyDE 假想搜索"""
+    assert_authz_context(authz_filter_spec)
     timeout_sec = getattr(settings, "HYDE_TIMEOUT_SECONDS", 90.0)
 
     async def _execute() -> List[Dict[str, Any]]:
         hypo_doc = await generate_hypothetical_document(query, timeout_seconds=timeout_sec)
         if not hypo_doc:
             return []
-
         hypo_dense = await embedding_service.embed_query(hypo_doc)
-
         raw_candidates = await dense.search(
             session=session,
             query_dense=hypo_dense,
@@ -61,21 +62,13 @@ async def search(
             tags_scope=tags_scope,
             top_k=top_k,
         )
-
-        hyde_candidates: List[Dict[str, Any]] = []
-        for idx, cand in enumerate(raw_candidates):
-            c = dict(cand)
-            c["channel"] = NAME
-            c["channel_ranks"] = {NAME: idx + 1}
-            hyde_candidates.append(c)
-
-        return hyde_candidates
+        return [{**cand, "channel": NAME, "channel_ranks": {NAME: idx + 1}} for idx, cand in enumerate(raw_candidates)]
 
     try:
         return await asyncio.wait_for(_execute(), timeout=timeout_sec)
     except asyncio.TimeoutError:
-        logger.warning(f"【HyDE 熔断】假想问答推理超过 {timeout_sec} 秒阈值，触发熔断保护，跳过本路。")
+        logger.warning("【HyDE 熔断】假想问答推理超过 %s 秒阈值，触发熔断保护，跳过本路。", timeout_sec)
         return []
-    except Exception as e:
-        logger.warning(f"【HyDE 异常】假想生成失败，安全跳过: {e}")
+    except Exception as exc:
+        logger.warning("【HyDE 异常】假想生成失败，安全跳过: %s", exc)
         return []

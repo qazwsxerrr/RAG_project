@@ -115,8 +115,8 @@ final class OidcTestSupport implements AutoCloseable {
             this.oidcUserService = securityConfig.oidcUserService();
 
             this.mockEnv = new MockEnvironment()
-                    .withProperty("rag.model-vault.kedaya.base-url", "https://kedaya.ai/v1")
-                    .withProperty("rag.model-vault.kedaya.api-key", "sk-vault-kedaya-12345678")
+                    .withProperty("rag.model-vault.qwen.base-url", "http://47.115.228.28:23000/v1")
+                    .withProperty("rag.model-vault.qwen.api-key", "sk-vault-qwen-12345678")
                     .withProperty("rag.model-vault.siliconflow.base-url", "https://api.siliconflow.cn/v1")
                     .withProperty("rag.model-vault.siliconflow.api-key", "sk-vault-silicon-87654321");
 
@@ -136,7 +136,7 @@ final class OidcTestSupport implements AutoCloseable {
             ReflectionTestUtils.setField(authController, "internalServiceId", "rag-engine");
             ReflectionTestUtils.setField(authController, "internalServiceToken", "rag-engine-service-secret");
             ReflectionTestUtils.setField(authController, "allowedProvidersConfig",
-                    "kedaya,siliconflow,deepseek,dashscope,zhipu,openai,volces");
+                    "qwen,siliconflow,deepseek,dashscope,zhipu,openai,volces");
         } catch (Exception | Error ex) {
             redis.close();
             throw ex;

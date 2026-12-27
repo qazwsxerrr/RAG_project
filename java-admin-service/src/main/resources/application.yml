@@ -13,7 +13,7 @@ spring:
       - "optional:file:java-admin-service/.env.vault[.properties]"
 
   datasource:
-    url: ${SPRING_DATASOURCE_URL:jdbc:postgresql://121.41.118.56:5432/rag_enterprise}
+    url: ${SPRING_DATASOURCE_URL:jdbc:postgresql://localhost:5432/rag_enterprise}
     username: ${SPRING_DATASOURCE_USERNAME:postgres}
     password: ${SPRING_DATASOURCE_PASSWORD:postgres_password}
     driver-class-name: org.postgresql.Driver
@@ -67,13 +67,13 @@ rag:
     service-id: ${MODEL_KEY_SERVICE_ID:rag-engine}
     service-token: ${MODEL_KEY_SERVICE_SECRET:rag-engine-service-secret}
   model-vault:
-    allowed-providers: ${RAG_MODEL_VAULT_ALLOWED_PROVIDERS:kedaya,siliconflow,deepseek,dashscope,zhipu,openai,volces}
+    allowed-providers: ${RAG_MODEL_VAULT_ALLOWED_PROVIDERS:qwen,siliconflow,deepseek,dashscope,zhipu,openai,volces}
     siliconflow:
       base-url: ${SILICONFLOW_BASE_URL:https://api.siliconflow.cn/v1}
       api-key: ${SILICONFLOW_API_KEY:}
-    kedaya:
-      base-url: ${KEDAYA_BASE_URL:https://kedaya.ai/v1}
-      api-key: ${KEDAYA_API_KEY:}
+    qwen:
+      base-url: ${QWEN_BASE_URL:http://47.115.228.28:23000/v1}
+      api-key: ${QWEN_API_KEY:}
     deepseek:
       base-url: ${DEEPSEEK_BASE_URL:https://api.deepseek.com/v1}
       api-key: ${DEEPSEEK_API_KEY:}

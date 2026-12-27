@@ -1,6 +1,6 @@
 """backend/tests/test_step8_auth_permissions.py —— 企业级 RBAC/ABAC cv=1 鉴权、BOLA 隔离与跨语言契约回归测试集。
 
-严格验证（直连真实 PostgreSQL 16 + Redis + Aliyun OSS，零 Mock 降级）：
+严格验证（直连真实 PostgreSQL 16 + Redis + 腾讯云 COS，零 Mock 降级）：
 1. RS256 非对称签名与 cv=1 契约强校验（拒绝 cv=2 遗留令牌、布尔 cv、缺 dept_paths_by_action/必填字段、过期、签名/发行方/受众错误）；
 2. To C 隔离：is_to_c=True 拒绝访问企业端 (403 Forbidden)；
 3. 部门路径段边界防御：`/公司/技术部` 绝不误匹配 `/公司/技术部2`；
@@ -9,7 +9,7 @@
 6. 路由级 BOLA 防越权拦截：`DELETE /documents/{doc_id}`、`GET /documents/{doc_id}/chunks`、`GET /documents/{doc_id}/preview`、`POST /stream-ticket`；
 7. 会话级 (Session-level) 同租户跨用户越权拦截；
 8. 账号停用 DB + Redis 闭环、最小 TTL (600s) 校验与恢复后旧凭据防复活；
-9. 真实阿里云 OSS Range 206 分片预览、cv=1 短票滑动续期、最大寿命上限、旧短票拒绝与渠道监控权限收紧；
+9. 真实腾讯云 COS Range 206 分片预览、cv=1 短票滑动续期、最大寿命上限、旧短票拒绝与渠道监控权限收紧；
 10. 跨栈权限常量静态一致性扫描（V1/V2/V5 SQL、Java PermissionResolver、Python Permissions、前端 PERMISSIONS，确认 user:authz:manage 已退场）；
 11. 大模型租约托管客户端 (`model_credentials`)：缓存、10 并发去重与 Fail-Fast。
 """
@@ -34,7 +34,7 @@ import pytest
 from fastapi import FastAPI, HTTPException
 from sqlalchemy import delete, select, text
 
-from conftest import TEST_PRIVATE_KEY_PATH, make_rs256_test_token
+from conftest import _get_test_rsa_keypair_pems, make_rs256_test_token
 from rag_kb.api.auth import router as auth_router
 from rag_kb.api.deps import (
     PERM_CHANGED_USER_KEY_PREFIX,
@@ -56,7 +56,7 @@ from rag_kb.api.routes import router as documents_router, router_chunks as chunk
 from rag_kb.api.sessions import router as sessions_router
 from rag_kb.api.sse import pipeline_manager
 from rag_kb.api.system import router as system_router
-from rag_kb.core.authz import invalidate_authz_cache as clear_authz_cache, is_path_under_prefix as is_dept_under_or_equal
+from rag_kb.core.authz import is_path_under_prefix as is_dept_under_or_equal
 from rag_kb.core.config import settings
 from rag_kb.core.constants import KNOWN_PERMISSION_VALUES, Permissions
 from rag_kb.core.model_credentials import (
@@ -82,7 +82,7 @@ from rag_kb.db.session import AsyncSessionLocal
 from rag_kb.utils.oss import oss_service
 
 pytestmark = pytest.mark.usefixtures("local_rsa_jwt_env")
-PRIVATE_KEY_PEM = TEST_PRIVATE_KEY_PATH.read_text(encoding="utf-8")
+PRIVATE_KEY_PEM = _get_test_rsa_keypair_pems()[0]
 
 
 @asynccontextmanager
@@ -169,7 +169,6 @@ async def _ephemeral_db_user(
             )
         await db.commit()
 
-    clear_authz_cache()
     try:
         yield {
             "user_id": str(user_id),
@@ -183,7 +182,6 @@ async def _ephemeral_db_user(
             "policy_epoch": policy_epoch,
         }
     finally:
-        clear_authz_cache()
         redis_cli = get_redis_client()
         await redis_cli.delete(
             f"{REVOKED_USER_KEY_PREFIX}{user_id}",
@@ -486,7 +484,6 @@ async def test_06_cross_language_java_issued_cv1_tokens_contract():
                 existing.authz_version = int(claims["authz_ver"])
         await db.commit()
 
-    clear_authz_cache()
     try:
         dev_ctx = await get_current_user(authorization=f"Bearer {tokens['developer_token']}")
         assert dev_ctx.tenant_id == "default_tenant"
@@ -508,7 +505,6 @@ async def test_06_cross_language_java_issued_cv1_tokens_contract():
             await get_current_user(authorization=f"Bearer {tokens['expired_token']}")
         assert exc_exp.value.status_code == 401
     finally:
-        clear_authz_cache()
         if created_user_ids:
             async with AsyncSessionLocal() as db:
                 await db.execute(delete(SysUser).where(SysUser.id.in_(created_user_ids)))
@@ -823,7 +819,7 @@ async def test_09_account_deactivation_db_and_redis_closed_loop():
 
 @pytest.mark.asyncio
 async def test_10_real_oss_range_preview_sliding_ticket_and_channel_monitoring():
-    """测试 10: 直连真实阿里云 OSS + PostgreSQL 16，验证 Range 206 分片预览、cv=2 短票滑动续期、上限作废与无 raw_oss_url"""
+    """测试 10: 直连真实腾讯云 COS + PostgreSQL 16，验证 Range 206 分片预览、cv=1 短票滑动续期、上限作废与无 raw_oss_url"""
     doc_id = uuid.uuid4()
     dept_id = uuid.uuid4()
     kb_id = uuid.uuid4()
@@ -838,7 +834,7 @@ async def test_10_real_oss_range_preview_sliding_ticket_and_channel_monitoring()
     real_pdf_bytes = pdf_buf.getvalue()
     assert real_pdf_bytes.startswith(b"%PDF-")
 
-    oss_key = f"{settings.OSS_KEY_PREFIX}/raw/test_step8/{doc_id}_arch_whitepaper.pdf"
+    oss_key = f"{settings.COS_KEY_PREFIX}/raw/test_step8/{doc_id}_arch_whitepaper.pdf"
     uploaded_key = await asyncio.to_thread(oss_service.upload_bytes, real_pdf_bytes, oss_key, "application/pdf")
 
     async with AsyncSessionLocal() as db:
@@ -979,8 +975,7 @@ async def test_10_real_oss_range_preview_sliding_ticket_and_channel_monitoring()
         if ticket:
             await get_redis_client().delete(f"{STREAM_TICKET_KEY_PREFIX}{ticket}")
         try:
-            bucket = oss_service.get_client()
-            await asyncio.to_thread(bucket.delete_object, uploaded_key)
+            await asyncio.to_thread(oss_service.delete_object, uploaded_key)
         except Exception:
             pass
         async with AsyncSessionLocal() as db:

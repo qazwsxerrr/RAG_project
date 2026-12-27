@@ -110,3 +110,7 @@ def setup_logging(level: int = logging.INFO):
     uvicorn_access.handlers.clear()
     uvicorn_access.propagate = False
     uvicorn_access.disabled = True
+
+    logging.getLogger("httpx").setLevel(logging.WARNING)
+    logging.getLogger("httpcore").setLevel(logging.WARNING)
+    logging.getLogger("qcloud_cos").setLevel(logging.WARNING)
