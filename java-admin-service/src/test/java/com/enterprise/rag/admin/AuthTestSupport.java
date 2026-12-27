@@ -12,16 +12,20 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
+import java.security.KeyPair;
+import java.security.KeyPairGenerator;
 import java.time.Instant;
 import java.util.*;
 
 /** 测试配置与纯构造工具，各测试组显式选择所需组件。 */
 final class AuthTestSupport {
+    private static volatile Path[] ephemeralRsaKeyPaths;
+
     private AuthTestSupport() {}
 
     static JdbcTemplate database() throws Exception {
         Map<String, String> dotEnv = loadWorkspaceDotEnv();
-        String pgHost = dotEnv.getOrDefault("POSTGRES_HOST", "121.41.118.56");
+        String pgHost = dotEnv.getOrDefault("POSTGRES_HOST", "127.0.0.1");
         String pgPort = dotEnv.getOrDefault("POSTGRES_PORT", "5432");
         String pgDb = dotEnv.getOrDefault("POSTGRES_DB", "rag_enterprise");
         String pgUser = dotEnv.getOrDefault("SPRING_DATASOURCE_USERNAME", dotEnv.getOrDefault("POSTGRES_USER", "postgres"));
@@ -35,13 +39,58 @@ final class AuthTestSupport {
         return new JdbcTemplate(dataSource);
     }
 
-    static JwtConfig jwtConfig() {
-        JwtConfig jwtConfig = new JwtConfig();
+    static Path[] resolveTestRsaKeyPaths() throws Exception {
+        Map<String, String> dotEnv = loadWorkspaceDotEnv();
+        String envPriv = dotEnv.get("JWT_PRIVATE_KEY_PATH");
+        String envPub = dotEnv.get("JWT_PUBLIC_KEY_PATH");
+        if (envPriv != null && !envPriv.isBlank() && envPub != null && !envPub.isBlank()) {
+            Path pPriv = Paths.get(envPriv.trim()).toAbsolutePath().normalize();
+            Path pPub = Paths.get(envPub.trim()).toAbsolutePath().normalize();
+            if (Files.isRegularFile(pPriv) && Files.isRegularFile(pPub)) {
+                return new Path[]{pPriv, pPub};
+            }
+        }
         Path privPath = Paths.get("../keys/rsa_private.pem").toAbsolutePath().normalize();
         Path pubPath = Paths.get("../keys/rsa_public.pem").toAbsolutePath().normalize();
+        if (Files.isRegularFile(privPath) && Files.isRegularFile(pubPath)) {
+            return new Path[]{privPath, pubPath};
+        }
+        Path[] cached = ephemeralRsaKeyPaths;
+        if (cached != null && Files.isRegularFile(cached[0]) && Files.isRegularFile(cached[1])) {
+            return cached;
+        }
+        synchronized (AuthTestSupport.class) {
+            if (ephemeralRsaKeyPaths == null
+                    || !Files.isRegularFile(ephemeralRsaKeyPaths[0])
+                    || !Files.isRegularFile(ephemeralRsaKeyPaths[1])) {
+                KeyPairGenerator kpg = KeyPairGenerator.getInstance("RSA");
+                kpg.initialize(2048);
+                KeyPair kp = kpg.generateKeyPair();
+                Base64.Encoder mime = Base64.getMimeEncoder(64, "\n".getBytes(StandardCharsets.UTF_8));
+                String privPem = "-----BEGIN PRIVATE KEY-----\n"
+                        + mime.encodeToString(kp.getPrivate().getEncoded())
+                        + "\n-----END PRIVATE KEY-----\n";
+                String pubPem = "-----BEGIN PUBLIC KEY-----\n"
+                        + mime.encodeToString(kp.getPublic().getEncoded())
+                        + "\n-----END PUBLIC KEY-----\n";
+                Path tmpPriv = Files.createTempFile("rag_test_rsa_priv_", ".pem");
+                Path tmpPub = Files.createTempFile("rag_test_rsa_pub_", ".pem");
+                Files.writeString(tmpPriv, privPem, StandardCharsets.UTF_8);
+                Files.writeString(tmpPub, pubPem, StandardCharsets.UTF_8);
+                tmpPriv.toFile().deleteOnExit();
+                tmpPub.toFile().deleteOnExit();
+                ephemeralRsaKeyPaths = new Path[]{tmpPriv, tmpPub};
+            }
+            return ephemeralRsaKeyPaths;
+        }
+    }
+
+    static JwtConfig jwtConfig() throws Exception {
+        JwtConfig jwtConfig = new JwtConfig();
+        Path[] keyPaths = resolveTestRsaKeyPaths();
         ReflectionTestUtils.setField(jwtConfig, "keyId", "rag-admin-key-1");
-        ReflectionTestUtils.setField(jwtConfig, "privateKeyPath", privPath.toString());
-        ReflectionTestUtils.setField(jwtConfig, "publicKeyPath", pubPath.toString());
+        ReflectionTestUtils.setField(jwtConfig, "privateKeyPath", keyPaths[0].toString());
+        ReflectionTestUtils.setField(jwtConfig, "publicKeyPath", keyPaths[1].toString());
         ReflectionTestUtils.setField(jwtConfig, "previousKeyId", "");
         ReflectionTestUtils.setField(jwtConfig, "previousPublicKeyPath", "");
 

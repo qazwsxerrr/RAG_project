@@ -1,5 +1,4 @@
-"""src/rag_kb/core/logging/__init__.py —— 企业级日志与可观测性模块导出。
-"""
+"""src/rag_kb/core/logging/__init__.py —— 企业级日志与可观测性模块导出。"""
 
 from rag_kb.core.logging.context import (
     TraceContext,
@@ -14,7 +13,7 @@ from rag_kb.core.logging.context import (
     setup_logging,
 )
 from rag_kb.core.logging.middleware import TraceLoggingMiddleware
-from rag_kb.core.logging.audit import record_audit_log, record_audit_log_sync, bind_main_event_loop
+from rag_kb.core.logging.audit import AuditWriteError, record_audit_log
 
 __all__ = [
     "TraceContext",
@@ -28,7 +27,6 @@ __all__ = [
     "TraceLogFilter",
     "setup_logging",
     "TraceLoggingMiddleware",
+    "AuditWriteError",
     "record_audit_log",
-    "record_audit_log_sync",
-    "bind_main_event_loop",
 ]

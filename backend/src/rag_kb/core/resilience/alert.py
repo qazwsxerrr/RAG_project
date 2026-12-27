@@ -2,17 +2,20 @@
 
 原生支持企业微信、钉钉、飞书等主流平台的 Markdown / 交互卡片协议格式。
 自动附带实时可用率 (SLA %)、平均延迟、P95 延迟与故障归因。
-内置 SSRF 安全出网校验与非阻塞异步推送。
+通过统一外部 HTTP 池逐跳执行 SSRF 安全出网校验与非阻塞异步推送。
 """
 
 from datetime import datetime
 import logging
 from typing import Optional
-import httpx
+from urllib.parse import urlparse
+
 from rag_kb.core.config import settings
-from rag_kb.core.network.egress import validate_outbound_url
+from rag_kb.core.network.egress import SSRFSecurityError
+from rag_kb.core.network.http_pool import request_external
 
 logger = logging.getLogger("rag_kb.resilience.alert")
+
 
 def build_alert_payload(
     target_url: str,
@@ -21,14 +24,13 @@ def build_alert_payload(
     detail: str,
     error_rate: float,
     avg_latency: float,
-    p95_latency: float
+    p95_latency: float,
 ) -> dict:
     """根据目标 Webhook URL 域名自适应适配平台 Schema"""
     sla_percent = max(0.0, 100.0 - error_rate)
     now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     url_lower = target_url.lower()
 
-    # 1. 企业微信机器人 (qyapi.weixin.qq.com) —— 必须使用 markdown.content 字段
     if "qyapi.weixin.qq.com" in url_lower:
         return {
             "msgtype": "markdown",
@@ -43,17 +45,16 @@ def build_alert_payload(
                     f"- **容灾动作**：已自动将该节点置为 OPEN 熔断隔离，流量平滑转移至备用模型候选池\n"
                     f"- **告警时间**：`{now_str}`\n"
                 )
-            }
+            },
         }
 
-    # 2. 飞书机器人 (open.feishu.cn / open.larksuite.com) —— 必须使用 interactive card 格式
     if "feishu.cn" in url_lower or "larksuite.com" in url_lower:
         return {
             "msg_type": "interactive",
             "card": {
                 "header": {
                     "title": {"tag": "plain_text", "content": "【企业级 RAG 生产高危预警】大模型服务异常"},
-                    "template": "red"
+                    "template": "red",
                 },
                 "elements": [
                     {
@@ -66,13 +67,12 @@ def build_alert_payload(
                             f"**故障详情**：{detail[:200]}\n"
                             f"**容灾动作**：已自动将该节点置为 OPEN 熔断隔离，流量平滑转移至备用模型候选池\n"
                             f"**告警时间**：`{now_str}`"
-                        )
+                        ),
                     }
-                ]
-            }
+                ],
+            },
         }
 
-    # 3. 钉钉机器人 (oapi.dingtalk.com) 与通用默认 Webhook
     return {
         "msgtype": "markdown",
         "markdown": {
@@ -86,9 +86,10 @@ def build_alert_payload(
                 f"- **故障详情**：{detail[:200]}\n"
                 f"- **容灾动作**：已自动将该节点置为 OPEN 熔断隔离，流量平滑转移至备用模型候选池\n"
                 f"- **告警时间**：`{now_str}`\n"
-            )
-        }
+            ),
+        },
     }
+
 
 async def trigger_webhook_alert(
     node_name: str,
@@ -97,24 +98,14 @@ async def trigger_webhook_alert(
     error_rate: float,
     avg_latency: float,
     p95_latency: float,
-    webhook_url: Optional[str] = None
+    webhook_url: Optional[str] = None,
 ) -> bool:
-    """
-    向企业微信/钉钉/飞书推送带有 SLA 与延迟指标的高优先级告警卡片
-
-    :return: 是否成功发送
-    """
-    raw_target_url = webhook_url or getattr(settings, "ALERT_WEBHOOK_URL", None)
-    if not raw_target_url:
+    """向企业微信/钉钉/飞书异步推送带有 SLA 与延迟指标的高优先级告警卡片"""
+    target_url = webhook_url or getattr(settings, "ALERT_WEBHOOK_URL", None)
+    if not target_url:
         return False
 
-    try:
-        # SSRF 安全校验拦截
-        target_url = validate_outbound_url(raw_target_url)
-    except Exception as ssrf_err:
-        logger.error(f"[AlertWebhook] Webhook 目标 URL 触发 SSRF 安全拦截: {ssrf_err}")
-        return False
-
+    safe_host = urlparse(target_url).netloc or "<invalid-host>"
     payload = build_alert_payload(
         target_url=target_url,
         node_name=node_name,
@@ -122,60 +113,18 @@ async def trigger_webhook_alert(
         detail=detail,
         error_rate=error_rate,
         avg_latency=avg_latency,
-        p95_latency=p95_latency
+        p95_latency=p95_latency,
     )
 
     try:
-        async with httpx.AsyncClient(timeout=5.0) as client:
-            resp = await client.post(target_url, json=payload)
-            if resp.status_code >= 400:
-                logger.warning(f"[AlertWebhook] 推送告警响应异常 HTTP {resp.status_code}: {resp.text}")
-                return False
-            return True
+        resp = await request_external("POST", target_url, json=payload, timeout=5.0)
+        if resp.status_code >= 400:
+            logger.warning(f"[AlertWebhook] 推送告警响应异常 host={safe_host} HTTP {resp.status_code}")
+            return False
+        return True
+    except SSRFSecurityError:
+        logger.error(f"[AlertWebhook] Webhook 目标触发 SSRF 安全拦截 host={safe_host}")
+        return False
     except Exception as e:
-        logger.warning(f"[AlertWebhook] 推送告警网络异常 (非阻塞): {e}")
-        return False
-
-
-def trigger_webhook_alert_sync(
-    node_name: str,
-    err_category: str,
-    detail: str,
-    error_rate: float,
-    avg_latency: float,
-    p95_latency: float,
-    webhook_url: Optional[str] = None
-) -> bool:
-    """
-    同步推送告警卡片（供 chat_sync / 工作线程安全调用，不依赖 asyncio 事件循环，返回值可用于频控冷却标记）
-    """
-    raw_target_url = webhook_url or getattr(settings, "ALERT_WEBHOOK_URL", None)
-    if not raw_target_url:
-        return False
-
-    try:
-        target_url = validate_outbound_url(raw_target_url)
-    except Exception as ssrf_err:
-        logger.error(f"[AlertWebhook] Webhook 目标 URL 触发 SSRF 安全拦截: {ssrf_err}")
-        return False
-
-    payload = build_alert_payload(
-        target_url=target_url,
-        node_name=node_name,
-        err_category=err_category,
-        detail=detail,
-        error_rate=error_rate,
-        avg_latency=avg_latency,
-        p95_latency=p95_latency
-    )
-
-    try:
-        with httpx.Client(timeout=5.0) as client:
-            resp = client.post(target_url, json=payload)
-            if resp.status_code >= 400:
-                logger.warning(f"[AlertWebhook] 同步推送告警响应异常 HTTP {resp.status_code}: {resp.text}")
-                return False
-            return True
-    except Exception as e:
-        logger.warning(f"[AlertWebhook] 同步推送告警网络异常 (非阻塞): {e}")
+        logger.warning(f"[AlertWebhook] 推送告警网络异常 host={safe_host} ({type(e).__name__})")
         return False

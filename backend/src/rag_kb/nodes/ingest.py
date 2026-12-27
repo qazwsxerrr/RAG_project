@@ -2,7 +2,7 @@
 
 流水线 START 之后的第 1 个业务节点：
 校验文件内容或来源地址，计算 SHA-256 校验和，
-并把原件上传至阿里云 OSS 归档目录，记录 raw_oss_url。
+并把原件上传至腾讯云 COS 归档目录，记录 raw_oss_url。
 """
 
 import asyncio

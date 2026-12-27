@@ -15,7 +15,6 @@ from rag_kb.core.security.prompt_guard import (
 from rag_kb.core.security.stream_moderation import (
     StreamModerator,
     default_stream_moderator,
-    moderate_stream,
     FUSE_BREAKER_MESSAGE,
 )
 from rag_kb.core.security.pii_masker import (
@@ -37,7 +36,6 @@ __all__ = [
     "INJECTION_PATTERNS",
     "StreamModerator",
     "default_stream_moderator",
-    "moderate_stream",
     "FUSE_BREAKER_MESSAGE",
     "mask_all_pii",
     "StreamingPIIMasker",

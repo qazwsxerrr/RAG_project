@@ -68,6 +68,9 @@ class IngestState(TypedDict):
     force_overwrite: Optional[bool]
     allow_duplicate: Optional[bool]
     dedup_res: Optional[Dict[str, Any]]
+    confirmed_overwrite_doc_id: Optional[str]
+    confirmed_overwrite_version: Optional[int]
+    last_decision_id: Optional[str]
 
 
 def get_default_state(
@@ -155,5 +158,8 @@ def get_default_state(
         "force_overwrite": False,
         "allow_duplicate": False,
         "dedup_res": {},
+        "confirmed_overwrite_doc_id": None,
+        "confirmed_overwrite_version": None,
+        "last_decision_id": None,
     }
     return state

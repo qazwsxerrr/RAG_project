@@ -34,20 +34,16 @@ class MineruNode(BaseNode):
         file_bytes = state.get("file_bytes")
         raw_oss_url = state.get("raw_oss_url")
 
-        # 保证本地存在物理文件供解析引擎读取（若临时文件已被清理或跨重启恢复，支持直接从真实阿里云 OSS 流式拉回）
+        # 保证本地存在物理文件供解析引擎读取（若临时文件已被清理或跨重启恢复，支持直接从真实腾讯云 COS 流式拉回）
         if not temp_file_path or not Path(temp_file_path).exists():
             target_dir = Path(settings.DATA_PARSED_DIR) / doc_id
             target_dir.mkdir(parents=True, exist_ok=True)
             local_path = target_dir / file_name
             if file_bytes:
-                with open(local_path, "wb") as f:
-                    f.write(file_bytes)
+                await asyncio.to_thread(local_path.write_bytes, file_bytes)
                 state["file_bytes"] = None
             elif raw_oss_url and str(raw_oss_url).strip():
-                stream_gen, _, _ = await asyncio.to_thread(oss_service.get_object_stream, str(raw_oss_url).strip())
-                with open(local_path, "wb") as f:
-                    for chunk in stream_gen:
-                        f.write(chunk)
+                await asyncio.to_thread(oss_service.download_to_path, str(raw_oss_url).strip(), local_path)
             else:
                 raise ValueError(f"【MinerU 错误】未提供有效的文件路径、二进制内容或 OSS 原文链接 (doc_id={doc_id})")
             temp_file_path = str(local_path)
@@ -61,13 +57,11 @@ class MineruNode(BaseNode):
                 "detail": "正在解析文档版面结构、表格与配图..."
             })
 
-        # 异步线程执行解析
-        parse_res = await asyncio.to_thread(
-            mineru_adapter.parse_document,
+        parse_res = await mineru_adapter.parse_document(
             doc_id=doc_id,
             file_path=temp_file_path,
             file_name=file_name,
-            file_url=raw_oss_url
+            file_url=raw_oss_url,
         )
 
         state["parse_res"] = parse_res

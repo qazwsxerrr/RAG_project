@@ -11,15 +11,15 @@ class ModelLeaseContractTest {
     @Test
     void modelTokenVaultLeaseAndSecurityBoundaries() throws Exception {
         try (OidcTestSupport support = new OidcTestSupport()) {
-            // 合法换取 Kedaya 租约 (§8.6 用例 23)
+            // 合法换取 Qwen 租约 (§8.6 用例 23)
             Map<String, Object> lease = support.authController.issueModelToken(
                     "rag-engine",
                     "rag-engine-service-secret",
-                    new ModelTokenRequest("kedaya", List.of("model:llm"))
+                    new ModelTokenRequest("qwen", List.of("model:llm"))
             );
-            assertEquals("kedaya", lease.get("provider"));
-            assertEquals("https://kedaya.ai/v1", lease.get("base_url"));
-            assertEquals("sk-vault-kedaya-12345678", lease.get("api_key"));
+            assertEquals("qwen", lease.get("provider"));
+            assertEquals("http://47.115.228.28:23000/v1", lease.get("base_url"));
+            assertEquals("sk-vault-qwen-12345678", lease.get("api_key"));
             assertEquals("sk-v****5678", lease.get("masked"));
 
             // 错误的 Service Token -> 403 (§8.6 用例 26)
@@ -27,7 +27,7 @@ class ModelLeaseContractTest {
                     () -> support.authController.issueModelToken(
                             "rag-engine",
                             "wrong-secret",
-                            new ModelTokenRequest("kedaya", List.of("model:llm"))
+                            new ModelTokenRequest("qwen", List.of("model:llm"))
                     ));
             assertEquals(403, badTokenEx.getStatusCode().value());
 
@@ -36,7 +36,7 @@ class ModelLeaseContractTest {
                     () -> support.authController.issueModelToken(
                             "rag-engine",
                             "rag-engine-service-secret",
-                            new ModelTokenRequest("kedaya", List.of("oss:write"))
+                            new ModelTokenRequest("qwen", List.of("oss:write"))
                     ));
             assertEquals(403, badScopeEx.getStatusCode().value());
         }

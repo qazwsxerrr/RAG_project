@@ -71,11 +71,10 @@ class TableNode(BaseNode):
             }
             async with tbl_sem:
                 logger.info(f"▶ [表格处理] 正在提取表格语义 (第 {idx + 1}/{len(processed_tables)} 个, 页码: {tbl.display_page})...")
-                desc = await asyncio.to_thread(
-                    vlm_service.describe_table,
+                desc = await vlm_service.describe_table(
                     tbl.html_content or tbl.raw_content,
                     ctx,
-                    tbl.image_url
+                    tbl.image_url,
                 )
                 tbl.semantic_summary = desc
 
@@ -106,7 +105,7 @@ class TableNode(BaseNode):
             }
             async with code_sem:
                 logger.info(f"▶ [代码块提炼] 正在提炼代码语义 (第 {idx + 1}/{len(processed_code_blocks)} 个)...")
-                llm_desc = await asyncio.to_thread(vlm_service.describe_code, cb.raw_code, cb.language, ctx)
+                llm_desc = await vlm_service.describe_code(cb.raw_code, cb.language, ctx)
                 cb.semantic_summary = llm_desc
 
         async def _process_flowchart_block(idx: int, fb: ParsedFlowchartBlock):
@@ -117,7 +116,7 @@ class TableNode(BaseNode):
             }
             async with code_sem:
                 logger.info(f"▶ [流程图提炼] 正在提炼 Mermaid 架构语义 (第 {idx + 1}/{len(processed_mermaid_flowcharts)} 个)...")
-                llm_desc = await asyncio.to_thread(vlm_service.describe_flowchart_text, fb.raw_content, ctx)
+                llm_desc = await vlm_service.describe_flowchart_text(fb.raw_content, ctx)
                 fb.semantic_summary = llm_desc
 
         model_tasks = []

@@ -10,9 +10,6 @@
 """
 
 import re
-from typing import AsyncGenerator, Tuple, Optional
-
-# ==================== 1. 正则规则定义 (严格边界限定，防常规年份/金额误伤) ====================
 
 # 手机号：以 1 开头第二位 3-9，共 11 位数字，前后不能有连续数字
 PHONE_REGEX = re.compile(r"(?<!\d)(1[3-9]\d{9})(?!\d)")
@@ -31,7 +28,7 @@ EMAIL_REGEX = re.compile(
 )
 
 
-# ==================== 2. 掩码替换函数 ====================
+# 掩码替换函数
 
 def _mask_phone_sub(match: re.Match) -> str:
     val = match.group(1)
@@ -78,7 +75,7 @@ def mask_all_pii(text: str) -> str:
     return text
 
 
-# ==================== 3. 流式打字机自适应前瞻微缓冲器 ====================
+# 流式前瞻微缓冲器
 
 class StreamingPIIMasker:
     """
@@ -94,28 +91,15 @@ class StreamingPIIMasker:
     def _find_safe_split_index(self, text: str) -> int:
         """
         寻找安全输出截断点：
-        若字符串末尾包含尚未终结的潜在敏感特征（连续数字串或 @ 域名），
-        则保留尾部在缓冲区，仅释放前面的安全文本。
+        若字符串末尾包含尚未终结的潜在 PII 候选（连续数字、18 位身份证末位 X/x、
+        邮箱 local-part 及 @ 后域名），则保留尾部在缓冲区，仅释放前面的安全文本。
         """
         if not text:
             return 0
 
-        # 1. 检查末尾是否为未完成的数字序列 (\d+)
-        num_match = re.search(r"\d+$", text)
-        if num_match:
-            digits_len = len(num_match.group(0))
-            # 若末尾数字未超过最大卡号/证件长度，说明可能后续还有数字 token，需滞留
-            if digits_len <= self.max_lookahead_digits:
-                return num_match.start()
-
-        # 2. 检查末尾是否包含待闭合域名的邮箱 (@ 紧跟合法未完结字符)
-        email_prefix_match = re.search(r"@[a-zA-Z0-9\-.]*$", text)
-        if email_prefix_match:
-            # 找到 @ 前面的用户名起始位置，一同暂扣以防用户名被提前放出
-            user_start = email_prefix_match.start()
-            while user_start > 0 and (text[user_start - 1].isalnum() or text[user_start - 1] in "._+-"):
-                user_start -= 1
-            return user_start
+        tail_match = re.search(r"[a-zA-Z0-9_.+-]+(?:@[a-zA-Z0-9\-.]*)?$", text)
+        if tail_match and len(tail_match.group(0)) <= max(self.max_lookahead_digits, 256):
+            return tail_match.start()
 
         # 无敏感潜在尾缀，整体均可安全输出
         return len(text)
@@ -144,17 +128,3 @@ class StreamingPIIMasker:
         remaining = self.buffer
         self.buffer = ""
         return mask_all_pii(remaining)
-
-    async def filter_token_stream(
-        self,
-        token_stream: AsyncGenerator[str, None]
-    ) -> AsyncGenerator[str, None]:
-        """将纯文本单流转为脱敏流"""
-        async for chunk in token_stream:
-            masked_chunk = self.process_chunk(chunk)
-            if masked_chunk:
-                yield masked_chunk
-
-        final_chunk = self.flush()
-        if final_chunk:
-            yield final_chunk

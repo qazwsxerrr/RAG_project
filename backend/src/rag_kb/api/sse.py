@@ -1,87 +1,270 @@
-"""src/rag_kb/api/sse.py —— SSE (Server-Sent Events) 流式推流管理器与格式化工具。
+"""src/rag_kb/api/sse.py —— SSE 跨进程推流管理器、快照构造单一事实源与 Checkpoint 恢复工具。"""
 
-负责：
-1. 规范化 SSE 帧输出（协议名、ID、JSON 载荷规整）；
-2. 管理入库流水线事件广播队列（订阅者分发、历史事件重传与断网重连回放）；
-3. 问答流打字机（Thinking、Citations、Message、Done）事件封包。
-"""
-
-import json
-import asyncio
+import asyncio, json, logging, uuid
 from collections import OrderedDict
-from typing import Dict, Any, List, Optional, AsyncGenerator
+from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
+
+from fastapi import HTTPException, status
+from sqlalchemy.ext.asyncio import AsyncSession
+
 from rag_kb.api.schemas import PipelineSnapshotResponse, PipelineStepStatus, ReviewItem
+from rag_kb.core.authz import EffectiveAuthzContext, assert_doc_access
 from rag_kb.core.config import settings
 from rag_kb.core.constants import IngestStatus, STEP_NAMES
+from rag_kb.core.redis_client import get_redis_client
+from rag_kb.db.models import Document, KnowledgeBase
 from rag_kb.graph.state import IngestState
+
+logger = logging.getLogger(__name__)
+_SSE_REDIS_TTL_SECONDS = 86400
+_SSE_HISTORY_MAX_LEN = 200
+_SSE_APPEND_LUA = """
+local epoch = redis.call('GET', KEYS[1])
+local seq_exists = redis.call('EXISTS', KEYS[2])
+if not epoch or seq_exists == 0 then
+  epoch = ARGV[4]
+  redis.call('DEL', KEYS[2], KEYS[3])
+  redis.call('SET', KEYS[1], epoch, 'EX', tonumber(ARGV[2]))
+else
+  redis.call('EXPIRE', KEYS[1], tonumber(ARGV[2]))
+end
+local id = redis.call('INCR', KEYS[2])
+redis.call('EXPIRE', KEYS[2], tonumber(ARGV[2]))
+local pkt = '{"id":' .. id .. ',' .. string.sub(ARGV[1], 2)
+redis.call('RPUSH', KEYS[3], pkt)
+redis.call('LTRIM', KEYS[3], -tonumber(ARGV[3]), -1)
+redis.call('EXPIRE', KEYS[3], tonumber(ARGV[2]))
+return {epoch, id}
+"""
+_RUNNING_REPLAY_EVENTS = frozenset({"pipeline_queued", "step_progress", "review_completed", "pipeline_resumed"})
+_TERMINAL_STATUSES = frozenset({IngestStatus.COMPLETED.value, IngestStatus.FAILED.value, "completed", "failed", "cancelled", "active"})
+
+def _clamp_step(val: Any) -> int:
+    return max(1, min(len(STEP_NAMES), int(val or 1)))
+
+def _default_steps() -> List[Dict[str, Any]]:
+    return [{"step_index": i + 1, "name": n, "status": "waiting", "duration_ms": 0, "error": None} for i, n in enumerate(STEP_NAMES)]
+
+def _strip_pending_resume_steps(raw_steps: Sequence[Any]) -> List[Any]:
+    return [{k: v for k, v in s.items() if k != "_pending_resume"} if isinstance(s, dict) else s for s in raw_steps]
+
+def _has_full_steps(raw: Any) -> bool:
+    return isinstance(raw, list) and len(raw) == len(STEP_NAMES)
+
+def _copy_steps(steps: Sequence[Any]) -> List[Any]:
+    return [dict(s) if isinstance(s, dict) else s for s in steps]
+
+def _sync_doc_meta(target: Dict[str, Any], doc: Document, kb: KnowledgeBase) -> None:
+    target.update({"tenant_id": doc.tenant_id, "kb_id": str(kb.id), "kb_name": kb.name, "classification_level": int(doc.classification_level)})
 
 def format_sse(event: str, data: Any, event_id: Optional[int] = None) -> str:
     """格式化标准 SSE 协议帧"""
-    lines = []
-    if event_id is not None:
-        lines.append(f"id: {event_id}")
-    lines.append(f"event: {event}")
-    if isinstance(data, (dict, list)):
-        payload_str = json.dumps(data, default=str, ensure_ascii=False)
-    else:
-        payload_str = str(data)
-    lines.append(f"data: {payload_str}")
+    lines = [f"id: {event_id}"] if event_id is not None else []
+    payload = json.dumps(data, default=str, ensure_ascii=False) if isinstance(data, (dict, list)) else str(data)
+    lines.extend((f"event: {event}", f"data: {payload}"))
     return "\n".join(lines) + "\n\n"
 
+def _normalize_review_items(doc_id: str, raw_reviews: Optional[Sequence[Any]]) -> List[ReviewItem]:
+    items: List[ReviewItem] = []
+    for r in raw_reviews or ():
+        if isinstance(r, ReviewItem):
+            items.append(r)
+        elif isinstance(r, dict):
+            items.append(ReviewItem(**r))
+        elif hasattr(r, "item_key"):
+            items.append(ReviewItem(
+                item_id=r.item_key, doc_id=str(getattr(r, "document_id", doc_id)), type=r.type, title=r.title,
+                page_idx=r.page_idx, display_page=r.display_page, line_number=r.line_number,
+                asset_url=f"/api/v1/documents/{doc_id}/review-items/{r.item_key}/asset" if r.asset_url else "",
+                raw_content=r.raw_content, vlm_description=r.vlm_description,
+                user_description=r.user_description, remark=r.remark, status=r.status,
+            ))
+    return items
+
+def build_pipeline_snapshot(
+    *, doc_id: str, file_name: str, overall_status: str, current_step_index: int = 1,
+    current_step_name: Optional[str] = None, raw_steps: Optional[Sequence[Dict[str, Any]]] = None,
+    pending_reviews: Optional[Sequence[Any]] = None, dedup_res: Optional[Dict[str, Any]] = None,
+    error: Optional[str] = None, kb_id: Optional[str] = None, kb_name: Optional[str] = None,
+    kb_full_path: Optional[str] = None, classification_level: Optional[int] = None,
+) -> PipelineSnapshotResponse:
+    """统一流水线状态快照构造单一事实源（供内存态与 DB/Checkpointer 恢复态共用）"""
+    reviews = _normalize_review_items(doc_id, pending_reviews)
+    is_completed = overall_status in (IngestStatus.COMPLETED.value, "completed", "active")
+    norm_status = IngestStatus.COMPLETED.value if overall_status == "active" else overall_status
+    eff_step_idx = len(STEP_NAMES) if overall_status == "active" else _clamp_step(current_step_index)
+    eff_step_name = STEP_NAMES[eff_step_idx - 1] if (overall_status == "active" or not current_step_name) else current_step_name
+    was_human_reviewed = any(r.status in ("approved", "modified") for r in reviews)
+    skipped_detail_text = "已跳过人工审核" if reviews else "无图表项，无需审核"
+
+    step_statuses: List[PipelineStepStatus] = []
+    if raw_steps and isinstance(raw_steps, (list, tuple)) and len(raw_steps) == len(STEP_NAMES):
+        step6_done = isinstance(raw_steps[5], dict) and raw_steps[5].get("status") == "completed"
+        for i, s in enumerate(raw_steps):
+            raw_st, detail_val = s.get("status", "waiting"), s.get("detail")
+            if i == 6 and not was_human_reviewed:
+                if raw_st == "waiting" and (is_completed or (step6_done and eff_step_idx >= 8)):
+                    raw_st, detail_val = "skipped", skipped_detail_text
+                elif raw_st == "skipped" and reviews:
+                    detail_val = "已跳过人工审核"
+            step_statuses.append(PipelineStepStatus(
+                step_index=s.get("step_index", i + 1), name=s.get("name", STEP_NAMES[i]), status=raw_st,
+                duration_ms=int(s.get("duration_ms") or 0), error=s.get("error"), detail=detail_val,
+            ))
+    else:
+        for i, name in enumerate(STEP_NAMES):
+            st_val = ("skipped" if (i == 6 and not was_human_reviewed) else "completed") if is_completed else "waiting"
+            step_statuses.append(PipelineStepStatus(
+                step_index=i + 1, name=name, status=st_val, duration_ms=0, detail=skipped_detail_text if st_val == "skipped" else None,
+            ))
+
+    is_dup = (bool(dedup_res.get("is_duplicate")) if dedup_res is not None else True) and norm_status == IngestStatus.DUPLICATE_WARNING.value
+    matched_id = dedup_res.get("matched_doc_id") if dedup_res is not None else None
+    top_error = error or next((s.error for s in step_statuses if s.error), None)
+    return PipelineSnapshotResponse(
+        doc_id=doc_id, file_name=file_name, kb_id=kb_id, kb_name=kb_name, kb_full_path=kb_full_path,
+        classification_level=classification_level, overall_status=norm_status, current_step_index=eff_step_idx,
+        current_step_name=eff_step_name, steps=step_statuses,
+        requires_review=bool(reviews and norm_status == IngestStatus.REVIEW.value), pending_reviews=reviews,
+        is_duplicate_warning=is_dup, matched_doc_id=matched_id, error=top_error,
+    )
+
+def _parse_positive_int(raw_val: Any) -> Optional[int]:
+    if raw_val is None or isinstance(raw_val, bool):
+        return None
+    try:
+        val = int(raw_val)
+    except (ValueError, TypeError):
+        return None
+    return val if val >= 1 else None
+
+def apply_sse_event_to_state(state: Dict[str, Any], event_name: str, data: Dict[str, Any]) -> None:
+    """将单条 SSE 事件折叠更新至流水线状态字典（供 broadcast 内存同步与运行中刷新重放共用）"""
+    if not isinstance(state, dict) or not isinstance(data, dict):
+        return
+    if data.get("pending_reviews"):
+        state["pending_reviews"] = data["pending_reviews"]
+    if event_name == "step_progress":
+        raw_step = data.get("step") if data.get("step") is not None else data.get("step_index")
+        step_idx, step_st = _parse_positive_int(raw_step), data.get("status")
+        if step_st in ("running", "completed") and state.get("overall_status") in (IngestStatus.QUEUED.value, IngestStatus.PENDING.value, "queued", "pending"):
+            state["overall_status"] = "running"
+        steps = state.get("steps")
+        if step_idx is not None and isinstance(steps, list) and 1 <= step_idx <= len(steps):
+            step_item = steps[step_idx - 1]
+            if isinstance(step_item, dict):
+                if step_st:
+                    step_item["status"] = step_st
+                if data.get("duration_ms") is not None:
+                    step_item["duration_ms"] = data["duration_ms"]
+                if "error" in data:
+                    step_item["error"] = data["error"]
+                if data.get("detail"):
+                    step_item["detail"] = data["detail"]
+            state["current_step_index"] = step_idx
+            if 1 <= step_idx <= len(STEP_NAMES):
+                state["current_step_name"] = STEP_NAMES[step_idx - 1]
+    elif event_name == "pipeline_queued":
+        state.update({"overall_status": IngestStatus.QUEUED.value, "error": None, "failed_step": None})
+        from_step = _parse_positive_int(data.get("from_step"))
+        if from_step is not None and from_step <= len(STEP_NAMES):
+            state["current_step_index"], state["current_step_name"] = from_step, STEP_NAMES[from_step - 1]
+            for idx, step_item in enumerate(state.get("steps") if isinstance(state.get("steps"), list) else ()):
+                if isinstance(step_item, dict) and (int(step_item.get("step_index") or (idx + 1)) >= from_step or step_item.get("status") == "failed"):
+                    step_item.update({"status": "waiting", "error": None, "duration_ms": 0})
+    elif event_name == "review_required":
+        state.update({"overall_status": IngestStatus.REVIEW.value, "current_step_index": 7, "current_step_name": STEP_NAMES[6]})
+    elif event_name == "review_completed":
+        state["overall_status"] = "running"
+        steps = state.get("steps")
+        if isinstance(steps, list) and len(steps) >= 7 and isinstance(steps[6], dict):
+            steps[6]["status"] = "completed"
+    elif event_name == "pipeline_resumed":
+        state.update({"overall_status": "running", "error": None})
+        from_step = _parse_positive_int(data.get("from_step"))
+        if from_step is not None and from_step <= len(STEP_NAMES):
+            state["current_step_index"], state["current_step_name"] = from_step, STEP_NAMES[from_step - 1]
+    elif event_name == "duplicate_warning":
+        state.update({"overall_status": IngestStatus.DUPLICATE_WARNING.value, "current_step_index": 11, "current_step_name": STEP_NAMES[10]})
+    elif event_name == "pipeline_completed":
+        state.update({"overall_status": IngestStatus.COMPLETED.value, "error": None})
+    elif event_name == "pipeline_cancelled":
+        state["overall_status"] = "cancelled"
+    elif event_name == "pipeline_failed":
+        state["overall_status"] = IngestStatus.FAILED.value
+        if data.get("error"):
+            state["error"] = data["error"]
+
+def _dedupe_sorted_events(raw_events: Iterable[Any], parse_json: bool = False) -> List[Dict[str, Any]]:
+    deduped: Dict[int, Dict[str, Any]] = {}
+    for item in raw_events or ():
+        try:
+            evt = json.loads(item) if parse_json else item
+            if isinstance(evt, dict) and "id" in evt:
+                deduped[int(evt["id"])] = evt
+        except Exception:
+            continue
+    return [deduped[k] for k in sorted(deduped)]
+
 class IngestPipelineManager:
-    """内存级活跃流水线状态与 SSE 事件广播中心（内置已完成流水线 LRU 定长回收，防止高并发 OOM）"""
+    """活跃流水线状态与跨进程 SSE 事件广播中心（内置已完成流水线 LRU 回收与 Redis 事件历史桥接）"""
 
     def __init__(self, max_completed_history: Optional[int] = None):
-        self._subscribers: Dict[str, List[asyncio.Queue]] = {}
+        self._subscribers: Dict[str, List[asyncio.Event]] = {}
         self._event_history: Dict[str, List[Dict[str, Any]]] = {}
         self._event_counters: Dict[str, int] = {}
+        self._event_epochs: Dict[str, str] = {}
+        self._local_fallback_mode: Dict[str, bool] = {}
         self._active_states: OrderedDict[str, IngestState] = OrderedDict()
         self._max_completed_history = max_completed_history or settings.PIPELINE_MEMORY_HISTORY_LIMIT
 
+    @staticmethod
+    def _epoch_key(doc_id: str) -> str:
+        return f"rag:sse:epoch:{doc_id}"
+    @staticmethod
+    def _seq_key(doc_id: str) -> str:
+        return f"rag:sse:seq:{doc_id}"
+    @staticmethod
+    def _events_key(doc_id: str) -> str:
+        return f"rag:sse:events:{doc_id}"
+
+    def _pop_local_doc(self, doc_id: str, wake: bool = False) -> None:
+        for store in (self._active_states, self._event_history, self._event_counters, self._event_epochs, self._local_fallback_mode):
+            store.pop(doc_id, None)
+        subs = self._subscribers.pop(doc_id, [])
+        if wake:
+            for wake_evt in subs:
+                wake_evt.set()
+
     def _evict_finished_if_needed(self):
-        """淘汰最早已完成或已失败且无活跃订阅者的历史内存快照，根除万级文档入库后的内存泄漏"""
-        if len(self._active_states) <= self._max_completed_history:
-            return
-        terminal_statuses = {
-            IngestStatus.COMPLETED.value,
-            IngestStatus.FAILED.value,
-            "completed",
-            "failed",
-            "cancelled",
-            "active",
-        }
-        to_remove = []
         excess = len(self._active_states) - self._max_completed_history
-        for did, st in self._active_states.items():
-            if excess <= 0:
-                break
-            has_subs = bool(self._subscribers.get(did))
-            if not has_subs and st.get("overall_status") in terminal_statuses:
-                to_remove.append(did)
-                excess -= 1
+        if excess <= 0:
+            return
+        to_remove = [did for did, st in self._active_states.items() if not self._subscribers.get(did) and st.get("overall_status") in _TERMINAL_STATUSES][:excess]
         for did in to_remove:
-            self._active_states.pop(did, None)
-            self._event_history.pop(did, None)
-            self._event_counters.pop(did, None)
-            self._subscribers.pop(did, None)
+            self._pop_local_doc(did, wake=False)
 
     def register_pipeline(self, doc_id: str, initial_state: IngestState):
-        """注册新的活跃流水线实例（自动剥离大体积二进制防内存堆积）"""
         initial_state["file_bytes"] = None
         self._active_states[doc_id] = initial_state
         self._active_states.move_to_end(doc_id)
-        self._event_history[doc_id] = []
-        self._event_counters[doc_id] = 0
-        if doc_id not in self._subscribers:
-            self._subscribers[doc_id] = []
+        self._event_history.setdefault(doc_id, [])
+        self._event_counters.setdefault(doc_id, 0)
+        self._subscribers.setdefault(doc_id, [])
         self._evict_finished_if_needed()
 
-    def remove_pipeline(self, doc_id: str) -> None:
-        """当上传失败中断或删除文档时，彻底移除内存中的半成品状态与事件缓存"""
+    def drop_state(self, doc_id: str) -> None:
         self._active_states.pop(doc_id, None)
-        self._event_history.pop(doc_id, None)
-        self._event_counters.pop(doc_id, None)
-        self._subscribers.pop(doc_id, None)
+
+    def remove_pipeline(self, doc_id: str) -> None:
+        self._pop_local_doc(doc_id, wake=True)
+
+    async def remove_pipeline_async(self, doc_id: str) -> None:
+        self.remove_pipeline(doc_id)
+        try:
+            await get_redis_client().delete(self._epoch_key(doc_id), self._seq_key(doc_id), self._events_key(doc_id))
+        except Exception as err:
+            logger.debug("[SSE] Redis 清理事件历史失败 (doc_id=%s): %s", doc_id, err)
 
     def get_state(self, doc_id: str) -> Optional[IngestState]:
         return self._active_states.get(doc_id)
@@ -92,150 +275,249 @@ class IngestPipelineManager:
         self._active_states.move_to_end(doc_id)
 
     async def broadcast(self, doc_id: str, event_name: str, data: Dict[str, Any]):
-        """向所有在线订阅者广播事件，并记录入事件历史"""
-        counter = self._event_counters.get(doc_id, 0) + 1
-        self._event_counters[doc_id] = counter
+        """通过单次 Redis Lua 原子世代+编号+追加桥接跨进程 SSE 回放，并向本进程订阅者发送纯唤醒信号"""
+        body_json = json.dumps({"event": event_name, "data": data}, default=str, ensure_ascii=False)
+        counter, redis_epoch = None, None
+        try:
+            raw_epoch, raw_id = await get_redis_client().eval(
+                _SSE_APPEND_LUA, 3, self._epoch_key(doc_id), self._seq_key(doc_id), self._events_key(doc_id),
+                body_json, str(_SSE_REDIS_TTL_SECONDS), str(_SSE_HISTORY_MAX_LEN), uuid.uuid4().hex[:16],
+            )
+            redis_epoch = raw_epoch.decode("utf-8") if isinstance(raw_epoch, (bytes, bytearray)) else str(raw_epoch)
+            counter = int(raw_id)
+        except Exception as err:
+            logger.debug("[SSE] Redis 原子写入事件失败，回退进程内计数 (doc_id=%s): %s", doc_id, err)
 
-        event_packet = {
-            "id": counter,
-            "event": event_name,
-            "data": data
-        }
-        if doc_id not in self._event_history:
-            self._event_history[doc_id] = []
-        self._event_history[doc_id].append(event_packet)
-        if len(self._event_history[doc_id]) > 200:
-            self._event_history[doc_id] = self._event_history[doc_id][-200:]
+        if counter is not None and redis_epoch is not None:
+            if self._event_epochs.get(doc_id) != redis_epoch or self._local_fallback_mode.get(doc_id):
+                self._event_history[doc_id], self._event_counters[doc_id] = [], 0
+            self._event_epochs[doc_id], self._local_fallback_mode[doc_id] = redis_epoch, False
+            self._event_counters[doc_id] = max(self._event_counters.get(doc_id, 0), counter)
+        else:
+            self._local_fallback_mode[doc_id] = True
+            cur_ep = self._event_epochs.get(doc_id)
+            if not cur_ep or not str(cur_ep).startswith("local-"):
+                self._event_epochs[doc_id] = f"local-{uuid.uuid4().hex[:12]}"
+            counter = self._event_counters.get(doc_id, 0) + 1
+            self._event_counters[doc_id] = counter
 
-        # 同步状态
+        event_packet = {"id": counter, "event": event_name, "data": data}
+        history = self._event_history.setdefault(doc_id, [])
+        if not history or counter > int(history[-1]["id"]):
+            history.append(event_packet)
+        else:
+            self._event_history[doc_id] = sorted([e for e in history if int(e["id"]) != counter] + [event_packet], key=lambda e: int(e["id"]))
+        if len(self._event_history[doc_id]) > _SSE_HISTORY_MAX_LEN:
+            self._event_history[doc_id] = self._event_history[doc_id][-_SSE_HISTORY_MAX_LEN:]
+
         state = self._active_states.get(doc_id)
         if state:
-            if "pending_reviews" in data and data["pending_reviews"]:
-                state["pending_reviews"] = data["pending_reviews"]
-            if event_name == "step_progress":
-                step_idx = data.get("step")
-                status = data.get("status")
-                if status in ("running", "completed") and state.get("overall_status") in (
-                    IngestStatus.QUEUED.value,
-                    IngestStatus.PENDING.value,
-                    "queued",
-                    "pending",
-                ):
-                    state["overall_status"] = "running"
-                if step_idx and 1 <= step_idx <= len(state.get("steps", [])):
-                    state["steps"][step_idx - 1]["status"] = status
-                    state["current_step_index"] = step_idx
-                    if "duration_ms" in data:
-                        state["steps"][step_idx - 1]["duration_ms"] = data["duration_ms"]
-                    if "error" in data:
-                        state["steps"][step_idx - 1]["error"] = data["error"]
-                    if "detail" in data and data["detail"]:
-                        state["steps"][step_idx - 1]["detail"] = data["detail"]
-            elif event_name == "pipeline_queued":
-                state["overall_status"] = IngestStatus.QUEUED.value
-            elif event_name == "review_required":
-                state["overall_status"] = IngestStatus.REVIEW.value
-            elif event_name in ("review_completed", "pipeline_resumed"):
-                state["overall_status"] = "running"
-            elif event_name == "duplicate_warning":
-                state["overall_status"] = IngestStatus.DUPLICATE_WARNING.value
-            elif event_name == "pipeline_completed":
-                state["overall_status"] = IngestStatus.COMPLETED.value
-            elif event_name == "pipeline_failed":
-                state["overall_status"] = IngestStatus.FAILED.value
-                if "error" in data and data["error"]:
-                    state["error"] = data["error"]
-
-        subscribers = list(self._subscribers.get(doc_id, []))
-        for q in subscribers:
-            await q.put(event_packet)
-
-        if event_name in ("pipeline_completed", "pipeline_failed"):
+            apply_sse_event_to_state(state, event_name, data)
+        for wake_evt in list(self._subscribers.get(doc_id, [])):
+            wake_evt.set()
+        if event_name in ("pipeline_completed", "pipeline_failed", "pipeline_cancelled"):
             self._evict_finished_if_needed()
 
-    def subscribe(self, doc_id: str) -> asyncio.Queue:
-        """为客户端连接创建 SSE 事件接收队列"""
-        if doc_id not in self._subscribers:
-            self._subscribers[doc_id] = []
-        q = asyncio.Queue()
-        self._subscribers[doc_id].append(q)
-        return q
+    def subscribe(self, doc_id: str) -> asyncio.Event:
+        wake_evt = asyncio.Event()
+        self._subscribers.setdefault(doc_id, []).append(wake_evt)
+        return wake_evt
 
-    def unsubscribe(self, doc_id: str, q: asyncio.Queue):
-        """客户端断开连接时注销队列"""
+    def unsubscribe(self, doc_id: str, wake_evt: asyncio.Event):
         subscribers = self._subscribers.get(doc_id, [])
-        if q in subscribers:
-            subscribers.remove(q)
+        if wake_evt in subscribers:
+            subscribers.remove(wake_evt)
+        if not subscribers:
+            self._subscribers.pop(doc_id, None)
 
     def get_history(self, doc_id: str) -> List[Dict[str, Any]]:
         return self._event_history.get(doc_id, [])
 
-    def to_snapshot(self, doc_id: str) -> Optional[PipelineSnapshotResponse]:
-        """构建与前端兼容的流水线状态快照"""
-        state = self._active_states.get(doc_id)
-        if not state:
-            return None
+    async def _read_authoritative_events_async(self, doc_id: str) -> Tuple[Optional[str], int, List[Dict[str, Any]]]:
+        """读取权威 (epoch, latest_id, all_events)：Redis 可达时以 Redis 为唯一源，绝不混入本地缓存"""
+        try:
+            async with get_redis_client().pipeline(transaction=False) as pipe:
+                pipe.get(self._epoch_key(doc_id))
+                pipe.get(self._seq_key(doc_id))
+                pipe.lrange(self._events_key(doc_id), 0, -1)
+                raw_epoch, raw_seq, raw_items = await pipe.execute()
+            if raw_epoch is None or raw_seq is None:
+                return None, 0, []
+            current_epoch = raw_epoch.decode("utf-8") if isinstance(raw_epoch, (bytes, bytearray)) else str(raw_epoch)
+            all_events = _dedupe_sorted_events(raw_items, parse_json=True)
+            return current_epoch, max(int(raw_seq), int(all_events[-1]["id"]) if all_events else 0), all_events
+        except Exception as err:
+            logger.debug("[SSE] Redis 读取事件历史失败，回退本地缓存 (doc_id=%s): %s", doc_id, err)
+        local_events = _dedupe_sorted_events(self._event_history.get(doc_id, []), parse_json=False)
+        local_seq = int(self._event_counters.get(doc_id, 0) or 0)
+        return self._event_epochs.get(doc_id), max(local_seq, int(local_events[-1]["id"]) if local_events else 0), local_events
 
-        pending_reviews_raw = state.get("pending_reviews", [])
-        reviews = [
-            ReviewItem(**r) if isinstance(r, dict) else r
-            for r in pending_reviews_raw
-        ]
-
-        overall_status = state.get("overall_status", "pending")
-        current_step_index = int(state.get("current_step_index", 1) or 1)
-        was_human_reviewed = any(
-            getattr(r, "status", None) in ("approved", "modified") for r in reviews
+    async def poll_events_async(
+        self, doc_id: str, since_id: int, expected_epoch: Optional[str] = None
+    ) -> Tuple[Optional[str], int, bool, List[Dict[str, Any]]]:
+        """游标轮询 + 世代切换/序号重置/LTRIM 缺口检测 + 已被重试取代的旧轮终态事件过滤"""
+        current_epoch, latest_id, all_events = await self._read_authoritative_events_async(doc_id)
+        need_resync = (
+            (bool(expected_epoch) and bool(current_epoch) and current_epoch != expected_epoch)
+            or (since_id > 0 and latest_id < since_id)
+            or (since_id > 0 and bool(all_events) and int(all_events[0]["id"]) > since_id + 1)
+            or (since_id > 0 and not all_events and (latest_id > since_id or (expected_epoch is None and latest_id > 0)))
         )
-        raw_steps = state.get("steps", [])
-        step6_done = (
-            len(raw_steps) >= 6
-            and isinstance(raw_steps[5], dict)
-            and raw_steps[5].get("status") == "completed"
-        )
+        if need_resync:
+            return current_epoch, latest_id, True, []
+        latest_queued_id = max((int(e["id"]) for e in all_events if e.get("event") == "pipeline_queued"), default=0)
+        min_id = max(since_id + 1, latest_queued_id) if (latest_queued_id > 0 and since_id < latest_queued_id) else (since_id + 1)
+        return current_epoch, latest_id, False, [e for e in all_events if int(e["id"]) >= min_id]
 
-        step_statuses = []
-        for i, s in enumerate(raw_steps):
-            raw_st = s.get("status", "waiting")
-            detail_val = s.get("detail")
-            if (
-                i == 6
-                and raw_st == "waiting"
-                and not was_human_reviewed
-                and (overall_status in ("completed", "active") or (step6_done and current_step_index >= 8))
-            ):
-                raw_st = "skipped"
-                detail_val = "已跳过人工审核" if len(reviews) > 0 else "无图表项，无需审核"
+    async def get_history_async(self, doc_id: str, since_id: int = 0) -> List[Dict[str, Any]]:
+        _, _, all_events = await self._read_authoritative_events_async(doc_id)
+        return [evt for evt in all_events if int(evt["id"]) > since_id]
 
-            step_statuses.append(
-                PipelineStepStatus(
-                    step_index=s.get("step_index", i + 1),
-                    name=s.get("name", STEP_NAMES[i]),
-                    status=raw_st,
-                    duration_ms=int(s.get("duration_ms") or 0),
-                    error=s.get("error"),
-                    detail=detail_val,
-                )
-            )
+    async def has_event_history_async(self, doc_id: str) -> bool:
+        try:
+            return int(await get_redis_client().llen(self._events_key(doc_id))) > 0
+        except Exception as err:
+            logger.debug("[SSE] Redis 检查事件历史失败，回退本地缓存 (doc_id=%s): %s", doc_id, err)
+            return bool(self._event_history.get(doc_id))
 
-        dedup_info = state.get("dedup_res") or {}
-        is_dup = bool(dedup_info.get("is_duplicate")) and overall_status == IngestStatus.DUPLICATE_WARNING.value
-        matched_id = dedup_info.get("matched_doc_id")
-        top_error = state.get("error") or next((s.error for s in step_statuses if s.error), None)
-
-        return PipelineSnapshotResponse(
-            doc_id=doc_id,
-            file_name=state.get("file_name", "unknown"),
-            overall_status=overall_status,
-            current_step_index=current_step_index,
-            current_step_name=state.get("current_step_name", STEP_NAMES[0]),
-            steps=step_statuses,
-            requires_review=bool(reviews and overall_status == IngestStatus.REVIEW.value),
-            pending_reviews=reviews,
-            is_duplicate_warning=is_dup,
-            matched_doc_id=matched_id,
-            error=top_error,
-        )
-
-# 全局单例管理器
 pipeline_manager = IngestPipelineManager()
+
+def is_valid_review_checkpoint(snapshot: Any, norm_doc_id: str) -> bool:
+    """校验 Checkpoint 归属当前文档且存在合法未消费的 review_required LangGraph interrupt"""
+    values = getattr(snapshot, "values", None)
+    if not snapshot or not isinstance(values, dict) or str(values.get("doc_id") or "") != norm_doc_id:
+        return False
+    found_valid = False
+    for task in getattr(snapshot, "tasks", None) or ():
+        for intr in getattr(task, "interrupts", None) or ():
+            val = getattr(intr, "value", intr)
+            if (
+                not isinstance(val, dict) or val.get("event") != "review_required"
+                or str(val.get("doc_id") or "").strip() != norm_doc_id
+                or not isinstance(val.get("pending_reviews"), list) or not val["pending_reviews"]
+            ):
+                return False
+            found_valid = True
+    return found_valid
+
+def is_valid_duplicate_checkpoint(snapshot: Any, norm_doc_id: str) -> bool:
+    """校验防重挂起 Checkpoint 归属当前文档、无未消费 interrupt、状态为 duplicate_warning 且可安全跳转第 11 步"""
+    from rag_kb.graph.edges import can_safely_jump_to_step
+    values = getattr(snapshot, "values", None)
+    if (
+        not snapshot or not isinstance(values, dict) or str(values.get("doc_id") or "") != norm_doc_id
+        or any(getattr(t, "interrupts", None) for t in (getattr(snapshot, "tasks", None) or ()))
+        or values.get("overall_status") != IngestStatus.DUPLICATE_WARNING.value
+    ):
+        return False
+    dedup_res = values.get("dedup_res")
+    raw_matched_id = dedup_res.get("matched_doc_id") if isinstance(dedup_res, dict) and dedup_res.get("is_duplicate") else None
+    if not raw_matched_id or isinstance(raw_matched_id, bool):
+        return False
+    try:
+        uuid.UUID(str(raw_matched_id).strip())
+    except (ValueError, TypeError, AttributeError):
+        return False
+    return _parse_positive_int(dedup_res.get("matched_version")) is not None and can_safely_jump_to_step(values, 11)
+
+async def recover_pipeline_from_db_and_checkpoint(
+    db: AsyncSession, user: EffectiveAuthzContext, doc_id: str, action: str
+) -> Tuple[Document, KnowledgeBase, int, Optional[IngestState]]:
+    """统一 DB 前置鉴权 + 内存态对齐 + PostgreSQL Checkpointer 跨重启恢复"""
+    try:
+        doc_uuid = uuid.UUID(str(doc_id))
+    except ValueError:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="无效的文档 UUID 格式")
+    norm_doc_id = str(doc_uuid)
+    doc = await db.get(Document, doc_uuid, populate_existing=True)
+    if doc is None:
+        await pipeline_manager.remove_pipeline_async(norm_doc_id)
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"未找到文档 {norm_doc_id}")
+    kb, eff_level = await assert_doc_access(db, user, doc, action)
+
+    if doc.overall_status in (IngestStatus.REVIEW.value, IngestStatus.DUPLICATE_WARNING.value):
+        try:
+            from rag_kb.graph.build import get_ingest_graph
+            snapshot = await get_ingest_graph().aget_state({"configurable": {"thread_id": norm_doc_id}})
+        except Exception as err:
+            logger.warning("[PipelineRecover] 读取 Checkpoint 失败或未初始化 (doc_id=%s): %s", norm_doc_id, err)
+            pipeline_manager.drop_state(norm_doc_id)
+            return doc, kb, eff_level, None
+        if is_valid_review_checkpoint(snapshot, norm_doc_id) if doc.overall_status == IngestStatus.REVIEW.value else is_valid_duplicate_checkpoint(snapshot, norm_doc_id):
+            recovered: Dict[str, Any] = dict(snapshot.values)
+        else:
+            pipeline_manager.drop_state(norm_doc_id)
+            return doc, kb, eff_level, None
+
+        _sync_doc_meta(recovered, doc, kb)
+        recovered.update({"doc_id": norm_doc_id, "overall_status": doc.overall_status, "error": None})
+        if not recovered.get("file_name"):
+            recovered["file_name"] = doc.title
+        if doc.overall_status == IngestStatus.REVIEW.value:
+            recovered.update({"current_step_index": 7, "current_step_name": STEP_NAMES[6]})
+            if not recovered.get("pending_reviews"):
+                intr_rev = next(
+                    (val["pending_reviews"] for t in (getattr(snapshot, "tasks", None) or ()) for intr in (getattr(t, "interrupts", None) or ())
+                     if isinstance((val := getattr(intr, "value", intr)), dict) and val.get("pending_reviews")),
+                    None,
+                )
+                if intr_rev:
+                    recovered["pending_reviews"] = list(intr_rev)
+        else:
+            recovered.update({"current_step_index": 11, "current_step_name": STEP_NAMES[10]})
+        if _has_full_steps(doc.pipeline_steps):
+            recovered["steps"] = _strip_pending_resume_steps(doc.pipeline_steps)
+        pipeline_manager.update_state(norm_doc_id, recovered)  # type: ignore[arg-type]
+        return doc, kb, eff_level, recovered  # type: ignore[return-value]
+
+    state = pipeline_manager.get_state(norm_doc_id)
+    if doc.overall_status == "running":
+        base_step_idx = _clamp_step(doc.current_step_index)
+        base_steps = _strip_pending_resume_steps(doc.pipeline_steps) if _has_full_steps(doc.pipeline_steps) else _default_steps()
+        if state is None:
+            running_state: Dict[str, Any] = {
+                "doc_id": norm_doc_id, "tenant_id": doc.tenant_id, "kb_id": str(kb.id), "kb_name": kb.name,
+                "classification_level": int(doc.classification_level), "file_name": doc.title, "overall_status": "running",
+                "current_step_index": base_step_idx, "current_step_name": STEP_NAMES[base_step_idx - 1],
+                "steps": _copy_steps(base_steps), "pending_reviews": [], "error": None,
+            }
+        else:
+            _sync_doc_meta(state, doc, kb)
+            state["error"] = None
+            if state.get("overall_status") != "running" or base_step_idx > _clamp_step(state.get("current_step_index")):
+                state.update({"overall_status": "running", "current_step_index": base_step_idx, "current_step_name": STEP_NAMES[base_step_idx - 1], "steps": _copy_steps(base_steps)})
+            else:
+                state["overall_status"] = "running"
+            running_state = {**state, "steps": _copy_steps(state["steps"] if _has_full_steps(state.get("steps")) else base_steps)}
+
+        history = await pipeline_manager.get_history_async(norm_doc_id, since_id=0)
+        if history:
+            last_q = next((i for i in range(len(history) - 1, -1, -1) if history[i].get("event") == "pipeline_queued"), None)
+            for evt in (history[last_q:] if last_q is not None else history):
+                ename, edata = evt.get("event"), evt.get("data")
+                if ename not in _RUNNING_REPLAY_EVENTS or not isinstance(edata, dict):
+                    continue
+                if ename == "step_progress" and last_q is None:
+                    estep = _parse_positive_int(edata.get("step") if edata.get("step") is not None else edata.get("step_index"))
+                    if estep is not None and estep < base_step_idx and edata.get("status") in ("failed", "pending_review", "duplicate_warning"):
+                        continue
+                apply_sse_event_to_state(running_state, ename, edata)
+
+        final_step_idx = max(base_step_idx, _clamp_step(running_state.get("current_step_index")))
+        running_state.update({"overall_status": "running", "current_step_index": final_step_idx, "current_step_name": STEP_NAMES[final_step_idx - 1], "error": None})
+        return doc, kb, eff_level, running_state  # type: ignore[return-value]
+
+    if state is None:
+        return doc, kb, eff_level, None
+    _sync_doc_meta(state, doc, kb)
+    step_idx = len(STEP_NAMES) if doc.overall_status == "active" else _clamp_step(doc.current_step_index)
+    state.update({"overall_status": IngestStatus.COMPLETED.value if doc.overall_status == "active" else doc.overall_status, "current_step_index": step_idx, "current_step_name": STEP_NAMES[step_idx - 1]})
+    if _has_full_steps(doc.pipeline_steps):
+        state["steps"] = _strip_pending_resume_steps(doc.pipeline_steps)
+    if doc.overall_status != IngestStatus.FAILED.value:
+        state["error"] = None
+    elif isinstance(state.get("steps"), list):
+        step_err = next((s.get("error") for s in state["steps"] if isinstance(s, dict) and s.get("error")), None)
+        if step_err:
+            state["error"] = step_err
+    return doc, kb, eff_level, state

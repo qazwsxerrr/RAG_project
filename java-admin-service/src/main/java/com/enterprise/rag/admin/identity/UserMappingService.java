@@ -34,7 +34,7 @@ public class UserMappingService {
     ) {}
 
     @Transactional(noRollbackFor = ResponseStatusException.class)
-    public MappedIdentity mapAndProvision(OidcUser oidcUser, boolean syncIdpDepartments) {
+    public MappedIdentity mapAndProvision(OidcUser oidcUser) {
         if (oidcUser == null) {
             throw new ResponseStatusException(HttpStatus.UNAUTHORIZED, "【鉴权失败】缺少 OIDC 会话身份");
         }
@@ -45,9 +45,9 @@ public class UserMappingService {
 
         String tenantId = extractTenantId(oidcUser);
         String realName = firstNonBlank(
-                oidcUser.getPreferredUsername(),
-                oidcUser.getFullName(),
-                oidcUser.getName(),
+                readStringClaim(oidcUser, "preferred_username"),
+                readStringClaim(oidcUser, "name"),
+                oidcUser.getUserInfo() == null ? oidcUser.getName() : null,
                 "employee_" + externalId.substring(0, Math.min(8, externalId.length()))
         );
 

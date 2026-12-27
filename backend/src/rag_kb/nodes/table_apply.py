@@ -2,7 +2,7 @@
 
 流水线第八环：
 将经过人机审核确认（或模型初版）的图片、流程图、代码块与结构化表格摘要原位回填至 Markdown 占位符，
-产出 full.enhanced.md 并将全文与元数据归档上云至阿里云 OSS。
+产出 full.enhanced.md 并将全文与元数据归档上云至腾讯云 COS。
 """
 
 import asyncio
@@ -49,11 +49,10 @@ class TableApplyNode(BaseNode):
                 "detail": "正在合并图表说明与文档正文..."
             })
 
-        # 获取原始 Markdown 文本
+        # 获取原始 Markdown 文本（跨实例/重启恢复到第 8 步时直接复用 Checkpoint 中的 md_content）
         content = state.get("md_content") or ""
-        if not content and full_md_path.exists():
-            with open(full_md_path, "r", encoding="utf-8") as f:
-                content = f.read()
+        if not content and await asyncio.to_thread(full_md_path.exists):
+            content = await asyncio.to_thread(full_md_path.read_text, encoding="utf-8")
 
         if not content:
             raise RuntimeError(f"【回填错误】未能获取原始 Markdown 内容 (doc_id={doc_id})")
@@ -236,14 +235,17 @@ class TableApplyNode(BaseNode):
             else:
                 logger.warning(f"【代码块回填警告】未能定位代码块位置 [block_id={code_blk.block_id}], 保持原地未替换！")
 
-        # 写入本地 full.enhanced.md
-        with open(enhanced_md_path, "w", encoding="utf-8") as f:
-            f.write(content)
+        # 写入本地 full.enhanced.md（跨实例或重启恢复到第 8 步时确保目标目录已存在）
+        def _write_enhanced_md() -> None:
+            doc_dir.mkdir(parents=True, exist_ok=True)
+            enhanced_md_path.write_text(content, encoding="utf-8")
+
+        await asyncio.to_thread(_write_enhanced_md)
 
         state["enhanced_md_content"] = content
         state["enhanced_md_path"] = str(enhanced_md_path)
 
-        # 5. 上传增强版 Markdown 及结构元数据至阿里云 OSS
+        # 5. 上传增强版 Markdown 及结构元数据至腾讯云 COS
         enhanced_bytes = content.encode("utf-8")
         enhanced_oss_path = f"rag_storage/parsed/{doc_id}/full.enhanced.md"
         enhanced_oss_url = await asyncio.to_thread(
@@ -254,43 +256,20 @@ class TableApplyNode(BaseNode):
         )
         state["enhanced_md_oss_url"] = enhanced_oss_url
 
-        # 上传原始 full.md
-        if full_md_path.exists():
-            with open(full_md_path, "rb") as f:
-                full_md_bytes = f.read()
-            full_md_oss_path = f"rag_storage/parsed/{doc_id}/full.md"
-            await asyncio.to_thread(
-                oss_service.upload_file,
-                full_md_bytes,
-                full_md_oss_path,
-                content_type="text/markdown; charset=utf-8"
-            )
-
-        # 上传版面结构元数据 content_list.json
-        cl_path = doc_dir / f"{doc_id}_content_list.json"
-        if cl_path.exists():
-            with open(cl_path, "rb") as f:
-                cl_bytes = f.read()
-            cl_oss_path = f"rag_storage/parsed/{doc_id}/{doc_id}_content_list.json"
-            await asyncio.to_thread(
-                oss_service.upload_file,
-                cl_bytes,
-                cl_oss_path,
-                content_type="application/json; charset=utf-8"
-            )
-
-        # 上传 layout.json
-        layout_path = doc_dir / "layout.json"
-        if layout_path.exists():
-            with open(layout_path, "rb") as f:
-                layout_bytes = f.read()
-            layout_oss_path = f"rag_storage/parsed/{doc_id}/layout.json"
-            await asyncio.to_thread(
-                oss_service.upload_file,
-                layout_bytes,
-                layout_oss_path,
-                content_type="application/json; charset=utf-8"
-            )
+        # 上传原始 full.md 及本地版面结构元数据（跨实例恢复若无本地文件则静默跳过）
+        for local_path, oss_name, content_type in (
+            (full_md_path, "full.md", "text/markdown; charset=utf-8"),
+            (doc_dir / f"{doc_id}_content_list.json", f"{doc_id}_content_list.json", "application/json; charset=utf-8"),
+            (doc_dir / "layout.json", "layout.json", "application/json; charset=utf-8"),
+        ):
+            if await asyncio.to_thread(local_path.exists):
+                file_bytes = await asyncio.to_thread(local_path.read_bytes)
+                await asyncio.to_thread(
+                    oss_service.upload_file,
+                    file_bytes,
+                    f"rag_storage/parsed/{doc_id}/{oss_name}",
+                    content_type=content_type,
+                )
 
         state["overall_status"] = IngestStatus.TABLE_APPLY.value
 

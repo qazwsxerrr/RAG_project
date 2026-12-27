@@ -39,11 +39,10 @@ class CrossLanguageContractTest {
         try {
             Files.writeString(tempPub, pem, StandardCharsets.UTF_8);
             JwtConfig rotCfg = new JwtConfig();
-            Path privPath = Paths.get("../keys/rsa_private.pem").toAbsolutePath().normalize();
-            Path pubPath = Paths.get("../keys/rsa_public.pem").toAbsolutePath().normalize();
+            Path[] keyPaths = AuthTestSupport.resolveTestRsaKeyPaths();
             ReflectionTestUtils.setField(rotCfg, "keyId", "rag-admin-key-2");
-            ReflectionTestUtils.setField(rotCfg, "privateKeyPath", privPath.toString());
-            ReflectionTestUtils.setField(rotCfg, "publicKeyPath", pubPath.toString());
+            ReflectionTestUtils.setField(rotCfg, "privateKeyPath", keyPaths[0].toString());
+            ReflectionTestUtils.setField(rotCfg, "publicKeyPath", keyPaths[1].toString());
             ReflectionTestUtils.setField(rotCfg, "previousKeyId", "rag-admin-key-1");
             ReflectionTestUtils.setField(rotCfg, "previousPublicKeyPath", tempPub.toString());
 

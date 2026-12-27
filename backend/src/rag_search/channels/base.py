@@ -1,21 +1,21 @@
-"""src/rag_search/channels/base.py —— 四路召回通道的公共基座（全面接入多维权限 SQL PDP）。
-
-核心安全不变量：
-1. 彻底移除 "/" 全放行逻辑；
-2. 强制 JOIN Document 与 JOIN KnowledgeBase，统一委托 rag_kb.core.authz.sql_filters 施加逐动作组织范围 + KB ACL + L1-L4 密级前置过滤；
-3. 缺少 authz_filter_spec 时坚决 Fail-Closed 抛错拦截；
-4. make_candidate 不再输出 raw_oss_url，附加 kb_id / kb_name / classification_level。
-"""
+"""src/rag_search/channels/base.py —— 四路召回通道的公共基座（多维权限 SQL PDP + Fail-Closed）。"""
 
 import uuid
 from typing import Any, Dict, List, Optional, Sequence
-from sqlalchemy import cast, String
+from sqlalchemy import String, cast, func, select
 from sqlalchemy.dialects.postgresql import ARRAY
 
 from rag_kb.core.authz.models import format_kb_full_path
 from rag_kb.core.authz.sql_filters import apply_document_authz_join_and_filter
 from rag_kb.core.constants import Permissions
-from rag_kb.db.models import Document, DocumentChunk
+from rag_kb.db.models import Document, DocumentChunk, KnowledgeBase
+
+
+def assert_authz_context(authz_filter_spec: Any) -> Any:
+    """四路召回统一首行 Fail-Closed 门禁"""
+    if authz_filter_spec is None:
+        raise ValueError("【数据隔离安全拦截】缺少 EffectiveAuthzContext 授权过滤上下文 (Fail-Closed)")
+    return authz_filter_spec
 
 
 def apply_filters(
@@ -26,15 +26,13 @@ def apply_filters(
     tags_scope: Optional[List[str]] = None,
 ):
     """注入状态、多维权限（租户 + 多部门 + KB ACL + L1-L4 密级）、分类及标签前置过滤谓词"""
-    if authz_filter_spec is None:
-        raise ValueError("【数据隔离安全拦截】缺少 EffectiveAuthzContext 授权过滤上下文 (Fail-Closed)")
+    assert_authz_context(authz_filter_spec)
 
     stmt = stmt.join(Document, DocumentChunk.document_id == Document.id)
     stmt = stmt.where(
         Document.overall_status.in_(["active", "completed"]),
         Document.is_active.is_(True),
     )
-
     stmt = apply_document_authz_join_and_filter(
         stmt=stmt,
         ctx=authz_filter_spec,
@@ -51,6 +49,32 @@ def apply_filters(
             stmt = stmt.where(Document.tags.op("?|")(cast(clean_tags, ARRAY(String))))
 
     return stmt
+
+
+def build_chunk_projection_stmt(
+    *extra_cols: Any,
+    authz_filter_spec: Any = None,
+    kb_ids: Optional[Sequence[uuid.UUID]] = None,
+    category_scope: Optional[str] = None,
+    tags_scope: Optional[List[str]] = None,
+):
+    """构造带多维权限前置过滤的切片标准投影查询"""
+    eff_level_expr = func.greatest(KnowledgeBase.min_classification_level, Document.classification_level).label("eff_level")
+    stmt = select(
+        DocumentChunk,
+        Document.title.label("doc_title"),
+        KnowledgeBase.id.label("kb_id"),
+        KnowledgeBase.name.label("kb_name"),
+        eff_level_expr,
+        *extra_cols,
+    )
+    return apply_filters(
+        stmt,
+        authz_filter_spec=authz_filter_spec,
+        kb_ids=kb_ids,
+        category_scope=category_scope,
+        tags_scope=tags_scope,
+    )
 
 
 def make_candidate(
@@ -90,3 +114,20 @@ def make_candidate(
         "dense_embedding": chunk_obj.dense_embedding,
         "remark": None,
     }
+
+
+def rows_to_candidates(rows: Sequence[Any], channel_name: str) -> List[Dict[str, Any]]:
+    """将标准投影行序列转换为候选切片列表"""
+    return [
+        make_candidate(
+            chunk_obj=row[0],
+            doc_title=row[1],
+            kb_id=str(row[2]),
+            kb_name=row[3],
+            effective_classification_level=int(row[4]),
+            score=float(row[5]),
+            channel_name=channel_name,
+            rank=idx + 1,
+        )
+        for idx, row in enumerate(rows)
+    ]

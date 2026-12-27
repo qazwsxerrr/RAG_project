@@ -64,9 +64,9 @@ class EnrichNode(BaseNode):
             async with img_sem:
                 logger.info(f"▶ [VLM] 正在分析第 {idx + 1}/{len(image_elements)} 张配图 (页码: {img_el.get('page_idx', 0) + 1})...")
                 if is_flowchart:
-                    desc = await asyncio.to_thread(vlm_service.describe_flowchart, raw_url, ctx)
+                    desc = await vlm_service.describe_flowchart(raw_url, ctx)
                 else:
-                    desc = await asyncio.to_thread(vlm_service.describe_image, raw_url, ctx)
+                    desc = await vlm_service.describe_image(raw_url, ctx)
                 img_el["vlm_description"] = desc
 
         if image_elements:

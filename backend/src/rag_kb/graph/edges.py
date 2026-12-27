@@ -130,30 +130,20 @@ def is_failed(state: IngestState) -> bool:
         or state.get("error") is not None
     )
 
-def route_after_ingest(state: IngestState) -> str:
-    if is_failed(state):
-        return END
-    return NODE_MINERU
+def _make_next_node_router(next_node: str):
+    def _router(state: IngestState) -> str:
+        return END if is_failed(state) else next_node
 
-def route_after_mineru(state: IngestState) -> str:
-    if is_failed(state):
-        return END
-    return NODE_LOADER
+    _router.__name__ = f"route_to_{next_node}"
+    return _router
 
-def route_after_loader(state: IngestState) -> str:
-    if is_failed(state):
-        return END
-    return NODE_UPLOAD
 
-def route_after_upload(state: IngestState) -> str:
-    if is_failed(state):
-        return END
-    return NODE_ENRICH
+route_after_ingest = _make_next_node_router(NODE_MINERU)
+route_after_mineru = _make_next_node_router(NODE_LOADER)
+route_after_loader = _make_next_node_router(NODE_UPLOAD)
+route_after_upload = _make_next_node_router(NODE_ENRICH)
+route_after_enrich = _make_next_node_router(NODE_TABLE)
 
-def route_after_enrich(state: IngestState) -> str:
-    if is_failed(state):
-        return END
-    return NODE_TABLE
 
 def route_after_table(state: IngestState) -> str:
     if is_failed(state):
@@ -163,22 +153,8 @@ def route_after_table(state: IngestState) -> str:
         return NODE_REVIEW
     return NODE_TABLE_APPLY
 
-def route_after_review(state: IngestState) -> str:
-    if is_failed(state):
-        return END
-    return NODE_TABLE_APPLY
 
-def route_after_table_apply(state: IngestState) -> str:
-    if is_failed(state):
-        return END
-    return NODE_SPLITTER
-
-def route_after_splitter(state: IngestState) -> str:
-    if is_failed(state):
-        return END
-    return NODE_EMBEDDER
-
-def route_after_embedder(state: IngestState) -> str:
-    if is_failed(state):
-        return END
-    return NODE_STORE
+route_after_review = _make_next_node_router(NODE_TABLE_APPLY)
+route_after_table_apply = _make_next_node_router(NODE_SPLITTER)
+route_after_splitter = _make_next_node_router(NODE_EMBEDDER)
+route_after_embedder = _make_next_node_router(NODE_STORE)
