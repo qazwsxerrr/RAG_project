@@ -5,9 +5,10 @@
 严格遵守 Fail-Fast 原则，API 异常或凭据缺失坚决报错，绝不使用随机向量伪造数据。
 """
 
+import math
 import time
 import logging
-from typing import List, Tuple
+from typing import Dict, List, Tuple
 import httpx
 from rag_kb.core.config import settings, derive_provider_from_url
 from rag_kb.core.network.egress import SSRFSecurityError
@@ -49,6 +50,8 @@ class EmbeddingService:
         """批量生成文本的 1024 维稠密特征向量"""
         if not texts:
             return []
+        if isinstance(batch_size, bool) or not isinstance(batch_size, int) or batch_size < 1:
+            raise ValueError(f"【向量计算错误】batch_size 必须为正整数，实际为: {batch_size!r}")
 
         t0 = time.perf_counter()
 
@@ -95,11 +98,46 @@ class EmbeddingService:
                     safe_meta = format_safe_upstream_meta(data)
                     raise RuntimeError(f"【向量格式错误】API 响应缺少有效的 'data' 字段{safe_meta}")
 
-                batch_embeddings = [item["embedding"] for item in data["data"]]
-                for vec in batch_embeddings:
-                    if len(vec) != self.dim:
-                        raise RuntimeError(f"【向量维度异常】期望 {self.dim} 维向量，实际返回 {len(vec)} 维！")
+                raw_items = data["data"]
+                if len(raw_items) != len(batch):
+                    raise RuntimeError(
+                        f"【向量数量异常】期望返回 {len(batch)} 条向量，实际返回 {len(raw_items)} 条"
+                    )
 
+                indexed_embeddings: Dict[int, List[float]] = {}
+                for pos, item in enumerate(raw_items):
+                    if not isinstance(item, dict):
+                        raise RuntimeError(f"【向量格式错误】批次内第 {pos} 条结果不是对象")
+                    raw_idx = item.get("index")
+                    if isinstance(raw_idx, bool) or not isinstance(raw_idx, int):
+                        raise RuntimeError(
+                            f"【向量索引异常】批次内第 {pos} 条结果缺少合法整数 index (type={type(raw_idx).__name__})"
+                        )
+                    if raw_idx < 0 or raw_idx >= len(batch):
+                        raise RuntimeError(
+                            f"【向量索引越界】批次内第 {pos} 条结果 index={raw_idx} 超出有效范围 [0, {len(batch) - 1}]"
+                        )
+                    if raw_idx in indexed_embeddings:
+                        raise RuntimeError(f"【向量索引重复】响应包含重复的 index={raw_idx}")
+
+                    vec = item.get("embedding")
+                    if not isinstance(vec, list):
+                        raise RuntimeError(f"【向量格式错误】index={raw_idx} 缺少合法的 'embedding' 列表")
+                    if len(vec) != self.dim:
+                        raise RuntimeError(
+                            f"【向量维度异常】index={raw_idx} 期望 {self.dim} 维向量，实际返回 {len(vec)} 维！"
+                        )
+
+                    norm_vec: List[float] = []
+                    for dim_i, val in enumerate(vec):
+                        if isinstance(val, bool) or not isinstance(val, (int, float)) or not math.isfinite(float(val)):
+                            raise RuntimeError(
+                                f"【向量数值异常】index={raw_idx} 第 {dim_i} 维包含非法数值 (type={type(val).__name__})"
+                            )
+                        norm_vec.append(float(val))
+                    indexed_embeddings[raw_idx] = norm_vec
+
+                batch_embeddings = [indexed_embeddings[k] for k in range(len(batch))]
                 all_embeddings.extend(batch_embeddings)
 
             total_ms = int((time.perf_counter() - t0) * 1000)

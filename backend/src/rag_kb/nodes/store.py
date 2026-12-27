@@ -285,9 +285,13 @@ class StoreNode(BaseNode):
                 expected_old_version=expected_old_version,
                 pending_reviews=state.get("pending_reviews", []),
                 review_asset_oss_map=state.get("review_asset_oss_map") or {},
+                pipeline_steps=state.get("steps"),
             )
             if saved_doc.classification_level is not None:
                 eff_doc_level = int(saved_doc.classification_level)
+            if isinstance(saved_doc.pipeline_steps, list) and len(saved_doc.pipeline_steps) == 11:
+                state["steps"] = [dict(s) if isinstance(s, dict) else s for s in saved_doc.pipeline_steps]
+            state["version"] = int(saved_doc.version or target_version)
 
         state["kb_id"] = str(kb_obj.id)
         state["kb_name"] = kb_obj.name

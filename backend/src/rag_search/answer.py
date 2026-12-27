@@ -61,7 +61,8 @@ def build_generation_prompts(
 async def stream_answer(
     query: str,
     hits: List[Dict[str, Any]],
-    citations: Optional[List[Dict[str, Any]]] = None
+    citations: Optional[List[Dict[str, Any]]] = None,
+    moderation_meta: Optional[Dict[str, Any]] = None,
 ) -> AsyncGenerator[Tuple[str, str], None]:
     """流式打字机生成解答增量 token，分流返回 (event_type, token)，内置敏感词脱敏与 Prompt 注入防御"""
     # 1. 前置 Prompt 注入与越狱指令拦截
@@ -82,5 +83,5 @@ async def stream_answer(
         temperature=0.2
     )
 
-    async for event_type, token in default_stream_moderator.filter_chat_stream(raw_stream):
+    async for event_type, token in default_stream_moderator.filter_chat_stream(raw_stream, moderation_meta=moderation_meta):
         yield (event_type, token)

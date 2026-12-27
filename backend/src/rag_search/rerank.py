@@ -1,6 +1,7 @@
 """src/rag_search/rerank.py —— 云端 Cross-Encoder 交叉精排器与丢弃审计诊断。"""
 
 import logging
+import math
 import time
 from typing import Any, Dict, List, Optional, Tuple
 import httpx
@@ -40,8 +41,12 @@ class Reranker:
 
     async def rerank(self, query: str, chunks: List[Dict[str, Any]], top_n: int = 20) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
         """执行交叉精排与丢弃审计诊断"""
-        if not self.enabled or not chunks:
-            return chunks[:top_n], []
+        if not chunks:
+            return [], []
+        if not self.enabled:
+            return chunks[:max(0, top_n)], []
+        if top_n <= 0:
+            return [], [{**c} for c in chunks]
 
         t0 = time.perf_counter()
         details = {"model": self.model_name, "docs_count": len(chunks)}
@@ -74,8 +79,45 @@ class Reranker:
             if not isinstance(data, dict) or not isinstance(data.get("results"), list):
                 raise RuntimeError(f"【Rerank 格式异常】响应缺少有效的 'results' 字段{format_safe_upstream_meta(data)}") from None
 
-            selected = {item["index"] for item in data["results"]}
-            reranked = [{**chunks[item["index"]], "score": round(float(item["relevance_score"]), 6)} for item in data["results"]]
+            raw_results = data["results"]
+            if not raw_results:
+                raise RuntimeError("【Rerank 格式异常】响应 'results' 为空列表")
+
+            effective_top_n = min(top_n, len(chunks))
+            validated_entries: List[Tuple[int, float, int]] = []
+            seen_indices = set()
+            for pos, item in enumerate(raw_results):
+                if not isinstance(item, dict):
+                    raise RuntimeError(f"【Rerank 格式异常】第 {pos} 条结果不是对象")
+                raw_idx = item.get("index")
+                if isinstance(raw_idx, bool) or not isinstance(raw_idx, int):
+                    raise RuntimeError(f"【Rerank 索引异常】第 {pos} 条结果缺少合法整数 index (type={type(raw_idx).__name__})")
+                if raw_idx < 0 or raw_idx >= len(chunks):
+                    raise RuntimeError(
+                        f"【Rerank 索引越界】第 {pos} 条结果 index={raw_idx} 超出有效范围 [0, {len(chunks) - 1}]"
+                    )
+                if raw_idx in seen_indices:
+                    raise RuntimeError(f"【Rerank 索引重复】响应包含重复的 index={raw_idx}")
+
+                raw_score = item.get("relevance_score")
+                if isinstance(raw_score, bool) or not isinstance(raw_score, (int, float)):
+                    raise RuntimeError(
+                        f"【Rerank 分值异常】index={raw_idx} 缺少合法数值 relevance_score (type={type(raw_score).__name__})"
+                    )
+                score_val = float(raw_score)
+                if not math.isfinite(score_val):
+                    raise RuntimeError(
+                        f"【Rerank 分值异常】index={raw_idx} 的 relevance_score 非有限数值"
+                    )
+
+                seen_indices.add(raw_idx)
+                validated_entries.append((raw_idx, score_val, pos))
+
+            # 按原始浮点分值降序稳定排列（同分保留上游返回顺序），再截取 effective_top_n 并舍入
+            validated_entries.sort(key=lambda entry: (-entry[1], entry[2]))
+            top_entries = validated_entries[:effective_top_n]
+            selected = {idx for idx, _, _ in top_entries}
+            reranked = [{**chunks[idx], "score": round(score_val, 6)} for idx, score_val, _ in top_entries]
             dropped: List[Dict[str, Any]] = []
             for orig_idx, c in enumerate(chunks):
                 if orig_idx in selected:

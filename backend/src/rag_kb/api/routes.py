@@ -52,7 +52,13 @@ _ACTIVE_EVENT_STATUSES = frozenset({
     IngestStatus.QUEUED.value, "queued", "running", IngestStatus.REVIEW.value, IngestStatus.DUPLICATE_WARNING.value,
 })
 _TERMINAL_SSE_EVENTS = frozenset({"pipeline_completed", "pipeline_failed", "pipeline_cancelled"})
+_RESTART_SSE_EVENTS = frozenset({"pipeline_queued", "pipeline_resumed"})
 _TERMINAL_DB_STATUSES = frozenset({"active", "completed", "failed", "cancelled", "archived"})
+_TERMINAL_EVENT_TO_DB_STATUSES = {
+    "pipeline_completed": frozenset({"active", "completed"}),
+    "pipeline_failed": frozenset({IngestStatus.FAILED.value, "failed"}),
+    "pipeline_cancelled": frozenset({"cancelled", "archived"}),
+}
 _SUPERSEDE_REVIEW_EVENTS = frozenset({
     "review_required", "review_completed", "pipeline_resumed", "duplicate_warning",
     "pipeline_queued", "pipeline_completed", "pipeline_failed", "pipeline_cancelled",
@@ -532,12 +538,28 @@ async def stream_pipeline_events(
                     snapshot = await build_core_document_status_snapshot(db=snap_db, user=user, doc_id=norm_doc_id)
             except HTTPException:
                 return None, True
-            is_terminal = snapshot.overall_status in ("completed", "failed", "cancelled", "archived")
+            is_terminal = snapshot.overall_status in ("active", "completed", "failed", "cancelled", "archived")
             return format_sse("initial_state", snapshot.model_dump(), sync_id), is_terminal
 
-        async def _can_close_stream_now() -> bool:
+        async def _check_terminal_event_superseded(
+            evt_name: str, later_in_batch: List[Dict[str, Any]], poll_since_id: int
+        ) -> Tuple[bool, List[Dict[str, Any]]]:
+            if any(e.get("event") in _RESTART_SSE_EVENTS or e.get("event") in _TERMINAL_SSE_EVENTS for e in later_in_batch):
+                return True, []
             latest_status = await _get_latest_db_status()
-            if latest_status is not None and latest_status not in _TERMINAL_DB_STATUSES:
+            allowed_statuses = _TERMINAL_EVENT_TO_DB_STATUSES.get(evt_name, _TERMINAL_DB_STATUSES)
+            if latest_status is None or latest_status not in allowed_statuses:
+                return True, []
+            _, _, next_resync, next_evts = await pipeline_manager.poll_events_async(
+                norm_doc_id, since_id=poll_since_id, expected_epoch=stream_epoch,
+            )
+            if next_resync or any(e.get("event") in _RESTART_SSE_EVENTS or e.get("event") in _TERMINAL_SSE_EVENTS for e in next_evts):
+                return True, []
+            return False, next_evts
+
+        async def _is_db_terminal_idle() -> bool:
+            latest_status = await _get_latest_db_status()
+            if latest_status is None or latest_status not in _TERMINAL_DB_STATUSES:
                 return False
             _, _, next_resync, next_evts = await pipeline_manager.poll_events_async(
                 norm_doc_id, since_id=last_sent_id, expected_epoch=stream_epoch,
@@ -546,18 +568,36 @@ async def stream_pipeline_events(
 
         async def _drain_events(events: List[Dict[str, Any]]) -> AsyncGenerator[Tuple[str, bool], None]:
             nonlocal last_sent_id
-            last_idx = len(events) - 1
             for idx, evt in enumerate(events):
                 evt_id = int(evt["id"])
                 if evt_id <= last_sent_id:
                     continue
-                last_sent_id = max(last_sent_id, evt_id)
                 evt_name = evt["event"]
                 if evt_name in _TERMINAL_SSE_EVENTS:
-                    if idx < last_idx or not await _can_close_stream_now():
+                    later_in_batch = events[idx + 1:]
+                    poll_since_id = max([last_sent_id, evt_id] + [int(e["id"]) for e in later_in_batch])
+                    superseded, extra_trailing = await _check_terminal_event_superseded(
+                        evt_name, later_in_batch, poll_since_id,
+                    )
+                    if superseded:
+                        last_sent_id = max(last_sent_id, evt_id)
                         continue
-                    yield format_sse(evt_name, await _prepare_sse_payload(evt_name, evt["data"]), evt_id), True
+                    # 仅补发进度事件且省略 event_id，并将终态事件置于最后使用最大游标，避免游标回退与绕过弹窗过滤
+                    trailing_all = later_in_batch + extra_trailing
+                    terminal_id = max([evt_id] + [int(t["id"]) for t in trailing_all])
+                    max_trail_id = last_sent_id
+                    for trail in trailing_all:
+                        trail_id = int(trail["id"])
+                        if trail_id <= max_trail_id:
+                            continue
+                        max_trail_id = trail_id
+                        if trail.get("event") != "step_progress":
+                            continue
+                        yield format_sse(trail["event"], await _prepare_sse_payload(trail["event"], trail["data"])), False
+                    last_sent_id = max(last_sent_id, terminal_id)
+                    yield format_sse(evt_name, await _prepare_sse_payload(evt_name, evt["data"]), terminal_id), True
                     return
+                last_sent_id = max(last_sent_id, evt_id)
                 yield format_sse(evt_name, await _prepare_sse_payload(evt_name, evt["data"]), evt_id), False
 
         try:
@@ -605,12 +645,41 @@ async def stream_pipeline_events(
                         if resync_frame is None:
                             return
                         yield resync_frame
-                        if is_terminal or await _can_close_stream_now():
+                        if is_terminal:
                             return
-                    elif await _can_close_stream_now():
-                        return
+                    if await _is_db_terminal_idle():
+                        resync_frame, is_terminal = await _emit_resync_snapshot(last_sent_id)
+                        if resync_frame is None:
+                            return
+                        yield resync_frame
+                        if is_terminal:
+                            return
 
             idle_ticks = 0
+
+            async def _poll_once() -> Tuple[bool, bool, List[str]]:
+                nonlocal idle_ticks, stream_epoch, last_sent_id
+                cur_epoch, latest_id, need_resync, pending_events = await pipeline_manager.poll_events_async(
+                    norm_doc_id, since_id=last_sent_id, expected_epoch=stream_epoch,
+                )
+                if need_resync:
+                    idle_ticks, stream_epoch, last_sent_id = 0, (cur_epoch or ""), latest_id
+                    resync_frame, is_terminal = await _emit_resync_snapshot(latest_id)
+                    if resync_frame is None:
+                        return True, True, []
+                    return True, is_terminal, [resync_frame]
+                if cur_epoch is not None:
+                    stream_epoch = cur_epoch
+                if pending_events:
+                    idle_ticks = 0
+                    out_frames: List[str] = []
+                    async for frame, is_done in _drain_events(pending_events):
+                        out_frames.append(frame)
+                        if is_done:
+                            return True, True, out_frames
+                    return True, False, out_frames
+                return False, False, []
+
             while True:
                 if await request.is_disconnected():
                     break
@@ -622,26 +691,12 @@ async def stream_pipeline_events(
                     break
 
                 wake_event.clear()
-                cur_epoch, latest_id, need_resync, pending_events = await pipeline_manager.poll_events_async(
-                    norm_doc_id, since_id=last_sent_id, expected_epoch=stream_epoch
-                )
-                if need_resync:
-                    idle_ticks, stream_epoch, last_sent_id = 0, (cur_epoch or ""), latest_id
-                    resync_frame, is_terminal = await _emit_resync_snapshot(latest_id)
-                    if resync_frame is None:
-                        return
-                    yield resync_frame
-                    if is_terminal:
-                        return
-                    continue
-                if cur_epoch is not None:
-                    stream_epoch = cur_epoch
-                if pending_events:
-                    idle_ticks = 0
-                    async for frame, is_done in _drain_events(pending_events):
-                        yield frame
-                        if is_done:
-                            return
+                handled, should_return, frames = await _poll_once()
+                for frame in frames:
+                    yield frame
+                if should_return:
+                    return
+                if handled:
                     continue
 
                 try:
@@ -649,6 +704,22 @@ async def stream_pipeline_events(
                     idle_ticks = 0
                 except asyncio.TimeoutError:
                     idle_ticks += 1
+                    if idle_ticks % 3 == 0:
+                        latest_status = await _get_latest_db_status()
+                        if latest_status is not None and latest_status in _TERMINAL_DB_STATUSES:
+                            handled, should_return, frames = await _poll_once()
+                            for frame in frames:
+                                yield frame
+                            if should_return:
+                                return
+                            if handled:
+                                continue
+                            resync_frame, is_terminal = await _emit_resync_snapshot(last_sent_id)
+                            if resync_frame is None:
+                                return
+                            yield resync_frame
+                            if is_terminal:
+                                return
                     if idle_ticks >= 20:
                         idle_ticks = 0
                         yield ": keepalive\n\n"

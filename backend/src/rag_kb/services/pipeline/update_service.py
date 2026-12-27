@@ -44,6 +44,7 @@ class BlueGreenUpdateService:
         uploader_clearance: Optional[int] = None, target_version: int = 1, old_doc_id: Optional[uuid.UUID] = None,
         expected_old_version: Optional[int] = None, pending_reviews: Optional[List[Dict[str, Any]]] = None,
         review_asset_oss_map: Optional[Dict[str, str]] = None,
+        pipeline_steps: Optional[List[Dict[str, Any]]] = None,
     ) -> Document:
         """执行蓝绿事务入库与指针原子切换，并在事务提交后异步同步租户 BM25 索引"""
         total_chunks = len(chunks)
@@ -150,7 +151,26 @@ class BlueGreenUpdateService:
             if written_count != total_chunks:
                 raise RuntimeError(f"【入库自校验失败】期望写入 {total_chunks} 个切片，实际查询到 {written_count} 个切片！")
 
-            doc.overall_status, doc.is_active = "active", True
+            was_human_reviewed = any(
+                isinstance(r, dict) and r.get("status") in ("approved", "modified")
+                for r in (pending_reviews or ())
+            )
+            doc.overall_status, doc.is_active, doc.current_step_index = "active", True, 11
+            src_steps = (
+                pipeline_steps
+                if isinstance(pipeline_steps, list) and len(pipeline_steps) == 11
+                else doc.pipeline_steps
+            )
+            if isinstance(src_steps, list) and len(src_steps) == 11:
+                finalized_steps = [dict(s) if isinstance(s, dict) else s for s in src_steps]
+                if isinstance(finalized_steps[0], dict) and "_pending_resume" in finalized_steps[0]:
+                    finalized_steps[0].pop("_pending_resume", None)
+                if isinstance(finalized_steps[6], dict) and not was_human_reviewed and finalized_steps[6].get("status") == "waiting":
+                    finalized_steps[6]["status"] = "skipped"
+                if isinstance(finalized_steps[10], dict):
+                    finalized_steps[10]["status"] = "completed"
+                    finalized_steps[10]["error"] = None
+                doc.pipeline_steps = finalized_steps
             if old_doc is not None:
                 old_doc.overall_status, old_doc.is_active = "archived", False
                 logger.info("【蓝绿无损切换完成】旧版 (v%s, id=%s) -> archived，新版 (v%s, id=%s) -> active", old_doc.version, old_doc_id, target_version, doc_id)

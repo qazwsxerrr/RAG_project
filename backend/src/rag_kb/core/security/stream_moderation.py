@@ -1,7 +1,7 @@
 """src/rag_kb/core/security/stream_moderation.py —— 双流敏感词熔断、核心凭据守卫与 PII 脱敏管道。"""
 
 import logging
-from typing import AsyncGenerator, Dict, Optional, Tuple
+from typing import Any, AsyncGenerator, Dict, Optional, Tuple
 
 from rag_kb.core.security.aho_corasick import AhoCorasickAutomaton, default_ac_automaton
 from rag_kb.core.security.credential_guard import (
@@ -44,6 +44,7 @@ class StreamModerator:
     async def filter_chat_stream(
         self,
         chat_stream: AsyncGenerator[Tuple[str, str], None],
+        moderation_meta: Optional[Dict[str, Any]] = None,
     ) -> AsyncGenerator[Tuple[str, str], None]:
         """双流 (reasoning 与 message) 统一安全防护与脱敏管道。
 
@@ -74,6 +75,8 @@ class StreamModerator:
             if not fuse_msg and len(buf) > len(merged_tail):
                 fuse_msg = self._detect_fuse_message(buf, f"问答[{ch_type}]流")
             if fuse_msg:
+                if moderation_meta is not None:
+                    moderation_meta.update({"fused": True, "fuse_message": fuse_msg})
                 yield ("message", fuse_msg)
                 return
 
@@ -85,6 +88,8 @@ class StreamModerator:
                         f"问答[{ch_type}]流未闭合高危凭据候选超过上限 ({self.max_candidate_chars} 字符)，"
                         "Fail-Closed 强制终止大模型推流！"
                     )
+                    if moderation_meta is not None:
+                        moderation_meta.update({"fused": True, "fuse_message": CREDENTIAL_FUSE_MESSAGE})
                     yield ("message", CREDENTIAL_FUSE_MESSAGE)
                     return
                 safe_cut = min(safe_cut, cand.start())
@@ -109,6 +114,8 @@ class StreamModerator:
                     logger.critical(f"问答[{ch_type}]流尾冲刷检测到未闭合高危凭据候选，Fail-Closed 强制终止推流！")
                     fuse_msg = CREDENTIAL_FUSE_MESSAGE
                 if fuse_msg:
+                    if moderation_meta is not None:
+                        moderation_meta.update({"fused": True, "fuse_message": fuse_msg})
                     yield ("message", fuse_msg)
                     return
 

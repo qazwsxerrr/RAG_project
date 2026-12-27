@@ -18,7 +18,7 @@ from rag_kb.core.config import (
     load_resilient_llm_config,
     settings,
 )
-from rag_kb.core.llm.stream_parser import estimate_tokens, parse_sse_stream
+from rag_kb.core.llm.stream_parser import LLMStreamTruncatedError, estimate_tokens, parse_sse_stream
 from rag_kb.core.logging.audit import record_audit_log
 from rag_kb.core.logging.context import get_request_id
 from rag_kb.core.network.http_pool import format_safe_upstream_meta, request_external, stream_external
@@ -276,7 +276,12 @@ class ResilientLLMGateway:
         await record_audit_log(
             action="LLM_INFERENCE", resource_id=node.name, duration_ms=total_ms,
             status="FAILED", error_msg=safe_err,
-            details={"error_category": err_category, "model": node.model},
+            details={
+                "error_category": err_category,
+                "model": node.model,
+                "truncated": isinstance(exc, LLMStreamTruncatedError),
+                "finish_reason": getattr(exc, "finish_reason", None),
+            },
         )
 
         if self.health_tracker.should_alert(node.name):
@@ -292,7 +297,7 @@ class ResilientLLMGateway:
         if err_category == "ERR_MODALITY_UNSUPPORTED":
             node.supports_vision = False
             logger.warning(f"[{req_id}][LLM_FAILOVER] 节点 [{node.name}] 不支持多模态视觉输入，标记 supports_vision=False 并切换下一候选节点。")
-        elif err_category in ("ERR_SECURITY", "ERR_BAD_REQUEST"):
+        elif err_category in ("ERR_SECURITY", "ERR_BAD_REQUEST", "ERR_OUTPUT_TRUNCATED"):
             raise exc
 
         if idx < len(candidate_nodes) - 1:
@@ -346,6 +351,7 @@ class ResilientLLMGateway:
                         ttft_timeout = getattr(self.config, "ttft_timeout_seconds", 12.0)
                         estimated_output_tokens = 0
                         usage_out: Dict[str, Any] = {}
+                        stream_meta: Dict[str, Any] = {}
 
                         async with stream_external("POST", endpoint, headers=headers, json=payload) as resp:
                             if resp.status_code != 200:
@@ -354,7 +360,9 @@ class ResilientLLMGateway:
                                 logger.error(f"[{req_id}][LLMGateway] 流式调用 HTTP {resp.status_code} ({eff_backend}, node={node.name}){safe_meta}")
                                 raise httpx.HTTPStatusError(f"HTTP {resp.status_code} ({eff_backend}){safe_meta}", request=resp.request, response=resp)
 
-                            stream_iter = parse_sse_stream(resp, usage_out=usage_out).__aiter__()
+                            stream_iter = parse_sse_stream(
+                                resp, usage_out=usage_out, protocol=eff_backend, stream_meta_out=stream_meta,
+                            ).__aiter__()
                             while True:
                                 if first_token_time is None:
                                     try:
@@ -373,8 +381,14 @@ class ResilientLLMGateway:
                                 event_type, token = event
                                 estimated_output_tokens += estimate_tokens(token)
                                 if estimated_output_tokens > max_tokens_budget:
-                                    logger.warning(f"[{req_id}][LLMGateway] 达到单次请求估算 Token 预算上限 ({estimated_output_tokens}/{max_tokens_budget})，主动阻断流式响应！")
-                                    break
+                                    logger.warning(
+                                        f"[{req_id}][LLMGateway] 达到单次请求估算 Token 预算上限 "
+                                        f"({estimated_output_tokens}/{max_tokens_budget})，主动阻断流式响应并标记截断异常！"
+                                    )
+                                    raise LLMStreamTruncatedError(
+                                        f"达到单次请求输出 Token 预算上限 ({estimated_output_tokens}/{max_tokens_budget})，响应已被截断",
+                                        finish_reason="max_tokens_budget",
+                                    )
                                 token_yielded = True
                                 yield (event_type, token)
 
@@ -390,19 +404,40 @@ class ResilientLLMGateway:
                                 "failover": idx > 0, "estimated_output_tokens": estimated_output_tokens,
                                 "usage": dict(usage_out) if usage_out else None,
                                 "usage_source": "upstream" if usage_out else "estimated",
+                                "finish_reason": stream_meta.get("finish_reason"),
                             },
                         )
                         return
                     except Exception as exc:
                         last_error = exc
                         total_ms = int((time.perf_counter() - t0) * 1000)
+                        is_truncated = isinstance(exc, LLMStreamTruncatedError)
                         err_category = classify_error(exc)
                         safe_err = self._safe_exc_detail(exc, 500)
                         node_errors.append(f"[{node.name} (model={node.model})]: ({err_category}) {safe_err}")
                         if token_yielded:
+                            ttft_ms = int((first_token_time - t0) * 1000) if first_token_time else None
                             self.health_tracker.release_execution_permit(node.name)
                             permit_active = False
                             self.health_tracker.record_failure(node.name, total_ms, err_category)
+                            await record_audit_log(
+                                action="LLM_INFERENCE", resource_id=node.name, duration_ms=total_ms,
+                                status="FAILED", error_msg=safe_err,
+                                details={
+                                    "model": node.model, "ttft_ms": ttft_ms, "backend": eff_backend,
+                                    "failover": idx > 0, "error_category": err_category,
+                                    "truncated": is_truncated, "finish_reason": getattr(exc, "finish_reason", None),
+                                    "estimated_output_tokens": estimated_output_tokens,
+                                    "usage": dict(usage_out) if usage_out else None,
+                                    "usage_source": "upstream" if usage_out else "estimated",
+                                    "mid_stream": True,
+                                },
+                            )
+                            if is_truncated:
+                                raise LLMStreamTruncatedError(
+                                    f"流式输出因 Token 上限被截断: {safe_err}",
+                                    finish_reason=getattr(exc, "finish_reason", "length"),
+                                ) from None
                             raise RuntimeError(f"流式输出中途传输中断: {safe_err}") from None
                         if not node_retried and err_category == "ERR_UPSTREAM_OUTAGE":
                             node_retried = True

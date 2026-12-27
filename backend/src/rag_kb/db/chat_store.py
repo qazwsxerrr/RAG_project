@@ -7,10 +7,12 @@
      绝不返回或复用该回答的正文、引用、思考过程及摘要！
 """
 
+from datetime import datetime, timedelta, timezone
 import uuid
 from typing import Dict, List, Optional, Any
 from fastapi import HTTPException
 from sqlalchemy import select, desc, delete, func
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from rag_kb.core.authz import EffectiveAuthzContext, assert_doc_access
@@ -195,7 +197,8 @@ async def get_authorized_messages(
         sid = to_session_uuid(session_id)
         stmt = (
             select(ChatMessage)
-            .where(ChatMessage.session_id == sid)
+            .join(ChatSession, ChatMessage.session_id == ChatSession.id)
+            .where(ChatMessage.session_id == sid, *_owner_filter(ctx.tenant_id, ctx.user_id))
             .order_by(ChatMessage.created_at.asc())
             .limit(limit)
         )
@@ -252,7 +255,8 @@ async def build_authorized_history(
         while len(collected_desc) < max_messages:
             stmt = (
                 select(ChatMessage)
-                .where(ChatMessage.session_id == sid)
+                .join(ChatSession, ChatMessage.session_id == ChatSession.id)
+                .where(ChatMessage.session_id == sid, *_owner_filter(ctx.tenant_id, ctx.user_id))
                 .order_by(ChatMessage.created_at.desc(), ChatMessage.id.desc())
                 .offset(offset)
                 .limit(batch_size)
@@ -435,6 +439,122 @@ async def delete_session(
         return res.rowcount > 0
 
 
+async def assert_session_owner_or_creatable(
+    session_id: str,
+    tenant_id: str = "default_tenant",
+    user_id: Optional[str] = None,
+    db: Optional[AsyncSession] = None,
+) -> bool:
+    """校验会话归属：不存在返回 False（允许首轮自动创建），归属本人返回 True，越权抛 PermissionError。"""
+    async def _run(session: AsyncSession) -> bool:
+        sid = to_session_uuid(session_id)
+        sess = (await session.execute(select(ChatSession).where(ChatSession.id == sid))).scalar_one_or_none()
+        if sess is None:
+            return False
+        if sess.tenant_id != tenant_id or (user_id and sess.user_id != user_id):
+            raise PermissionError("【越权访问拦截】您无权向其他员工的会话追加消息")
+        return True
+
+    if db is not None:
+        return await _run(db)
+    async with AsyncSessionLocal() as session:
+        return await _run(session)
+
+
+async def append_turn(
+    session_id: str,
+    user_content: str,
+    assistant_content: str,
+    citations: Optional[List[dict]] = None,
+    source_doc_ids: Optional[List[str]] = None,
+    reasoning_content: Optional[str] = None,
+    thinking_process: Optional[Dict[str, Any]] = None,
+    tenant_id: str = "default_tenant",
+    user_id: Optional[str] = None,
+    require_existing: bool = False,
+) -> Optional[Dict[str, Any]]:
+    """在同一数据库事务内原子落库 user + assistant 一轮对话（防删后复活、并发首建重试、加锁后严格递增时间序）。"""
+    safe_citations = _sanitize_citations_for_storage(citations)
+    normalized_sources: Optional[List[str]] = (
+        sorted({str(d) for d in source_doc_ids if d}) if source_doc_ids is not None else None
+    )
+    sid = to_session_uuid(session_id)
+
+    for attempt in range(2):
+        async with AsyncSessionLocal() as db:
+            sess = (await db.execute(select(ChatSession).where(ChatSession.id == sid).with_for_update())).scalar_one_or_none()
+            now = datetime.now(timezone.utc)
+            if sess is None:
+                if require_existing:
+                    return None
+                user_ts = now
+                assistant_ts = user_ts + timedelta(milliseconds=1)
+                sess = ChatSession(
+                    id=sid,
+                    title=make_title(user_content),
+                    tenant_id=tenant_id,
+                    user_id=user_id,
+                    created_at=user_ts,
+                    updated_at=assistant_ts,
+                )
+                db.add(sess)
+                try:
+                    await db.flush()
+                except IntegrityError:
+                    await db.rollback()
+                    if attempt == 0:
+                        continue
+                    raise
+            else:
+                if sess.tenant_id != tenant_id or (user_id and sess.user_id != user_id):
+                    raise PermissionError("【越权访问拦截】您无权向其他员工的会话追加消息")
+                last_ts = (
+                    await db.execute(select(func.max(ChatMessage.created_at)).where(ChatMessage.session_id == sid))
+                ).scalar()
+                if last_ts is not None:
+                    if last_ts.tzinfo is None:
+                        last_ts = last_ts.replace(tzinfo=timezone.utc)
+                    user_ts = max(now, last_ts + timedelta(milliseconds=1))
+                else:
+                    user_ts = now
+                assistant_ts = user_ts + timedelta(milliseconds=1)
+                user_msg_count = (await db.execute(
+                    select(func.count(ChatMessage.id)).where(ChatMessage.session_id == sid, ChatMessage.role == "user")
+                )).scalar() or 0
+                if user_msg_count == 0:
+                    sess.title = make_title(user_content)
+                sess.updated_at = assistant_ts
+
+            user_msg = ChatMessage(
+                id=uuid.uuid4(),
+                session_id=sid,
+                role="user",
+                content=user_content,
+                citations=[],
+                source_doc_ids=[],
+                created_at=user_ts,
+            )
+            assistant_msg = ChatMessage(
+                id=uuid.uuid4(),
+                session_id=sid,
+                role="assistant",
+                content=assistant_content,
+                citations=safe_citations,
+                source_doc_ids=normalized_sources,
+                reasoning_content=reasoning_content,
+                thinking_process=thinking_process,
+                created_at=assistant_ts,
+            )
+            db.add(user_msg)
+            db.add(assistant_msg)
+            await db.commit()
+            return {
+                "user_message_id": str(user_msg.id),
+                "assistant_message_id": str(assistant_msg.id),
+            }
+    return None
+
+
 add_message = append_message
 
 
@@ -442,10 +562,12 @@ class ChatStore:
     create_session = staticmethod(create_session)
     list_sessions = staticmethod(list_sessions)
     get_session = staticmethod(get_session)
+    assert_session_owner_or_creatable = staticmethod(assert_session_owner_or_creatable)
     get_messages = staticmethod(get_messages)
     get_authorized_messages = staticmethod(get_authorized_messages)
     build_authorized_history = staticmethod(build_authorized_history)
     append_message = staticmethod(append_message)
+    append_turn = staticmethod(append_turn)
     add_message = staticmethod(append_message)
     update_session = staticmethod(update_session)
     delete_session = staticmethod(delete_session)

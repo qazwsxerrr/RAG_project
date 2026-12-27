@@ -12,8 +12,106 @@
 """
 
 import asyncio
+import re
+from typing import Any
 import httpx
 from rag_kb.core.security.prompt_guard import PromptSecurityError
+
+_AUTH_CODE_RE = re.compile(r"\b(?:http|status(?:_code)?|code)\s*[:=]?\s*(?:401|403)\b")
+_QUOTA_CODE_RE = re.compile(r"\b(?:http|status(?:_code)?|code)\s*[:=]?\s*429\b")
+_BAD_REQ_CODE_RE = re.compile(r"\b(?:http|status(?:_code)?|code)\s*[:=]?\s*(?:400|404|413|422)\b")
+_SECURITY_KEYWORDS = (
+    "prompt injection",
+    "prompt guard",
+    "content filter",
+    "content policy",
+    "content policy violation",
+    "data inspection failed",
+    "sensitive words",
+    "jailbreak",
+    "moderation",
+    "safety error",
+    "safety filter",
+    "safety violation",
+    "safety policy",
+    "unsafe content",
+    "output blocked",
+    "risk control",
+    "违规",
+    "违禁",
+    "敏感词",
+    "越狱指令",
+)
+
+
+def classify_upstream_error_payload(err_code: Any, err_type: Any, raw_msg: str) -> str:
+    """在脱敏前对上游错误载荷做精确结构化分类，避免裸数字子串误判与安全拦截丢失。"""
+    code_str = "" if (err_code is None or isinstance(err_code, bool)) else str(err_code).strip().lower()
+    type_str = "" if err_type is None else str(err_type).strip().lower()
+    haystack = f"{code_str} {type_str} {raw_msg or ''}".lower()
+    norm_haystack = re.sub(r"[_-]+", " ", haystack)
+
+    if (
+        type_str in ("content_policy_violation", "content_filter", "safety_error", "safety_filter", "safety_violation")
+        or code_str in ("content_filter", "content_policy_violation", "data_inspection_failed", "prompt_injection", "safety_error", "safety_filter", "safety_violation")
+        or any(k in norm_haystack for k in _SECURITY_KEYWORDS)
+    ):
+        return "ERR_SECURITY"
+
+    if (
+        code_str in ("401", "403", "invalid_api_key", "api_key_disabled", "authentication_error", "permission_denied", "unauthorized", "forbidden")
+        or type_str in ("authentication_error", "permission_error")
+        or any(k in haystack for k in (
+            "api_key_disabled",
+            "api key is disabled",
+            "invalid_api_key",
+            "invalid api key",
+            "unauthorized",
+            "forbidden",
+            "authentication failed",
+            "permission_denied",
+            "permission denied",
+        ))
+        or _AUTH_CODE_RE.search(haystack)
+    ):
+        return "ERR_UPSTREAM_AUTH"
+
+    if (
+        code_str in ("429", "insufficient_quota", "quota_exceeded", "rate_limit_exceeded", "billing_hard_limit_reached")
+        or type_str in ("insufficient_quota", "rate_limit_error", "billing_error")
+        or any(k in haystack for k in (
+            "insufficient_quota",
+            "quota_exceeded",
+            "out of credit",
+            "balance is zero",
+            "insufficient balance",
+            "rate_limit_exceeded",
+            "rate limit exceeded",
+            "rate limit",
+            "too many requests",
+            "account_deactivated",
+            "arrears",
+            "欠费",
+            "余额不足",
+        ))
+        or _QUOTA_CODE_RE.search(haystack)
+    ):
+        return "ERR_UPSTREAM_QUOTA"
+
+    if (
+        code_str in ("400", "404", "413", "422", "invalid_request_error", "context_length_exceeded", "model_not_found")
+        or type_str in ("invalid_request_error", "bad_request_error")
+        or any(k in haystack for k in (
+            "context_length_exceeded",
+            "maximum context length",
+            "invalid_request_error",
+            "bad request",
+        ))
+        or _BAD_REQ_CODE_RE.search(haystack)
+    ):
+        return "ERR_BAD_REQUEST"
+
+    return "ERR_UPSTREAM_OUTAGE"
 
 def is_fatal_quota_exhausted(exc: Exception) -> bool:
     """判定 429 异常是否属于账户欠费/额度耗尽（确定性不可用，应单次 0 等待立即跳闸 OPEN；区别于瞬时并发 RPM/TPM 限流）"""
@@ -42,9 +140,15 @@ def classify_error(exc: Exception) -> str:
     """
     将模型调用异常精确映射为结构化错误等级，严格杜绝裸子串误判：
     """
-    # 1. 结构化/业务安全异常优先识别 (严禁切换模型！)
+    # 1. 结构化/业务安全异常与截断异常优先识别 (严禁切换模型！)
+    from rag_kb.core.llm.stream_parser import LLMStreamError, LLMStreamTruncatedError
+
     if isinstance(exc, PromptSecurityError):
         return "ERR_SECURITY"
+    if isinstance(exc, LLMStreamTruncatedError):
+        return "ERR_OUTPUT_TRUNCATED"
+    if isinstance(exc, LLMStreamError) and exc.error_category:
+        return exc.error_category
 
     err_str = str(exc).lower()
     resp_text = ""
