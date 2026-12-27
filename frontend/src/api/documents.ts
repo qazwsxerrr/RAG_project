@@ -1,6 +1,7 @@
 import { apiClient } from './client';
-import type { DocumentItem, ChunkItem, PipelineSnapshot } from '../types';
+import type { DocumentItem, ChunkItem, PipelineSnapshot, PipelineStep, ReviewItem } from '../types';
 import { useAuthStore } from '../stores/auth';
+import { getErrorMessage } from '../utils/errors';
 
 export interface StreamTicketResult {
   ticket: string;
@@ -11,6 +12,35 @@ export interface StreamTicketResult {
 
 export interface ManagedPipelineStream {
   close: () => void;
+}
+
+export interface DocumentActionResult {
+  status?: string;
+  message?: string;
+  [key: string]: unknown;
+}
+
+export interface PipelineEventPayload {
+  overall_status?: string;
+  current_step_index?: number;
+  matched_doc_id?: string;
+  steps?: PipelineStep[];
+  error?: string;
+  pending_reviews?: ReviewItem[];
+  is_duplicate_warning?: boolean;
+  message?: string;
+  step_index?: number;
+  step: number;
+  detail?: string;
+  name?: string;
+  status?: string;
+  from_step?: number;
+  [key: string]: unknown;
+}
+
+function toFatalError(err: unknown, fallback = '进度流连接中断'): Error {
+  if (err instanceof Error) return err;
+  return new Error(getErrorMessage(err, fallback));
 }
 
 export const documentsApi = {
@@ -73,7 +103,10 @@ export const documentsApi = {
   },
 
   /** 提交人工审核确认 (对应 Img 07 ReviewDialog 确认并继续) */
-  async submitReview(docId: string, items: Array<{ item_id: string; user_description: string; remark?: string; approved?: boolean }>): Promise<any> {
+  async submitReview(
+    docId: string,
+    items: Array<{ item_id: string; user_description: string; remark?: string; approved?: boolean }>
+  ): Promise<DocumentActionResult> {
     return apiClient.post(`/documents/${docId}/review`, {
       doc_id: docId,
       items,
@@ -81,7 +114,11 @@ export const documentsApi = {
   },
 
   /** 解决防重冲突 (覆盖升级 / 独立新建 / 取消) */
-  async resolveDuplicate(docId: string, action: 'overwrite' | 'create_new' | 'cancel', matchedDocId?: string): Promise<any> {
+  async resolveDuplicate(
+    docId: string,
+    action: 'overwrite' | 'create_new' | 'cancel',
+    matchedDocId?: string
+  ): Promise<DocumentActionResult> {
     return apiClient.post(`/documents/${docId}/resolve_duplicate`, {
       action,
       matched_doc_id: matchedDocId,
@@ -89,7 +126,10 @@ export const documentsApi = {
   },
 
   /** 流水线断点重试 (支持指定步骤重试，如从 Step 9 切片断点续跑) */
-  async retryPipeline(docId: string, fromStep?: number): Promise<{ doc_id: string; status: string; from_step: number; message: string }> {
+  async retryPipeline(
+    docId: string,
+    fromStep?: number
+  ): Promise<{ doc_id: string; status: string; from_step: number; message: string }> {
     return apiClient.post(`/documents/${docId}/retry`, fromStep ? { from_step: fromStep } : {});
   },
 
@@ -106,8 +146,8 @@ export const documentsApi = {
    */
   async createPipelineEventSource(
     docId: string,
-    onEvent: (eventName: string, data: any) => void,
-    onFatalError?: (err: any) => void
+    onEvent: (eventName: string, data: PipelineEventPayload) => void,
+    onFatalError?: (err: Error) => void
   ): Promise<ManagedPipelineStream> {
     const knownEvents = [
       'initial_state',
@@ -180,10 +220,10 @@ export const documentsApi = {
         if (manuallyClosed || activeSource !== source) return;
         cleanupCurrent();
         // 换票请求经现有鉴权拦截器续期，并携带 last_event_id 恢复事件消费。
-        void openWithFreshTicket().catch((ticketErr) => {
+        void openWithFreshTicket().catch((ticketErr: unknown) => {
           if (manuallyClosed) return;
           closeAll();
-          onFatalError?.(ticketErr);
+          onFatalError?.(toFatalError(ticketErr, '续签进度流票据失败'));
         });
       });
 
@@ -195,15 +235,20 @@ export const documentsApi = {
               lastEventId = parsedId;
             }
           }
-          let payload;
+          let payload: PipelineEventPayload;
           try {
-            payload = JSON.parse(e.data);
-          } catch (err) {
+            payload = JSON.parse(String(e.data)) as PipelineEventPayload;
+          } catch (err: unknown) {
             closeAll();
-            onFatalError?.(err);
+            onFatalError?.(toFatalError(err, '进度流事件解析失败'));
             return;
           }
-          if (evtName === 'initial_state' && payload && ['completed', 'active', 'failed', 'cancelled'].includes(payload.overall_status)) {
+          if (
+            evtName === 'initial_state' &&
+            payload &&
+            typeof payload.overall_status === 'string' &&
+            ['completed', 'active', 'failed', 'cancelled'].includes(payload.overall_status)
+          ) {
             closeAll();
           } else if (terminalEvents.has(evtName)) {
             closeAll();
@@ -212,7 +257,7 @@ export const documentsApi = {
         });
       });
 
-      source.onerror = (err) => {
+      source.onerror = (err: Event) => {
         if (manuallyClosed || activeSource !== source) return;
         // 立即关闭旧实例（杜绝浏览器用已过期的旧 ticket 死循环重连）
         source.close();
@@ -220,7 +265,7 @@ export const documentsApi = {
 
         if (retryAttempt >= maxRetries) {
           manuallyClosed = true;
-          onFatalError?.(err);
+          onFatalError?.(toFatalError(err, '进度流连接重试次数已耗尽，请点击刷新状态重试'));
           return;
         }
 
@@ -230,9 +275,9 @@ export const documentsApi = {
           if (manuallyClosed) return;
           try {
             await openWithFreshTicket();
-          } catch (ticketErr) {
+          } catch (ticketErr: unknown) {
             manuallyClosed = true;
-            onFatalError?.(ticketErr);
+            onFatalError?.(toFatalError(ticketErr, '重连获取进度流票据失败'));
           }
         }, delayMs);
       };
@@ -240,5 +285,5 @@ export const documentsApi = {
 
     await openWithFreshTicket();
     return { close: closeAll };
-  }
+  },
 };

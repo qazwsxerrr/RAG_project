@@ -1,23 +1,37 @@
 import { ref } from 'vue';
+import { toast } from 'vue-sonner';
 import { useAuthStore, isTokenExpired } from '../stores/auth';
 import { documentsApi } from '../api/documents';
+import { getErrorMessage } from './errors';
+
+function isAbortError(err: unknown): boolean {
+  return (
+    typeof err === 'object' &&
+    err !== null &&
+    'name' in err &&
+    (err as { name?: unknown }).name === 'AbortError'
+  );
+}
 
 /**
- * 使用内存态 Authorization: Bearer 请求受保护的后端图片资源并生成局部 ObjectURL，
- * 彻底杜绝将通用业务 JWT 拼入 URL 查询参数。
+ * 使用内存态 Authorization: Bearer 发起受保护资源请求并读取完整响应体 Blob
+ * （前置换签、超时控制与外部 AbortSignal 全程覆盖 fetch 响应头及 resp.blob() 读取阶段）。
  */
-export async function fetchAuthorizedObjectUrl(
+export async function fetchAuthorizedBlob(
   url: string,
   signal?: AbortSignal,
   timeoutMs: number = 15000
-): Promise<string> {
+): Promise<{ blob: Blob; headers: Headers }> {
   const authStore = useAuthStore();
   let currentToken = authStore.token;
   if (!currentToken || isTokenExpired(currentToken)) {
     currentToken = await authStore.refreshToken();
   }
 
-  const doFetch = async (tk: string) => {
+  const doFetchAndRead = async (
+    tk: string,
+    allowRetry401: boolean
+  ): Promise<{ retry401: true } | { retry401: false; blob: Blob; headers: Headers }> => {
     const reqController = new AbortController();
     let timedOut = false;
     const onExternalAbort = () => reqController.abort();
@@ -34,11 +48,38 @@ export async function fetchAuthorizedObjectUrl(
     }, timeoutMs);
 
     try {
-      return await fetch(url, {
+      const resp = await fetch(url, {
         headers: { Authorization: `Bearer ${tk}` },
         signal: reqController.signal,
       });
-    } catch (err: any) {
+
+      if (resp.status === 401 && allowRetry401) {
+        void resp.body?.cancel().catch(() => {});
+        return { retry401: true };
+      }
+
+      if (!resp.ok) {
+        let detail = `HTTP ${resp.status}`;
+        try {
+          const errJson: unknown = await resp.json();
+          if (
+            typeof errJson === 'object' &&
+            errJson !== null &&
+            'detail' in errJson &&
+            typeof (errJson as { detail?: unknown }).detail === 'string' &&
+            (errJson as { detail: string }).detail.trim()
+          ) {
+            detail = (errJson as { detail: string }).detail.trim();
+          }
+        } catch {
+          // ignore non-json body
+        }
+        throw new Error(detail);
+      }
+
+      const blob = await resp.blob();
+      return { retry401: false, blob, headers: resp.headers };
+    } catch (err: unknown) {
       if (timedOut) {
         throw new Error('加载超时，请点击重试或检查后端服务连接');
       }
@@ -51,24 +92,27 @@ export async function fetchAuthorizedObjectUrl(
     }
   };
 
-  let resp = await doFetch(currentToken);
-  if (resp.status === 401) {
+  let result = await doFetchAndRead(currentToken, true);
+  if (result.retry401) {
     const refreshed = await authStore.refreshToken();
-    resp = await doFetch(refreshed);
+    result = await doFetchAndRead(refreshed, false);
   }
-
-  if (!resp.ok) {
-    let detail = `HTTP ${resp.status}`;
-    try {
-      const errJson = await resp.json();
-      detail = errJson.detail || detail;
-    } catch {
-      // ignore non-json body
-    }
-    throw new Error(detail);
+  if (result.retry401) {
+    throw new Error('HTTP 401');
   }
+  return { blob: result.blob, headers: result.headers };
+}
 
-  const blob = await resp.blob();
+/**
+ * 使用内存态 Authorization: Bearer 请求受保护的后端图片资源并生成局部 ObjectURL，
+ * 彻底杜绝将通用业务 JWT 拼入 URL 查询参数。
+ */
+export async function fetchAuthorizedObjectUrl(
+  url: string,
+  signal?: AbortSignal,
+  timeoutMs: number = 15000
+): Promise<string> {
+  const { blob } = await fetchAuthorizedBlob(url, signal, timeoutMs);
   return URL.createObjectURL(blob);
 }
 
@@ -113,11 +157,11 @@ export function createSecureBlobCache() {
         blobMap.value = { ...blobMap.value, [rawUrl]: objUrl };
         return objUrl;
       })
-      .catch((err: any) => {
-        if (!controller.signal.aborted && err?.name !== 'AbortError') {
+      .catch((err: unknown) => {
+        if (!controller.signal.aborted && !isAbortError(err)) {
           errorMap.value = {
             ...errorMap.value,
-            [rawUrl]: err?.message || '图片加载失败',
+            [rawUrl]: getErrorMessage(err, '图片加载失败'),
           };
         }
         throw err;
@@ -185,9 +229,9 @@ export async function openProtectedImageInNewTab(url?: string | null): Promise<v
     if (!url.startsWith('blob:')) {
       setTimeout(() => URL.revokeObjectURL(blobUrl), 60000);
     }
-  } catch (err: any) {
+  } catch (err: unknown) {
     if (popup) popup.close();
-    alert(`加载图片失败: ${err?.message || '请检查访问权限'}`);
+    toast.error(`加载图片失败: ${getErrorMessage(err, '请检查访问权限')}`);
   }
 }
 
@@ -215,8 +259,8 @@ export async function openDocumentPreviewWithTicket(
       link.click();
       document.body.removeChild(link);
     }
-  } catch (err: any) {
+  } catch (err: unknown) {
     if (popup) popup.close();
-    alert(`打开文档预览失败: ${err?.message || '无权访问该文档'}`);
+    toast.error(`打开文档预览失败: ${getErrorMessage(err, '无权访问该文档')}`);
   }
 }

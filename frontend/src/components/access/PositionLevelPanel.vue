@@ -74,7 +74,9 @@
 
 <script setup lang="ts">
 import { ref, watch } from 'vue';
+import { toast } from 'vue-sonner';
 import { accessControlApi } from '../../api/accessControl';
+import { getErrorMessage } from '../../utils/errors';
 import type { AdminPosition } from '../../types/authz';
 import ClassificationBadge from '../common/ClassificationBadge.vue';
 
@@ -110,10 +112,14 @@ const savePosition = async (pos: AdminPosition) => {
       description: pos.description || undefined,
       reason: `治理中心调整职级 ${pos.positionCode} 默认密级为 L${pos.defaultClearanceLevel}`,
     });
-    successMsg.value = `职级 ${pos.positionName} 已更新为默认 L${pos.defaultClearanceLevel}。`;
+    const okText = `职级 ${pos.positionName} 已更新为默认 L${pos.defaultClearanceLevel}。`;
+    successMsg.value = okText;
+    toast.success(okText);
     emit('changed');
-  } catch (err: any) {
-    errorMsg.value = err.message || '更新职级密级失败';
+  } catch (err: unknown) {
+    const msg = getErrorMessage(err, '更新职级密级失败');
+    errorMsg.value = msg;
+    toast.error(msg);
   } finally {
     savingCode.value = '';
   }

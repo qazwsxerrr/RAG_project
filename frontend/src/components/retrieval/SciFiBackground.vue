@@ -14,9 +14,15 @@
 
 <script setup lang="ts">
 import { ref, onMounted, onUnmounted } from 'vue';
+import { useEventListener } from '@vueuse/core';
 
 const canvasRef = ref<HTMLCanvasElement | null>(null);
 let animationFrameId: number | null = null;
+let canvasCtx: CanvasRenderingContext2D | null = null;
+let width = 0;
+let height = 0;
+let prefersReducedMotion = false;
+let isPaused = true;
 
 interface Particle {
   x: number;
@@ -27,26 +33,94 @@ interface Particle {
   color: string;
 }
 
+const particles: Particle[] = [];
+const maxDist = 130;
+
+const stopLoop = () => {
+  if (animationFrameId !== null) {
+    cancelAnimationFrame(animationFrameId);
+    animationFrameId = null;
+  }
+};
+
+const render = () => {
+  if (isPaused || !canvasCtx) {
+    animationFrameId = null;
+    return;
+  }
+  canvasCtx.clearRect(0, 0, width, height);
+
+  // 绘制连线
+  for (let i = 0; i < particles.length; i++) {
+    for (let j = i + 1; j < particles.length; j++) {
+      const dx = particles[i].x - particles[j].x;
+      const dy = particles[i].y - particles[j].y;
+      const dist = Math.sqrt(dx * dx + dy * dy);
+
+      if (dist < maxDist) {
+        const alpha = (1 - dist / maxDist) * 0.22;
+        canvasCtx.beginPath();
+        canvasCtx.moveTo(particles[i].x, particles[i].y);
+        canvasCtx.lineTo(particles[j].x, particles[j].y);
+        canvasCtx.strokeStyle = `rgba(165, 180, 252, ${alpha})`;
+        canvasCtx.lineWidth = 0.75;
+        canvasCtx.stroke();
+      }
+    }
+  }
+
+  // 绘制粒子
+  for (const p of particles) {
+    p.x += p.vx;
+    p.y += p.vy;
+
+    if (p.x < 0) p.x = width;
+    if (p.x > width) p.x = 0;
+    if (p.y < 0) p.y = height;
+    if (p.y > height) p.y = 0;
+
+    canvasCtx.beginPath();
+    canvasCtx.arc(p.x, p.y, p.radius, 0, Math.PI * 2);
+    canvasCtx.fillStyle = p.color;
+    canvasCtx.fill();
+  }
+
+  animationFrameId = requestAnimationFrame(render);
+};
+
+useEventListener(window, 'resize', () => {
+  const canvas = canvasRef.value;
+  if (!canvas) return;
+  width = canvas.width = window.innerWidth;
+  height = canvas.height = window.innerHeight;
+});
+
+useEventListener(document, 'visibilitychange', () => {
+  if (document.hidden || prefersReducedMotion) {
+    isPaused = true;
+    stopLoop();
+  } else {
+    isPaused = false;
+    if (animationFrameId === null && particles.length > 0) {
+      animationFrameId = requestAnimationFrame(render);
+    }
+  }
+});
+
 onMounted(() => {
   const canvas = canvasRef.value;
   if (!canvas) return;
   const ctx = canvas.getContext('2d');
   if (!ctx) return;
+  canvasCtx = ctx;
 
-  let width = (canvas.width = window.innerWidth);
-  let height = (canvas.height = window.innerHeight);
-
-  const handleResize = () => {
-    if (!canvas) return;
-    width = canvas.width = window.innerWidth;
-    height = canvas.height = window.innerHeight;
-  };
-  window.addEventListener('resize', handleResize);
+  width = canvas.width = window.innerWidth;
+  height = canvas.height = window.innerHeight;
 
   // 初始化柔和科技粒子节点
-  const prefersReducedMotion = window.matchMedia?.('(prefers-reduced-motion: reduce)')?.matches ?? false;
+  prefersReducedMotion = window.matchMedia?.('(prefers-reduced-motion: reduce)')?.matches ?? false;
   const particleCount = prefersReducedMotion ? 0 : Math.min(Math.floor((width * height) / 48000), 28);
-  const particles: Particle[] = [];
+  particles.length = 0;
   const palette = [
     'rgba(99, 102, 241, 0.45)',  // Indigo
     'rgba(139, 92, 246, 0.4)',   // Violet
@@ -65,80 +139,16 @@ onMounted(() => {
     });
   }
 
-  const maxDist = 130;
-  let isPaused = document.hidden || prefersReducedMotion;
-
-  const render = () => {
-    if (isPaused) {
-      animationFrameId = null;
-      return;
-    }
-    ctx.clearRect(0, 0, width, height);
-
-    // 绘制连线
-    for (let i = 0; i < particles.length; i++) {
-      for (let j = i + 1; j < particles.length; j++) {
-        const dx = particles[i].x - particles[j].x;
-        const dy = particles[i].y - particles[j].y;
-        const dist = Math.sqrt(dx * dx + dy * dy);
-
-        if (dist < maxDist) {
-          const alpha = (1 - dist / maxDist) * 0.22;
-          ctx.beginPath();
-          ctx.moveTo(particles[i].x, particles[i].y);
-          ctx.lineTo(particles[j].x, particles[j].y);
-          ctx.strokeStyle = `rgba(165, 180, 252, ${alpha})`;
-          ctx.lineWidth = 0.75;
-          ctx.stroke();
-        }
-      }
-    }
-
-    // 绘制粒子
-    for (const p of particles) {
-      p.x += p.vx;
-      p.y += p.vy;
-
-      if (p.x < 0) p.x = width;
-      if (p.x > width) p.x = 0;
-      if (p.y < 0) p.y = height;
-      if (p.y > height) p.y = 0;
-
-      ctx.beginPath();
-      ctx.arc(p.x, p.y, p.radius, 0, Math.PI * 2);
-      ctx.fillStyle = p.color;
-      ctx.fill();
-    }
-
-    animationFrameId = requestAnimationFrame(render);
-  };
-
-  const handleVisibilityChange = () => {
-    if (document.hidden || prefersReducedMotion) {
-      isPaused = true;
-      if (animationFrameId) {
-        cancelAnimationFrame(animationFrameId);
-        animationFrameId = null;
-      }
-    } else {
-      isPaused = false;
-      if (!animationFrameId) {
-        animationFrameId = requestAnimationFrame(render);
-      }
-    }
-  };
-
-  document.addEventListener('visibilitychange', handleVisibilityChange);
+  isPaused = document.hidden || prefersReducedMotion;
   if (!isPaused && particleCount > 0) {
     render();
   }
+});
 
-  onUnmounted(() => {
-    window.removeEventListener('resize', handleResize);
-    document.removeEventListener('visibilitychange', handleVisibilityChange);
-    if (animationFrameId) {
-      cancelAnimationFrame(animationFrameId);
-    }
-  });
+onUnmounted(() => {
+  isPaused = true;
+  stopLoop();
+  particles.length = 0;
+  canvasCtx = null;
 });
 </script>

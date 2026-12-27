@@ -108,10 +108,16 @@ export interface AdminUserRoleAssignment {
   createdAt?: string;
 }
 
+export interface AdminUserDirectoryItem {
+  userId: string;
+  username: string;
+  primaryDeptPath: string;
+}
+
 export interface AdminUserSummary {
   userId: string;
   tenantId: string;
-  externalId: string;
+  externalId?: string | null;
   username: string;
   isActive: boolean;
   positionCode: string;

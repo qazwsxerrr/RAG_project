@@ -120,6 +120,17 @@
   font-size: 0.825rem;
 }
 
+.markdown-body pre.hljs {
+  background: #0f172a;
+  border: 1px solid #1e293b;
+  color: #e2e8f0;
+}
+
+.markdown-body pre.hljs code {
+  background: transparent;
+  color: inherit;
+}
+
 .markdown-body table {
   width: 100%;
   border-collapse: collapse;

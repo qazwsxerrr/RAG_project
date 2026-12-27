@@ -2,6 +2,7 @@ import { defineStore } from 'pinia';
 import { ref } from 'vue';
 import type { DocumentItem } from '../types';
 import { documentsApi } from '../api/documents';
+import { getErrorMessage } from '../utils/errors';
 
 export const useDocumentStore = defineStore('document', () => {
   const documents = ref<DocumentItem[]>([]);
@@ -14,8 +15,8 @@ export const useDocumentStore = defineStore('document', () => {
     error.value = null;
     try {
       documents.value = await documentsApi.getDocuments();
-    } catch (err: any) {
-      error.value = err.message;
+    } catch (err: unknown) {
+      error.value = getErrorMessage(err);
       throw err;
     } finally {
       loading.value = false;

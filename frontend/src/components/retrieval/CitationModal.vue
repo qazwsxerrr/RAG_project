@@ -1,38 +1,39 @@
 <template>
-  <Teleport to="body">
-    <div 
-      v-if="visible && citation" 
-      class="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/30 backdrop-blur-sm p-4 sm:p-6 animate-in fade-in duration-200"
-      @click.self="$emit('close')"
-    >
-      <div 
-        class="bg-white border border-slate-200/90 rounded-2xl shadow-2xl max-w-3xl w-full p-5 sm:p-6 text-slate-800 flex flex-col max-h-[92vh] relative z-10"
-        @click.stop
-      >
-      
+  <BaseDialog
+    :open="visible && Boolean(citation)"
+    contentClass="max-w-3xl p-5 sm:p-6 max-h-[92vh]"
+    ariaLabel="引用原文溯源"
+    @close="$emit('close')"
+  >
+    <template v-if="citation">
       <!-- 弹窗顶栏 -->
-      <div class="flex items-center justify-between pb-3.5 border-b border-slate-100">
+      <div class="flex items-center justify-between pb-3.5 border-b border-slate-100 shrink-0">
         <CitationCard :citation="citation" variant="header" />
 
-        <button 
-          @click="$emit('close')" 
-          class="text-slate-400 hover:text-slate-700 transition-colors text-2xl p-1 leading-none cursor-pointer"
+        <button
+          type="button"
+          @click="$emit('close')"
+          class="p-1.5 rounded-lg text-slate-400 hover:text-slate-700 hover:bg-slate-100 transition-colors cursor-pointer shrink-0"
+          title="关闭弹窗"
+          aria-label="关闭溯源弹窗"
         >
-          &times;
+          <X class="w-4 h-4" />
         </button>
       </div>
 
       <!-- 阅览视图模式切换：仅 PDF 文档展示原文单页预览 Tab 与翻页器 -->
-      <div v-if="isPdfDoc" class="pt-3 pb-2 flex flex-wrap items-center justify-between gap-2 select-none">
+      <div v-if="isPdfDoc" class="pt-3 pb-2 flex flex-wrap items-center justify-between gap-2 select-none shrink-0">
         <div class="inline-flex p-0.5 bg-slate-100 rounded-lg text-xs">
-          <button 
+          <button
+            type="button"
             @click="activeTab = 'snippet'"
             class="px-3 py-1 rounded-md transition-all font-medium cursor-pointer"
             :class="activeTab === 'snippet' ? 'bg-white text-slate-900 shadow-sm font-semibold' : 'text-slate-500 hover:text-slate-800'"
           >
             引用内容与图表
           </button>
-          <button 
+          <button
+            type="button"
             @click="switchToPdfTab"
             class="px-3 py-1 rounded-md transition-all font-medium flex items-center gap-1.5 cursor-pointer"
             :class="activeTab === 'pdf' ? 'bg-white text-slate-900 shadow-sm font-semibold' : 'text-slate-500 hover:text-slate-800'"
@@ -46,27 +47,32 @@
         <div v-show="activeTab === 'pdf'" class="flex items-center space-x-2">
           <!-- 翻页器 -->
           <div class="flex items-center bg-slate-50 border border-slate-200 rounded-lg px-2 py-0.5 space-x-1.5 text-xs">
-            <button 
-              @click="prevPage" 
+            <button
+              type="button"
+              @click="prevPage"
               :disabled="targetPage <= 1 || loadingPage"
-              class="text-slate-500 hover:text-slate-900 disabled:opacity-30 disabled:cursor-not-allowed px-1 cursor-pointer"
+              class="text-slate-500 hover:text-slate-900 disabled:opacity-30 disabled:cursor-not-allowed p-0.5 cursor-pointer"
               title="上一页"
+              aria-label="上一页"
             >
-              ◀
+              <ChevronLeft class="w-3.5 h-3.5" />
             </button>
             <span class="text-slate-700 font-mono font-medium">
               第 {{ targetPage }}<template v-if="totalPages !== null"> / {{ totalPages }}</template> 页
             </span>
-            <button 
-              @click="nextPage" 
+            <button
+              type="button"
+              @click="nextPage"
               :disabled="(totalPages !== null && targetPage >= totalPages) || loadingPage"
-              class="text-slate-500 hover:text-slate-900 disabled:opacity-30 disabled:cursor-not-allowed px-1 cursor-pointer"
+              class="text-slate-500 hover:text-slate-900 disabled:opacity-30 disabled:cursor-not-allowed p-0.5 cursor-pointer"
               title="下一页"
+              aria-label="下一页"
             >
-              ▶
+              <ChevronRight class="w-3.5 h-3.5" />
             </button>
-            <button 
-              v-if="targetPage !== displayPage" 
+            <button
+              v-if="targetPage !== displayPage"
+              type="button"
               @click="targetPage = displayPage"
               class="text-[11px] text-indigo-600 hover:underline pl-1 border-l border-slate-200 cursor-pointer"
             >
@@ -76,10 +82,32 @@
 
           <!-- 缩放控制 -->
           <div class="flex items-center bg-slate-50 border border-slate-200 rounded-lg px-2 py-0.5 space-x-1 text-xs">
-            <button @click="zoomOut" class="px-1 text-slate-600 hover:text-slate-900 font-bold cursor-pointer" title="缩小">-</button>
+            <button
+              type="button"
+              @click="zoomOut"
+              class="p-0.5 text-slate-600 hover:text-slate-900 cursor-pointer"
+              title="缩小"
+              aria-label="缩小页面"
+            >
+              <Minus class="w-3.5 h-3.5" />
+            </button>
             <span class="text-slate-700 font-mono w-10 text-center">{{ Math.round(zoomScale * 100) }}%</span>
-            <button @click="zoomIn" class="px-1 text-slate-600 hover:text-slate-900 font-bold cursor-pointer" title="放大">+</button>
-            <button @click="resetZoom" class="text-[11px] text-slate-500 hover:text-slate-800 pl-1 border-l border-slate-200 cursor-pointer">适应</button>
+            <button
+              type="button"
+              @click="zoomIn"
+              class="p-0.5 text-slate-600 hover:text-slate-900 cursor-pointer"
+              title="放大"
+              aria-label="放大页面"
+            >
+              <Plus class="w-3.5 h-3.5" />
+            </button>
+            <button
+              type="button"
+              @click="resetZoom"
+              class="text-[11px] text-slate-500 hover:text-slate-800 pl-1 border-l border-slate-200 cursor-pointer"
+            >
+              适应
+            </button>
           </div>
         </div>
       </div>
@@ -92,16 +120,18 @@
             <button
               type="button"
               @click="openProtectedImageInNewTab(citationAssetBlobUrl || citation.asset_proxy_url)"
-              class="text-xs text-indigo-600 hover:text-indigo-800 font-medium cursor-pointer"
+              class="text-xs text-indigo-600 hover:text-indigo-800 font-medium inline-flex items-center gap-1 cursor-pointer"
+              aria-label="在新标签页查看原图"
             >
-              在新标签页查看原图 ↗
+              <span>在新标签页查看原图</span>
+              <ExternalLink class="w-3.5 h-3.5" />
             </button>
           </div>
           <div class="flex justify-center bg-white rounded-lg p-2.5 border border-slate-200 shadow-inner max-h-72 overflow-y-auto">
-            <img 
+            <img
               v-if="citationAssetBlobUrl"
-              :src="citationAssetBlobUrl" 
-              alt="原文图表截图" 
+              :src="citationAssetBlobUrl"
+              alt="原文图表截图"
               class="max-h-64 max-w-full object-contain rounded"
             />
             <div v-else-if="citationAssetError" class="flex flex-col items-center gap-2 py-5 text-xs text-amber-700">
@@ -122,7 +152,7 @@
           <label class="text-xs font-semibold text-slate-600">
             {{ citation.is_table ? '表格内容：' : '代码与流程图：' }}
           </label>
-          <div 
+          <div
             class="border border-slate-200 rounded-xl overflow-x-auto p-4 bg-white text-xs markdown-body shadow-sm max-h-60"
             v-html="renderedTableHtml"
           ></div>
@@ -132,7 +162,7 @@
           <label class="text-xs font-semibold text-slate-600">
             {{ citation.table_html ? '内容说明：' : '原文片段：' }}
           </label>
-          <div 
+          <div
             class="text-xs font-mono text-slate-800 leading-relaxed bg-slate-50 p-4 rounded-xl border border-slate-200 max-h-80 overflow-y-auto whitespace-pre-wrap select-text"
           >
             {{ citation.snippet }}
@@ -144,12 +174,11 @@
       <div v-if="isPdfDoc" v-show="activeTab === 'pdf'" class="py-2 flex-1 flex flex-col min-h-[420px] overflow-hidden">
         <div class="flex-1 rounded-xl overflow-auto border border-slate-200 shadow-inner bg-slate-100 relative">
           <div class="min-h-full flex items-start justify-center p-4">
-            <!-- 加载中遮罩 -->
-            <div 
-              v-if="loadingPage" 
+            <div
+              v-if="loadingPage"
               class="absolute inset-0 bg-white/80 backdrop-blur-sm flex items-center justify-center z-10 text-xs text-indigo-600 font-medium gap-2"
             >
-              <span class="inline-block w-4 h-4 border-2 border-indigo-600 border-t-transparent rounded-full animate-spin"></span>
+              <Loader2 class="w-4 h-4 animate-spin" />
               <span>正在加载第 {{ targetPage }} 页...</span>
             </div>
 
@@ -160,6 +189,7 @@
               <div class="text-xs font-semibold text-rose-700">页面预览加载失败</div>
               <div class="text-[11px] text-slate-500 break-all">{{ pageRenderError }}</div>
               <button
+                type="button"
                 @click="loadPdfPageBlob"
                 class="px-3 py-1.5 bg-blue-600 hover:bg-blue-700 text-white text-xs font-medium rounded-lg transition-colors cursor-pointer"
               >
@@ -167,9 +197,9 @@
               </button>
             </div>
 
-            <img 
+            <img
               v-else-if="pageBlobUrl"
-              :src="pageBlobUrl" 
+              :src="pageBlobUrl"
               :style="{ width: `${zoomScale * 100}%`, maxWidth: 'none' }"
               class="transition-all duration-150 shadow-md rounded border border-slate-300 bg-white block select-none shrink-0"
               alt="PDF 原文页面预览"
@@ -179,7 +209,7 @@
       </div>
 
       <!-- 底部操作 -->
-      <div class="pt-3.5 border-t border-slate-100 flex items-center justify-between">
+      <div class="pt-3.5 border-t border-slate-100 flex items-center justify-between shrink-0">
         <span class="text-[11px] text-slate-400 font-mono">
           <template v-if="isPdfDoc && totalPages !== null">共 {{ totalPages }} 页</template>
           <template v-else-if="isPdfDoc">PDF 文档 · 第 {{ displayPage }} 页</template>
@@ -190,54 +220,67 @@
           <button
             type="button"
             @click="handleOpenExternalPreview"
-            class="text-xs text-blue-600 hover:text-blue-700 font-medium flex items-center gap-1 transition-colors cursor-pointer"
+            class="text-xs text-blue-600 hover:text-blue-700 font-medium inline-flex items-center gap-1 transition-colors cursor-pointer"
+            :aria-label="isPdfDoc ? `在新标签页打开 PDF 第 ${displayPage} 页` : '查看原文档'"
           >
             <span>{{ isPdfDoc ? `在新标签页打开 PDF (第 ${displayPage} 页)` : '查看原文档' }}</span>
-            <span>&rarr;</span>
+            <ExternalLink class="w-3.5 h-3.5" />
           </button>
 
-          <button 
-            @click="$emit('close')" 
+          <button
+            type="button"
+            @click="$emit('close')"
             class="px-3.5 py-1.5 bg-slate-100 hover:bg-slate-200 text-slate-700 text-xs font-medium rounded-lg transition-colors cursor-pointer"
           >
             关闭
           </button>
         </div>
       </div>
-
-    </div>
-  </div>
-  </Teleport>
+    </template>
+  </BaseDialog>
 </template>
 
 <script setup lang="ts">
 import { ref, computed, watch, onUnmounted } from 'vue';
+import {
+  X,
+  ChevronLeft,
+  ChevronRight,
+  Minus,
+  Plus,
+  ExternalLink,
+  Loader2,
+} from 'lucide-vue-next';
 import type { CitationSource } from '../../types';
-import { useAuthStore, isTokenExpired } from '../../stores/auth';
+import BaseDialog from '../ui/BaseDialog.vue';
 import CitationCard from '../common/CitationCard.vue';
 import {
+  fetchAuthorizedBlob,
   createSecureBlobCache,
   openProtectedImageInNewTab,
   openDocumentPreviewWithTicket,
 } from '../../utils/secureMedia';
 import { renderTableCellsMarkdown } from '../../utils/markdown';
+import { getErrorMessage } from '../../utils/errors';
 
 const props = defineProps<{
   visible: boolean;
   citation: CitationSource | null;
 }>();
 
-const emit = defineEmits<{
+defineEmits<{
   (e: 'close'): void;
 }>();
 
-const handleEscapeKey = (event: KeyboardEvent) => {
-  if (event.key === 'Escape' && props.visible) {
-    emit('close');
-  }
-};
+function isAbortError(err: unknown): boolean {
+  return (
+    typeof err === 'object' &&
+    err !== null &&
+    'name' in err &&
+    (err as { name?: unknown }).name === 'AbortError'
+  );
+}
 
-const authStore = useAuthStore();
 const activeTab = ref<'snippet' | 'pdf'>('snippet');
 const targetPage = ref<number>(1);
 const totalPages = ref<number | null>(null);
@@ -257,6 +300,7 @@ const renderedTableHtml = computed(() =>
 const citationAssetError = computed(() =>
   assetBlobCache.getError(props.citation?.asset_proxy_url)
 );
+
 const retryCitationAsset = () => {
   if (props.citation?.asset_proxy_url) {
     assetBlobCache.retry(props.citation.asset_proxy_url).catch(() => {});
@@ -306,47 +350,26 @@ const loadPdfPageBlob = async () => {
   pageRenderError.value = '';
   const docId = props.citation.document_id;
   const pageNum = targetPage.value;
-  const url = `/api/v1/documents/${docId}/pages/${pageNum}?scale=2.0`;
+  const url = `/api/v1/documents/${encodeURIComponent(docId)}/pages/${pageNum}?scale=2.0`;
 
   try {
-    let currentToken = authStore.token;
-    if (!currentToken || isTokenExpired(currentToken)) {
-      currentToken = await authStore.refreshToken();
-    }
-    const doFetch = (tk: string) =>
-      fetch(url, { headers: { Authorization: `Bearer ${tk}` }, signal: controller.signal });
-    let resp = await doFetch(currentToken);
-    if (resp.status === 401) {
-      const refreshed = await authStore.refreshToken();
-      resp = await doFetch(refreshed);
-    }
-    if (!resp.ok) {
-      let detail = `HTTP ${resp.status}`;
-      try {
-        const errJson = await resp.json();
-        detail = errJson.detail || detail;
-      } catch {
-        // ignore
-      }
-      throw new Error(detail);
-    }
-    const headerTotal = resp.headers.get('X-Total-Pages');
+    const { blob, headers } = await fetchAuthorizedBlob(url, controller.signal);
+    const headerTotal = headers.get('X-Total-Pages');
     if (headerTotal) {
       const parsed = parseInt(headerTotal, 10);
       if (!Number.isNaN(parsed) && parsed > 0) {
         totalPages.value = parsed;
       }
     }
-    const blob = await resp.blob();
     if (controller.signal.aborted || pageAbortController !== controller) return;
     revokeBlobUrl();
     pageBlobUrl.value = URL.createObjectURL(blob);
-  } catch (err: any) {
-    if (err?.name === 'AbortError' || controller.signal.aborted) {
+  } catch (err: unknown) {
+    if (isAbortError(err) || controller.signal.aborted) {
       return;
     }
     revokeBlobUrl();
-    pageRenderError.value = err?.message || '无法加载该页预览图片';
+    pageRenderError.value = getErrorMessage(err, '无法加载该页预览图片');
   } finally {
     if (pageAbortController === controller) {
       loadingPage.value = false;
@@ -356,7 +379,7 @@ const loadPdfPageBlob = async () => {
 
 const switchToPdfTab = () => {
   activeTab.value = 'pdf';
-  loadPdfPageBlob();
+  void loadPdfPageBlob();
 };
 
 watch(
@@ -368,7 +391,10 @@ watch(
     pageRenderError.value = '';
     if (newCit) {
       targetPage.value = displayPage.value;
-      totalPages.value = typeof newCit.total_pages === 'number' && newCit.total_pages > 0 ? newCit.total_pages : null;
+      totalPages.value =
+        typeof newCit.total_pages === 'number' && newCit.total_pages > 0
+          ? newCit.total_pages
+          : null;
       zoomScale.value = 0.85;
       activeTab.value = 'snippet';
       if (vis && newCit.asset_proxy_url) {
@@ -384,7 +410,7 @@ watch(
 
 watch(targetPage, () => {
   if (props.visible && isPdfDoc.value && activeTab.value === 'pdf') {
-    loadPdfPageBlob();
+    void loadPdfPageBlob();
   }
 });
 
@@ -424,20 +450,7 @@ const resetZoom = () => {
   zoomScale.value = 0.85;
 };
 
-watch(
-  () => props.visible,
-  (vis) => {
-    if (vis) {
-      window.addEventListener('keydown', handleEscapeKey);
-    } else {
-      window.removeEventListener('keydown', handleEscapeKey);
-    }
-  },
-  { immediate: true }
-);
-
 onUnmounted(() => {
-  window.removeEventListener('keydown', handleEscapeKey);
   abortInflightPageLoad();
   revokeBlobUrl();
   assetBlobCache.revokeAll();

@@ -70,10 +70,10 @@
               </div>
             </td>
             <td class="py-3 px-4 text-right space-x-2 whitespace-nowrap">
-              <button @click="emit('openAcl', kb)" class="px-2.5 py-1 rounded-lg bg-indigo-50 hover:bg-indigo-100 text-indigo-700 font-medium cursor-pointer">
+              <button type="button" @click="emit('openAcl', kb)" class="px-2.5 py-1 rounded-lg bg-indigo-50 hover:bg-indigo-100 text-indigo-700 font-medium cursor-pointer">
                 访问授权
               </button>
-              <button v-if="canManageKb" @click="handleDeleteKb(kb)" class="px-2.5 py-1 rounded-lg text-rose-600 hover:bg-rose-50 font-medium cursor-pointer">
+              <button v-if="canManageKb" type="button" @click="handleDeleteKb(kb)" class="px-2.5 py-1 rounded-lg text-rose-600 hover:bg-rose-50 font-medium cursor-pointer">
                 删除
               </button>
             </td>
@@ -86,8 +86,12 @@
 
 <script setup lang="ts">
 import { computed, reactive, ref, watch } from 'vue';
+import { toast } from 'vue-sonner';
+import { z } from 'zod';
 import { accessControlApi } from '../../api/accessControl';
 import { useAuthStore } from '../../stores/auth';
+import { confirmAction } from '../../composables/useConfirm';
+import { getErrorMessage } from '../../utils/errors';
 import type { AdminDepartment, AdminKnowledgeBase, KbVisibility } from '../../types/authz';
 import ClassificationBadge from '../common/ClassificationBadge.vue';
 
@@ -110,6 +114,17 @@ const VISIBILITY_LABEL: Record<string, string> = {
   RESTRICTED: '指定授权',
 };
 
+const createKbSchema = z
+  .object({
+    name: z.string().trim().min(1, '请输入知识库名称').max(80, '知识库名称不能超过 80 个字符'),
+    visibility: z.enum(['PUBLIC', 'DEPARTMENT', 'RESTRICTED']),
+    minClassificationLevel: z.number().int().min(1).max(4),
+    maxDocLevel: z.number().int().min(1).max(4),
+  })
+  .refine((data) => data.minClassificationLevel <= data.maxDocLevel, {
+    message: '最低密级不能高于最高密级',
+  });
+
 const authStore = useAuthStore();
 const creatingKb = ref(false);
 const kbForm = reactive<{
@@ -118,9 +133,16 @@ const kbForm = reactive<{
   visibility: KbVisibility;
   minClassificationLevel: number;
   maxDocLevel: number;
-}>({ name: '', ownerDepartmentId: '', visibility: 'DEPARTMENT', minClassificationLevel: 1, maxDocLevel: 4 });
+}>({
+  name: '',
+  ownerDepartmentId: '',
+  visibility: 'DEPARTMENT',
+  minClassificationLevel: 1,
+  maxDocLevel: 4,
+});
 
-const isDeptUnderPrefix = (path: string, prefix: string) => path === prefix || path.startsWith(prefix + '/');
+const isDeptUnderPrefix = (path: string, prefix: string) =>
+  path === prefix || path.startsWith(prefix + '/');
 
 const manageableDepartments = computed(() => {
   const active = props.departments.filter((d) => d.status === 'ACTIVE');
@@ -129,55 +151,109 @@ const manageableDepartments = computed(() => {
   return prefixes.length ? active.filter((d) => prefixes.some((p) => isDeptUnderPrefix(d.path, p))) : [];
 });
 
-watch(() => kbForm.visibility, (vis) => {
-  if (vis === 'PUBLIC') {
-    kbForm.minClassificationLevel = 1;
-    kbForm.maxDocLevel = 1;
-  } else if (kbForm.maxDocLevel === 1) {
-    kbForm.maxDocLevel = 4;
+watch(
+  () => kbForm.visibility,
+  (vis) => {
+    if (vis === 'PUBLIC') {
+      kbForm.minClassificationLevel = 1;
+      kbForm.maxDocLevel = 1;
+    } else if (kbForm.maxDocLevel === 1) {
+      kbForm.maxDocLevel = 4;
+    }
   }
-});
+);
 
-watch(manageableDepartments, (list) => {
-  if (!props.canManageAllOrg && list.length > 0 && !list.some((d) => d.id === kbForm.ownerDepartmentId)) {
-    kbForm.ownerDepartmentId = list[0].id;
+watch(
+  () => kbForm.minClassificationLevel,
+  (minVal) => {
+    if (kbForm.visibility === 'PUBLIC') return;
+    if (minVal > kbForm.maxDocLevel) {
+      kbForm.maxDocLevel = minVal;
+      toast.info(`已自动将最高密级同步为 L${minVal}`);
+    }
   }
-}, { immediate: true });
+);
+
+watch(
+  () => kbForm.maxDocLevel,
+  (maxVal) => {
+    if (kbForm.visibility === 'PUBLIC') return;
+    if (maxVal < kbForm.minClassificationLevel) {
+      kbForm.minClassificationLevel = maxVal;
+      toast.info(`已自动将最低密级同步为 L${maxVal}`);
+    }
+  }
+);
+
+watch(
+  manageableDepartments,
+  (list) => {
+    if (!props.canManageAllOrg && list.length > 0 && !list.some((d) => d.id === kbForm.ownerDepartmentId)) {
+      kbForm.ownerDepartmentId = list[0].id;
+    }
+  },
+  { immediate: true }
+);
 
 const handleCreateKb = async () => {
-  if (!kbForm.name.trim()) return;
+  const isPublic = kbForm.visibility === 'PUBLIC';
+  const parsed = createKbSchema.safeParse({
+    name: kbForm.name,
+    visibility: kbForm.visibility,
+    minClassificationLevel: isPublic ? 1 : kbForm.minClassificationLevel,
+    maxDocLevel: isPublic ? 1 : kbForm.maxDocLevel,
+  });
+
+  if (!parsed.success) {
+    const firstIssue = parsed.error.issues[0]?.message || '请检查知识库表单配置';
+    toast.error(firstIssue);
+    emit('error', firstIssue);
+    return;
+  }
+
   creatingKb.value = true;
   emit('error', '');
   try {
-    const isPublic = kbForm.visibility === 'PUBLIC';
-    const minL = isPublic ? 1 : kbForm.minClassificationLevel;
-    const maxL = isPublic ? 1 : Math.max(minL, kbForm.maxDocLevel);
+    const { name, visibility, minClassificationLevel: minL, maxDocLevel: maxL } = parsed.data;
     await accessControlApi.createKnowledgeBase({
-      name: kbForm.name.trim(),
+      name,
       ownerDepartmentId: kbForm.ownerDepartmentId || undefined,
       ownerDeptPath: kbForm.ownerDepartmentId ? undefined : '/public',
-      visibility: kbForm.visibility,
+      visibility,
       minClassificationLevel: minL,
       defaultDocLevel: isPublic ? 1 : Math.min(Math.max(2, minL), maxL),
       maxDocLevel: maxL,
       reason: '治理中心创建知识库',
     });
     kbForm.name = '';
+    toast.success(`知识库《${name}》已创建`);
     emit('changed');
-  } catch (err: any) {
-    emit('error', err.message || '创建知识库失败');
+  } catch (err: unknown) {
+    const msg = getErrorMessage(err, '创建知识库失败');
+    toast.error(msg);
+    emit('error', msg);
   } finally {
     creatingKb.value = false;
   }
 };
 
 const handleDeleteKb = async (kb: AdminKnowledgeBase) => {
-  if (!confirm(`确认删除空知识库《${kb.name}》吗？`)) return;
+  const confirmed = await confirmAction({
+    title: '删除空知识库',
+    description: `确认删除空知识库《${kb.name}》吗？删除后无法恢复。`,
+    confirmText: '确认删除',
+    cancelText: '取消',
+    variant: 'danger',
+  });
+  if (!confirmed) return;
   try {
     await accessControlApi.deleteKnowledgeBase(kb.id);
+    toast.success(`知识库《${kb.name}》已删除`);
     emit('changed');
-  } catch (err: any) {
-    emit('error', err.message || '删除知识库失败');
+  } catch (err: unknown) {
+    const msg = getErrorMessage(err, '删除知识库失败');
+    toast.error(msg);
+    emit('error', msg);
   }
 };
 </script>

@@ -7,6 +7,7 @@ import type {
   AdminKnowledgeBase,
   AdminPosition,
   AdminRole,
+  AdminUserDirectoryItem,
   AdminUserRoleAssignment,
   AdminUserSummary,
   GrantEffect,
@@ -15,6 +16,12 @@ import type {
   KbVisibility,
   Scope,
 } from '../types/authz';
+
+export interface AccessControlActionResult {
+  status?: string;
+  message?: string;
+  [key: string]: unknown;
+}
 
 export const accessControlApi = {
   async listAccessibleKnowledgeBases(action: KbAction = 'kb:retrieve'): Promise<AccessibleKnowledgeBase[]> {
@@ -27,10 +34,13 @@ export const accessControlApi = {
   async listUsers(): Promise<AdminUserSummary[]> {
     return apiClient.get('/admin/users');
   },
-  async revokeUser(userId: string, reason?: string): Promise<any> {
+  async listUserDirectory(): Promise<AdminUserDirectoryItem[]> {
+    return apiClient.get('/admin/users/directory');
+  },
+  async revokeUser(userId: string, reason?: string): Promise<AccessControlActionResult> {
     return apiClient.post(`/admin/users/${userId}/revoke`, { reason });
   },
-  async restoreUser(userId: string): Promise<any> {
+  async restoreUser(userId: string): Promise<AccessControlActionResult> {
     return apiClient.delete(`/admin/users/${userId}/revoke`);
   },
 
@@ -77,7 +87,7 @@ export const accessControlApi = {
   ): Promise<AdminUserRoleAssignment> {
     return apiClient.post(`/admin/users/${userId}/assignments`, payload);
   },
-  async revokeUserAssignment(userId: string, assignmentId: string): Promise<any> {
+  async revokeUserAssignment(userId: string, assignmentId: string): Promise<AccessControlActionResult> {
     return apiClient.delete(`/admin/users/${userId}/assignments/${assignmentId}`);
   },
 
@@ -97,7 +107,7 @@ export const accessControlApi = {
   }): Promise<AdminKnowledgeBase> {
     return apiClient.post('/admin/knowledge-bases', payload);
   },
-  async deleteKnowledgeBase(kbId: string): Promise<any> {
+  async deleteKnowledgeBase(kbId: string): Promise<AccessControlActionResult> {
     return apiClient.delete(`/admin/knowledge-bases/${kbId}`);
   },
   async listKbGrants(kbId: string): Promise<AdminKbGrant[]> {
@@ -108,6 +118,7 @@ export const accessControlApi = {
     payload: {
       subjectType: GrantSubjectType;
       subjectId: string;
+      subjectDepartmentId?: string | null;
       includeSubDepts?: boolean;
       action: KbAction;
       effect: GrantEffect;
@@ -117,7 +128,7 @@ export const accessControlApi = {
   ): Promise<AdminKbGrant> {
     return apiClient.post(`/admin/knowledge-bases/${kbId}/grants`, payload);
   },
-  async deleteKbGrant(kbId: string, grantId: string): Promise<any> {
+  async deleteKbGrant(kbId: string, grantId: string): Promise<AccessControlActionResult> {
     return apiClient.delete(`/admin/knowledge-bases/${kbId}/grants/${grantId}`);
   },
 

@@ -1,6 +1,7 @@
 import { defineStore } from 'pinia';
 import { ref } from 'vue';
 import { fetchMyProfile, fetchToken, logout as apiLogout, type UserProfile } from '../api/auth';
+import { getErrorMessage } from '../utils/errors';
 
 export const PERMISSIONS = {
   KB_RETRIEVE: 'kb:retrieve',
@@ -17,7 +18,7 @@ export const GOVERNANCE_PERMISSIONS = [
   PERMISSIONS.SYSTEM_ADMIN,
 ] as const;
 
-export function parseJwtPayload(token: string): Record<string, any> | null {
+export function parseJwtPayload(token: string): Record<string, unknown> | null {
   try {
     const parts = token.split('.');
     if (parts.length !== 3) return null;
@@ -28,7 +29,10 @@ export function parseJwtPayload(token: string): Record<string, any> | null {
         .map((c) => '%' + ('00' + c.charCodeAt(0).toString(16)).slice(-2))
         .join('')
     );
-    return JSON.parse(jsonPayload);
+    const parsed: unknown = JSON.parse(jsonPayload);
+    return typeof parsed === 'object' && parsed !== null
+      ? (parsed as Record<string, unknown>)
+      : null;
   } catch {
     return null;
   }
@@ -37,7 +41,7 @@ export function parseJwtPayload(token: string): Record<string, any> | null {
 export function isTokenExpired(token: string, offsetSeconds = 60): boolean {
   if (!token || !token.trim()) return true;
   const payload = parseJwtPayload(token);
-  if (!payload || !payload.exp) return true;
+  if (!payload || typeof payload.exp !== 'number') return true;
   return payload.exp <= Math.floor(Date.now() / 1000) + offsetSeconds;
 }
 
@@ -61,7 +65,7 @@ function readRecentSsoRedirects(): number[] {
   try {
     const raw = sessionStorage.getItem(SSO_LOOP_STORAGE_KEY);
     if (!raw) return [];
-    const parsed = JSON.parse(raw);
+    const parsed: unknown = JSON.parse(raw);
     if (!Array.isArray(parsed)) return [];
     const cutoff = Date.now() - SSO_LOOP_WINDOW_MS;
     return parsed.map(Number).filter((ts) => Number.isFinite(ts) && ts >= cutoff);
@@ -70,16 +74,21 @@ function readRecentSsoRedirects(): number[] {
   }
 }
 
-function extractAuthErrorInfo(err: any): { status: number | null; message: string } {
-  const status = typeof err?.response?.status === 'number' ? err.response.status : null;
-  const serverMsg =
-    err?.response?.data?.message ||
-    err?.response?.data?.detail ||
-    err?.response?.data?.error;
-  const rawMsg = typeof serverMsg === 'string' && serverMsg.trim() ? serverMsg.trim() : err?.message;
-  const message =
-    rawMsg ||
-    (status ? `鉴权服务返回异常状态 (HTTP ${status})` : '无法连接鉴权服务，请检查网络或服务状态');
+function extractAuthErrorInfo(err: unknown): { status: number | null; message: string } {
+  let status: number | null = null;
+  if (typeof err === 'object' && err !== null && 'response' in err) {
+    const resp = (err as { response?: unknown }).response;
+    if (typeof resp === 'object' && resp !== null && 'status' in resp) {
+      const rawStatus = (resp as { status?: unknown }).status;
+      if (typeof rawStatus === 'number') {
+        status = rawStatus;
+      }
+    }
+  }
+  const fallback = status
+    ? `鉴权服务返回异常状态 (HTTP ${status})`
+    : '无法连接鉴权服务，请检查网络或服务状态';
+  const message = getErrorMessage(err, fallback);
   return { status, message };
 }
 
@@ -163,7 +172,7 @@ export const useAuthStore = defineStore('auth', () => {
           cv: Number(profile.cv ?? 1),
         };
         return resp.access_token;
-      } catch (err: any) {
+      } catch (err: unknown) {
         const { status, message } = extractAuthErrorInfo(err);
         authError.value = { status, message };
         if (status === 401 || status === 403) {

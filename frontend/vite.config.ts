@@ -15,8 +15,14 @@ export default defineConfig({
       output: {
         manualChunks(id) {
           if (!id.includes('node_modules')) return;
-          if (id.includes('markdown-it')) {
+          if (id.includes('highlight.js')) {
+            return 'highlight-vendor';
+          }
+          if (id.includes('markdown-it') || id.includes('dompurify')) {
             return 'markdown-vendor';
+          }
+          if (id.includes('reka-ui') || id.includes('@floating-ui')) {
+            return 'ui-vendor';
           }
           if (/node_modules[\\/](vue|vue-router|pinia|@vue)[\\/]/.test(id)) {
             return 'vue-vendor';

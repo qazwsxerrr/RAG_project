@@ -5,26 +5,43 @@
   "type": "module",
   "scripts": {
     "dev": "vite",
+    "typecheck": "vue-tsc --noEmit",
+    "test": "vitest run",
+    "test:watch": "vitest",
     "build": "vue-tsc && vite build",
     "preview": "vite preview"
   },
   "dependencies": {
+    "@tanstack/vue-table": "^8.21.3",
+    "@vueuse/core": "^14.4.0",
     "axios": "^1.6.8",
+    "class-variance-authority": "^0.7.1",
+    "clsx": "^2.1.1",
+    "dompurify": "^3.5.2",
+    "eventsource-parser": "^3.1.1",
+    "highlight.js": "^11.13.0",
     "lucide-vue-next": "^0.359.0",
     "markdown-it": "^14.1.0",
     "mermaid": "^12.1.0",
     "pinia": "^2.1.7",
-    "vue": "^3.4.21",
-    "vue-router": "^4.3.0"
+    "reka-ui": "^2.13.1",
+    "tailwind-merge": "~2.6.2",
+    "vue": "^3.5.22",
+    "vue-router": "^4.3.0",
+    "vue-sonner": "^2.1.0",
+    "zod": "~3.24.4"
   },
   "devDependencies": {
     "@types/markdown-it": "^14.1.1",
     "@vitejs/plugin-vue": "^5.0.4",
+    "@vue/test-utils": "^2.6.0",
     "autoprefixer": "^10.4.19",
+    "jsdom": "~26.1.0",
     "postcss": "^8.4.38",
     "tailwindcss": "^3.4.1",
     "typescript": "^5.2.2",
     "vite": "^5.1.6",
+    "vitest": "^3.2.7",
     "vue-tsc": "^2.0.6"
   }
 }

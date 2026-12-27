@@ -30,20 +30,14 @@
       </div>
 
       <!-- 右侧仅保留箭头图标，去除任何汉字提示 -->
-      <div 
+      <div
         class="p-1 rounded text-slate-400 group-hover:text-slate-700 transition-colors"
         :title="isExpanded ? '收起' : '展开详情'"
       >
-        <svg 
-          class="w-3.5 h-3.5 transition-transform duration-200" 
-          :class="{ 'rotate-180': isExpanded }" 
-          viewBox="0 0 24 24" 
-          fill="none" 
-          stroke="currentColor" 
-          stroke-width="2"
-        >
-          <polyline points="6 9 12 15 18 9"/>
-        </svg>
+        <ChevronDown
+          class="w-3.5 h-3.5 transition-transform duration-200"
+          :class="{ 'rotate-180': isExpanded }"
+        />
       </div>
     </div>
 
@@ -59,16 +53,10 @@
           <div class="flex items-center justify-between">
             <div class="flex items-center space-x-2 min-w-0 pr-3">
               <!-- 动态指示点 -->
-              <svg 
-                v-if="step.status === '执行中...'" 
-                class="w-3 h-3 text-blue-600 animate-spin shrink-0" 
-                viewBox="0 0 24 24" 
-                fill="none" 
-                stroke="currentColor" 
-                stroke-width="2.5"
-              >
-                <path d="M21 12a9 9 0 1 1-6.219-8.56"/>
-              </svg>
+              <Loader2
+                v-if="step.status === '执行中...'"
+                class="w-3 h-3 text-blue-600 animate-spin shrink-0"
+              />
               <span 
                 v-else 
                 class="w-1.5 h-1.5 rounded-full shrink-0"
@@ -136,6 +124,7 @@
 
 <script setup lang="ts">
 import { ref, computed } from 'vue';
+import { ChevronDown, Loader2 } from 'lucide-vue-next';
 import type { ThinkingProcess } from '../../types';
 
 const props = defineProps<{

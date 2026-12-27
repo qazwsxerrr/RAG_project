@@ -2,13 +2,33 @@
   <div class="glass-panel rounded-2xl p-6 sm:p-8 shadow-sm border border-slate-200/90 bg-white text-slate-800 max-w-4xl mx-auto">
     <div class="mb-6 pb-4 border-b border-slate-100 flex items-center justify-between gap-3">
       <h2 class="text-lg font-bold text-slate-900 tracking-tight flex items-center gap-2">
-        <svg class="w-5 h-5 text-blue-600" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" y1="3" x2="12" y2="15"/></svg>
-        提交文档入库
+        <Upload class="w-5 h-5 text-blue-600" />
+        <span>提交文档入库</span>
       </h2>
       <div v-if="authStore.currentUser" class="flex items-center gap-2 text-xs text-slate-500">
         <span>当前密级上限</span>
         <ClassificationBadge :level="authStore.currentUser.clearance_level" />
       </div>
+    </div>
+
+    <!-- 顶部可关闭错误横幅 -->
+    <div
+      v-if="submitError"
+      role="alert"
+      class="mb-6 p-3.5 rounded-xl bg-rose-50 border border-rose-200 text-xs text-rose-800 flex items-start justify-between gap-3"
+    >
+      <div class="flex items-start gap-2 min-w-0">
+        <AlertCircle class="w-4 h-4 text-rose-600 shrink-0 mt-0.5" />
+        <span class="leading-relaxed break-words">{{ submitError }}</span>
+      </div>
+      <button
+        type="button"
+        @click="submitError = ''"
+        aria-label="关闭错误提示"
+        class="p-1 rounded-lg text-rose-500 hover:text-rose-700 hover:bg-rose-100 transition-colors cursor-pointer shrink-0"
+      >
+        <X class="w-3.5 h-3.5" />
+      </button>
     </div>
 
     <div
@@ -35,43 +55,49 @@
 
     <form @submit.prevent="handleSubmit" class="space-y-6">
       <!-- 拖拽上传卡片 -->
-      <div
-        @dragover.prevent="isDragging = true"
-        @dragleave.prevent="isDragging = false"
-        @drop.prevent="handleDrop"
-        @click="triggerFileInput"
-        class="border-2 border-dashed rounded-2xl p-8 text-center cursor-pointer transition-all duration-200 flex flex-col items-center justify-center relative overflow-hidden group"
-        :class="[
-          isDragging ? 'border-blue-500 bg-blue-50/50 scale-[1.01]' :
-          selectedFile ? 'border-emerald-500/60 bg-emerald-50/30' :
-          'border-slate-200 hover:border-blue-400 bg-slate-50/50 hover:bg-slate-50'
-        ]"
-      >
-        <input
-          ref="fileInputRef"
-          type="file"
-          accept=".pdf,.docx,.pptx,.md,.txt"
-          class="hidden"
-          @change="handleFileChange"
-        />
+      <div class="space-y-1.5">
+        <div
+          ref="dropZoneRef"
+          @click="openFileDialog()"
+          class="border-2 border-dashed rounded-2xl p-8 text-center cursor-pointer transition-all duration-200 flex flex-col items-center justify-center relative overflow-hidden group"
+          :class="[
+            isOverDropZone
+              ? 'border-blue-500 bg-blue-50/50 scale-[1.01]'
+              : fieldErrors.file
+                ? 'border-rose-300 bg-rose-50/40'
+                : selectedFile
+                  ? 'border-emerald-500/60 bg-emerald-50/30'
+                  : 'border-slate-200 hover:border-blue-400 bg-slate-50/50 hover:bg-slate-50',
+          ]"
+        >
+          <div v-if="selectedFile" class="flex flex-col items-center space-y-2">
+            <div class="w-12 h-12 rounded-2xl bg-emerald-100 border border-emerald-200 flex items-center justify-center text-emerald-600">
+              <FileCheck2 class="w-6 h-6" />
+            </div>
+            <div class="text-sm font-semibold text-slate-900">{{ selectedFile.name }}</div>
+            <div class="text-xs text-slate-500 font-mono">
+              {{ formatFileSize(selectedFile.size) }} · 点击或拖拽可更换文件
+            </div>
+          </div>
 
-        <div v-if="selectedFile" class="flex flex-col items-center space-y-2">
-          <div class="w-12 h-12 rounded-2xl bg-emerald-100 border border-emerald-200 flex items-center justify-center text-emerald-600">
-            <svg class="w-6 h-6" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><polyline points="9 15 12 18 15 15"/></svg>
-          </div>
-          <div class="text-sm font-semibold text-slate-900">{{ selectedFile.name }}</div>
-          <div class="text-xs text-slate-500 font-mono">{{ formatFileSize(selectedFile.size) }} · 点击或拖拽可更换文件</div>
-        </div>
-
-        <div v-else class="flex flex-col items-center space-y-3">
-          <div class="w-12 h-12 rounded-2xl bg-blue-50 border border-blue-200 flex items-center justify-center text-blue-600 group-hover:scale-110 transition-transform">
-            <svg class="w-6 h-6" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" y1="3" x2="12" y2="15"/></svg>
-          </div>
-          <div>
-            <span class="text-sm font-semibold text-slate-800 group-hover:text-blue-600 transition-colors">点击上传或将文件拖入此区域</span>
-            <p class="text-xs text-slate-500 mt-1">支持格式：PDF、DOCX、PPTX、Markdown (.md)、TXT（单文件最大 100MB）</p>
+          <div v-else class="flex flex-col items-center space-y-3">
+            <div class="w-12 h-12 rounded-2xl bg-blue-50 border border-blue-200 flex items-center justify-center text-blue-600 group-hover:scale-110 transition-transform">
+              <Upload class="w-6 h-6" />
+            </div>
+            <div>
+              <span class="text-sm font-semibold text-slate-800 group-hover:text-blue-600 transition-colors">
+                点击上传或将文件拖入此区域
+              </span>
+              <p class="text-xs text-slate-500 mt-1">
+                支持格式：PDF、DOCX、PPTX、Markdown (.md)、TXT（单文件最大 100MB）
+              </p>
+            </div>
           </div>
         </div>
+        <p v-if="fieldErrors.file" class="text-xs text-rose-600 flex items-center gap-1">
+          <AlertCircle class="w-3.5 h-3.5 shrink-0" />
+          <span>{{ fieldErrors.file }}</span>
+        </p>
       </div>
 
       <!-- 表单输入区域 -->
@@ -83,8 +109,10 @@
             v-model="form.customFileName"
             type="text"
             placeholder="上传文件后自动填入，可手工微调"
-            class="w-full text-xs p-3 rounded-xl border border-slate-200 bg-white text-slate-800 placeholder-slate-400 focus:border-blue-500 focus:ring-1 focus:ring-blue-500/20 outline-none transition-all shadow-sm"
+            class="w-full text-xs p-3 rounded-xl border bg-white text-slate-800 placeholder-slate-400 focus:border-blue-500 focus:ring-1 focus:ring-blue-500/20 outline-none transition-all shadow-sm"
+            :class="fieldErrors.customFileName ? 'border-rose-300' : 'border-slate-200'"
           />
+          <p v-if="fieldErrors.customFileName" class="text-xs text-rose-600">{{ fieldErrors.customFileName }}</p>
         </div>
 
         <!-- 目标知识库选择器 -->
@@ -93,7 +121,8 @@
           <select
             v-model="form.kbId"
             :disabled="loadingKbs || uploadableKbs.length === 0"
-            class="w-full text-xs p-3 rounded-xl border border-slate-200 bg-white text-slate-800 focus:border-blue-500 focus:ring-1 focus:ring-blue-500/20 outline-none transition-all shadow-sm cursor-pointer disabled:bg-slate-50 disabled:text-slate-400"
+            class="w-full text-xs p-3 rounded-xl border bg-white text-slate-800 focus:border-blue-500 focus:ring-1 focus:ring-blue-500/20 outline-none transition-all shadow-sm cursor-pointer disabled:bg-slate-50 disabled:text-slate-400"
+            :class="fieldErrors.kbId ? 'border-rose-300' : 'border-slate-200'"
           >
             <option v-if="loadingKbs" value="">正在加载可上传知识库...</option>
             <option v-else-if="uploadableKbs.length === 0" value="">暂无可上传知识库</option>
@@ -113,6 +142,7 @@
               </option>
             </optgroup>
           </select>
+          <p v-if="fieldErrors.kbId" class="text-xs text-rose-600">{{ fieldErrors.kbId }}</p>
         </div>
 
         <!-- 文档密级选择器 -->
@@ -126,12 +156,16 @@
           <select
             v-model.number="form.classificationLevel"
             :disabled="!selectedKb || allowedLevelOptions.length === 0"
-            class="w-full text-xs p-3 rounded-xl border border-slate-200 bg-white text-slate-800 focus:border-blue-500 focus:ring-1 focus:ring-blue-500/20 outline-none transition-all shadow-sm cursor-pointer disabled:bg-slate-50 disabled:text-slate-400"
+            class="w-full text-xs p-3 rounded-xl border bg-white text-slate-800 focus:border-blue-500 focus:ring-1 focus:ring-blue-500/20 outline-none transition-all shadow-sm cursor-pointer disabled:bg-slate-50 disabled:text-slate-400"
+            :class="fieldErrors.classificationLevel ? 'border-rose-300' : 'border-slate-200'"
           >
             <option v-for="lvl in allowedLevelOptions" :key="lvl" :value="lvl">
               {{ CLASSIFICATION_META[lvl]?.label || `L${lvl}` }}
             </option>
           </select>
+          <p v-if="fieldErrors.classificationLevel" class="text-xs text-rose-600">
+            {{ fieldErrors.classificationLevel }}
+          </p>
         </div>
 
         <!-- 分类输入框 -->
@@ -141,8 +175,10 @@
             v-model="form.category"
             type="text"
             placeholder="例如：技术规范 / 行业报告 / 商务合同 / 制度文件"
-            class="w-full text-xs p-3 rounded-xl border border-slate-200 bg-white text-slate-800 placeholder-slate-400 focus:border-blue-500 focus:ring-1 focus:ring-blue-500/20 outline-none transition-all shadow-sm"
+            class="w-full text-xs p-3 rounded-xl border bg-white text-slate-800 placeholder-slate-400 focus:border-blue-500 focus:ring-1 focus:ring-blue-500/20 outline-none transition-all shadow-sm"
+            :class="fieldErrors.category ? 'border-rose-300' : 'border-slate-200'"
           />
+          <p v-if="fieldErrors.category" class="text-xs text-rose-600">{{ fieldErrors.category }}</p>
         </div>
 
         <!-- 多标签输入框 -->
@@ -152,31 +188,36 @@
             <span class="text-[11px] text-slate-500">输入标签内容后按回车添加</span>
           </label>
 
-          <div class="p-2 min-h-[46px] rounded-xl border border-slate-200 bg-white flex flex-wrap items-center gap-1.5 focus-within:border-blue-500 focus-within:ring-1 focus-within:ring-blue-500/20 transition-all shadow-sm">
+          <div
+            class="p-2 min-h-[46px] rounded-xl border bg-white flex flex-wrap items-center gap-1.5 focus-within:border-blue-500 focus-within:ring-1 focus-within:ring-blue-500/20 transition-all shadow-sm"
+            :class="fieldErrors.tags ? 'border-rose-300' : 'border-slate-200'"
+          >
             <span
               v-for="(tag, idx) in form.tags"
-              :key="idx"
+              :key="`${tag}-${idx}`"
               class="inline-flex items-center gap-1 text-xs text-slate-700 bg-slate-100 px-2 py-0.5 rounded font-mono transition-all"
             >
               <span>#{{ tag }}</span>
               <button
                 type="button"
                 @click="removeTag(idx)"
-                class="text-slate-400 hover:text-rose-600 transition-colors ml-0.5"
+                :aria-label="`移除标签 ${tag}`"
+                class="text-slate-400 hover:text-rose-600 transition-colors ml-0.5 cursor-pointer"
                 title="移除标签"
               >
-                &times;
+                <X class="w-3 h-3" />
               </button>
             </span>
 
             <input
               v-model="currentTagInput"
-              @keydown.enter.prevent="addTag"
+              @keydown.enter="handleTagKeydown"
               type="text"
               placeholder="输入标签按回车..."
               class="flex-1 min-w-[120px] bg-transparent text-xs text-slate-800 placeholder-slate-400 outline-none p-1"
             />
           </div>
+          <p v-if="fieldErrors.tags" class="text-xs text-rose-600">{{ fieldErrors.tags }}</p>
         </div>
 
         <!-- 人工审核控制选项 -->
@@ -208,7 +249,7 @@
           :disabled="!selectedFile || !form.kbId || allowedLevelOptions.length === 0 || submitting"
           class="px-6 py-2.5 rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-xs font-semibold shadow-sm shadow-blue-500/25 transition-all flex items-center gap-2 disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer"
         >
-          <svg v-if="submitting" class="w-4 h-4 animate-spin" viewBox="0 0 24 24" fill="none" stroke="currentColor"><circle class="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" stroke-width="4"/><path class="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4z"/></svg>
+          <Loader2 v-if="submitting" class="w-4 h-4 animate-spin" />
           <span>{{ submitting ? '正在上传文件...' : '提交入库' }}</span>
         </button>
       </div>
@@ -218,11 +259,22 @@
 
 <script setup lang="ts">
 import { ref, reactive, computed, watch } from 'vue';
-import type { AccessibleKnowledgeBase } from '../../types';
-import { CLASSIFICATION_META } from '../../types';
-import { documentsApi } from '../../api/documents';
-import { useAuthStore } from '../../stores/auth';
-import ClassificationBadge from '../common/ClassificationBadge.vue';
+import { useDropZone, useFileDialog } from '@vueuse/core';
+import { toast } from 'vue-sonner';
+import { AlertCircle, FileCheck2, Loader2, Upload, X } from 'lucide-vue-next';
+import type { AccessibleKnowledgeBase } from '@/types';
+import { CLASSIFICATION_META } from '@/types';
+import { documentsApi } from '@/api/documents';
+import { useAuthStore } from '@/stores/auth';
+import ClassificationBadge from '@/components/common/ClassificationBadge.vue';
+import { getErrorMessage, isImeComposing } from '@/utils/errors';
+import { groupKnowledgeBasesBySource } from '@/utils/kb';
+import {
+  UPLOAD_ACCEPT_ATTR,
+  type UploadFormFieldErrors,
+  validateUploadFile,
+  validateUploadForm,
+} from '@/utils/uploadValidation';
 
 const props = withDefaults(
   defineProps<{
@@ -243,32 +295,17 @@ const emit = defineEmits<{
 }>();
 
 const authStore = useAuthStore();
-const fileInputRef = ref<HTMLInputElement | null>(null);
+const dropZoneRef = ref<HTMLElement | null>(null);
 const selectedFile = ref<File | null>(null);
-const isDragging = ref(false);
 const submitting = ref(false);
+const submitError = ref('');
+const fieldErrors = ref<UploadFormFieldErrors>({});
 const currentTagInput = ref('');
+let lastAutoFileName = '';
 
 const uploadableKbs = computed(() => props.uploadableKbs);
 const loadingKbs = computed(() => props.loadingKbs);
-
-const groupedKbs = computed(() => {
-  const groups: Record<'PUBLIC' | 'DEPARTMENT' | 'SHARED_ACL', AccessibleKnowledgeBase[]> = {
-    PUBLIC: [],
-    DEPARTMENT: [],
-    SHARED_ACL: [],
-  };
-  for (const kb of uploadableKbs.value) {
-    if (kb.source_type === 'PUBLIC') {
-      groups.PUBLIC.push(kb);
-    } else if (kb.source_type === 'DEPARTMENT') {
-      groups.DEPARTMENT.push(kb);
-    } else {
-      groups.SHARED_ACL.push(kb);
-    }
-  }
-  return groups;
-});
+const groupedKbs = computed(() => groupKnowledgeBasesBySource(uploadableKbs.value));
 
 const form = reactive({
   customFileName: '',
@@ -294,6 +331,56 @@ const allowedLevelHint = computed(() => {
   return `可选 L${levels[0]}~L${levels[levels.length - 1]}`;
 });
 
+const handleSelectedFile = (file: File) => {
+  const validation = validateUploadFile(file);
+  if (!validation.ok) {
+    selectedFile.value = null;
+    if (form.customFileName === lastAutoFileName) {
+      form.customFileName = '';
+    }
+    lastAutoFileName = '';
+    resetFileDialog();
+    fieldErrors.value = { ...fieldErrors.value, file: validation.message };
+    toast.error(validation.message);
+    return;
+  }
+
+  const nextErrors = { ...fieldErrors.value };
+  delete nextErrors.file;
+  fieldErrors.value = nextErrors;
+  submitError.value = '';
+
+  selectedFile.value = file;
+  if (!form.customFileName || form.customFileName === lastAutoFileName) {
+    form.customFileName = file.name;
+  }
+  lastAutoFileName = file.name;
+};
+
+const { isOverDropZone } = useDropZone(dropZoneRef, {
+  onDrop(files) {
+    if (files && files[0]) {
+      handleSelectedFile(files[0]);
+    }
+  },
+});
+
+const {
+  open: openFileDialog,
+  reset: resetFileDialog,
+  onChange: onFileDialogChange,
+} = useFileDialog({
+  accept: UPLOAD_ACCEPT_ATTR,
+  multiple: false,
+  reset: true,
+});
+
+onFileDialogChange((fileList) => {
+  if (fileList && fileList[0]) {
+    handleSelectedFile(fileList[0]);
+  }
+});
+
 watch(
   selectedKb,
   (kb) => {
@@ -308,41 +395,23 @@ watch(
   { immediate: true }
 );
 
-const triggerFileInput = () => {
-  fileInputRef.value?.click();
-};
-
-let lastAutoFileName = '';
-
-const handleFileChange = (e: Event) => {
-  const target = e.target as HTMLInputElement;
-  if (target.files && target.files[0]) {
-    setFile(target.files[0]);
-  }
-  target.value = '';
-};
-
-const handleDrop = (e: DragEvent) => {
-  isDragging.value = false;
-  if (e.dataTransfer?.files && e.dataTransfer.files[0]) {
-    setFile(e.dataTransfer.files[0]);
-  }
-};
-
-const setFile = (file: File) => {
-  selectedFile.value = file;
-  if (!form.customFileName || form.customFileName === lastAutoFileName) {
-    form.customFileName = file.name;
-  }
-  lastAutoFileName = file.name;
-};
-
 const addTag = () => {
   const val = currentTagInput.value.trim();
   if (val && !form.tags.includes(val)) {
     form.tags.push(val);
+    if (fieldErrors.value.tags) {
+      const next = { ...fieldErrors.value };
+      delete next.tags;
+      fieldErrors.value = next;
+    }
   }
   currentTagInput.value = '';
+};
+
+const handleTagKeydown = (e: KeyboardEvent) => {
+  if (isImeComposing(e)) return;
+  e.preventDefault();
+  addTag();
 };
 
 const removeTag = (index: number) => {
@@ -350,9 +419,9 @@ const removeTag = (index: number) => {
 };
 
 const formatFileSize = (bytes: number): string => {
-  if (bytes < 1024) return bytes + ' B';
-  if (bytes < 1024 * 1024) return (bytes / 1024).toFixed(1) + ' KB';
-  return (bytes / (1024 * 1024)).toFixed(2) + ' MB';
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
 };
 
 const pickDefaultKb = () => {
@@ -368,9 +437,9 @@ const pickDefaultKb = () => {
 const resetForm = () => {
   selectedFile.value = null;
   lastAutoFileName = '';
-  if (fileInputRef.value) {
-    fileInputRef.value.value = '';
-  }
+  resetFileDialog();
+  submitError.value = '';
+  fieldErrors.value = {};
   form.customFileName = '';
   pickDefaultKb();
   form.category = '技术规范';
@@ -380,25 +449,47 @@ const resetForm = () => {
 };
 
 const handleSubmit = async () => {
-  if (!selectedFile.value || !form.kbId) return;
+  if (submitting.value) return;
 
+  const validation = validateUploadForm({
+    file: selectedFile.value,
+    kbId: form.kbId,
+    classificationLevel: form.classificationLevel,
+    allowedLevels: allowedLevelOptions.value,
+    customFileName: form.customFileName,
+    category: form.category,
+    tags: form.tags,
+  });
+
+  if (!validation.ok) {
+    fieldErrors.value = validation.fieldErrors;
+    submitError.value = validation.message;
+    toast.error(validation.message);
+    return;
+  }
+
+  fieldErrors.value = {};
+  submitError.value = '';
   submitting.value = true;
   try {
+    const { file, kbId, classificationLevel, customFileName, category, tags } = validation.data;
     const formData = new FormData();
-    formData.append('file', selectedFile.value);
-    formData.append('kb_id', form.kbId);
-    formData.append('classification_level', String(form.classificationLevel));
-    formData.append('category', form.category.trim());
-    formData.append('tags', JSON.stringify(form.tags));
+    formData.append('file', file);
+    formData.append('kb_id', kbId);
+    formData.append('classification_level', String(classificationLevel));
+    formData.append('category', category);
+    formData.append('tags', JSON.stringify(tags));
     formData.append('skip_review', String(form.skipReview));
-    if (form.customFileName.trim()) {
-      formData.append('custom_file_name', form.customFileName.trim());
+    if (customFileName) {
+      formData.append('custom_file_name', customFileName);
     }
 
     const res = await documentsApi.uploadDocument(formData);
     emit('submitted', res.doc_id, res.file_name);
-  } catch (err: any) {
-    alert(`上传失败: ${err.message}`);
+  } catch (err: unknown) {
+    const msg = getErrorMessage(err, '文档上传失败，请稍后重试');
+    submitError.value = `上传失败: ${msg}`;
+    toast.error(`上传失败: ${msg}`);
   } finally {
     submitting.value = false;
   }

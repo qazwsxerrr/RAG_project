@@ -25,12 +25,6 @@ const routes = [
     meta: { title: '智能问答' },
   },
   {
-    path: '/channels',
-    name: 'ChannelStatus',
-    component: () => import('../views/ChannelStatusView.vue'),
-    meta: { title: '渠道状态' },
-  },
-  {
     path: '/access-control',
     name: 'AccessControl',
     component: () => import('../views/AccessControlView.vue'),
@@ -49,13 +43,13 @@ export const router = createRouter({
   routes,
 });
 
-router.beforeEach(async (to, from, next) => {
+router.beforeEach(async (to) => {
   if (to.meta.title) {
     document.title = `${to.meta.title} - 企业知识库`;
   }
 
   if (to.meta.public || to.path === '/auth/callback') {
-    return next();
+    return true;
   }
 
   const authStore = useAuthStore();
@@ -69,26 +63,26 @@ router.beforeEach(async (to, from, next) => {
       const errStatus = authStore.authError?.status;
       if (errStatus !== 401 || authStore.authError?.isLoopBlocked) {
         sessionStorage.setItem('rag_auth_redirect', to.fullPath);
-        return next('/auth/callback');
+        return '/auth/callback';
       }
       if (!authStore.redirectToSso({ redirectPath: to.fullPath })) {
-        return next('/auth/callback');
+        return '/auth/callback';
       }
-      return;
+      return false;
     }
   }
 
   if (to.path === '/documents/new' && !to.query.doc_id && !authStore.hasPermission(PERMISSIONS.DOC_UPLOAD)) {
-    return next('/documents');
+    return '/documents';
   }
 
   if (typeof to.meta.requiredPermission === 'string' && !authStore.hasPermission(to.meta.requiredPermission)) {
-    return next('/documents');
+    return '/documents';
   }
 
   if (Array.isArray(to.meta.requiredAnyPermissions) && !authStore.hasAnyPermission(to.meta.requiredAnyPermissions)) {
-    return next('/documents');
+    return '/documents';
   }
 
-  next();
+  return true;
 });

@@ -3,6 +3,7 @@ import { ref, computed, reactive } from 'vue';
 import type { ChatSession, ChatMessage, ThinkingProcess, CitationSource } from '../types';
 import { retrievalApi } from '../api/retrieval';
 import { sessionsApi } from '../api/sessions';
+import { getErrorMessage } from '../utils/errors';
 
 const ACTIVE_SESSION_STORAGE_KEY = 'rag_active_session_id';
 
@@ -359,11 +360,11 @@ export const useChatStore = defineStore('chat', () => {
         },
         abortController.signal
       );
-    } catch (e: any) {
+    } catch (e: unknown) {
       const t = getLiveAssistant();
       t.isStreaming = false;
       t.isReasoning = false;
-      t.error = e.message || '请求发生异常';
+      t.error = getErrorMessage(e, '请求发生异常');
       isGenerating.value = false;
       activeGeneratingSessionId = '';
     }

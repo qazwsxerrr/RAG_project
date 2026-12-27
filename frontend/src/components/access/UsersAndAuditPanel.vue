@@ -42,11 +42,11 @@
                 {{ u.isActive ? '正常' : '已停用' }}
               </td>
               <td class="py-2.5 px-4 text-right space-x-2 whitespace-nowrap">
-                <button @click="emit('openAssignments', u)" class="px-2.5 py-1 rounded-lg bg-indigo-50 hover:bg-indigo-100 text-indigo-700 font-medium cursor-pointer">
+                <button type="button" @click="emit('openAssignments', u)" class="px-2.5 py-1 rounded-lg bg-indigo-50 hover:bg-indigo-100 text-indigo-700 font-medium cursor-pointer">
                   角色分配
                 </button>
-                <button v-if="u.isActive" @click="handleRevoke(u)" class="text-rose-600 hover:underline font-medium cursor-pointer">停用吊销</button>
-                <button v-else @click="handleRestore(u)" class="text-emerald-600 hover:underline font-medium cursor-pointer">恢复启用</button>
+                <button v-if="u.isActive" type="button" @click="handleRevoke(u)" class="text-rose-600 hover:underline font-medium cursor-pointer">停用吊销</button>
+                <button v-else type="button" @click="handleRestore(u)" class="text-emerald-600 hover:underline font-medium cursor-pointer">恢复启用</button>
               </td>
             </tr>
           </tbody>
@@ -60,16 +60,21 @@
           v-model="filter.action"
           type="text"
           placeholder="按操作类型过滤（支持模糊搜索，如 ADMIN_USER_ASSIGNMENT）..."
-          @keydown.enter="emitQuery"
+          @input="debouncedEmitQuery"
+          @keydown.enter="handleSearchEnter"
           class="flex-1 min-w-[220px] p-2 rounded-lg border border-slate-200 outline-none"
         />
-        <select v-model="filter.status" class="p-2 rounded-lg border border-slate-200 bg-white outline-none">
+        <select
+          v-model="filter.status"
+          @change="emitQuery"
+          class="p-2 rounded-lg border border-slate-200 bg-white outline-none"
+        >
           <option value="">全部结果</option>
           <option value="SUCCESS">成功</option>
           <option value="DENIED">已拒绝 / 拦截</option>
           <option value="FAILED">失败</option>
         </select>
-        <button @click="emitQuery" class="px-4 py-2 rounded-lg bg-slate-900 text-white font-semibold cursor-pointer">查询审计</button>
+        <button type="button" @click="emitQuery" class="px-4 py-2 rounded-lg bg-slate-900 text-white font-semibold cursor-pointer">查询审计</button>
       </div>
 
       <div class="border border-slate-200 rounded-xl overflow-hidden overflow-x-auto">
@@ -103,13 +108,24 @@
 
 <script setup lang="ts">
 import { computed, reactive } from 'vue';
+import { useDebounceFn } from '@vueuse/core';
+import { toast } from 'vue-sonner';
 import { accessControlApi } from '../../api/accessControl';
+import { confirmAction } from '../../composables/useConfirm';
+import { getErrorMessage, isImeComposing } from '../../utils/errors';
 import type { AdminAuditLog, AdminUserSummary } from '../../types/authz';
 import ClassificationBadge from '../common/ClassificationBadge.vue';
 
 const AUDIT_STATUS_LABEL: Record<string, string> = {
-  SUCCESS: '成功', DENIED: '已拒绝', FORBIDDEN: '权限拒绝', BLOCKED: '安全拦截',
-  UNAUTHORIZED: '未认证', REVOKED: '已吊销', RATE_LIMITED: '已限流', SWITCHED: '渠道切换', FAILED: '失败',
+  SUCCESS: '成功',
+  DENIED: '已拒绝',
+  FORBIDDEN: '权限拒绝',
+  BLOCKED: '安全拦截',
+  UNAUTHORIZED: '未认证',
+  REVOKED: '已吊销',
+  RATE_LIMITED: '已限流',
+  SWITCHED: '渠道切换',
+  FAILED: '失败',
 };
 
 const props = defineProps<{
@@ -139,23 +155,42 @@ const statusClass = (s: string) => {
 };
 
 const emitQuery = () => emit('queryAudit', { action: filter.action.trim(), status: filter.status });
+const debouncedEmitQuery = useDebounceFn(emitQuery, 350);
+
+const handleSearchEnter = (event: KeyboardEvent) => {
+  if (isImeComposing(event)) return;
+  emitQuery();
+};
 
 const handleRevoke = async (u: AdminUserSummary) => {
-  if (!confirm(`确认应急停用并吊销员工 ${u.username} 的在线会话吗？`)) return;
+  const confirmed = await confirmAction({
+    title: '应急停用账号',
+    description: `确认应急停用并吊销员工 ${u.username} 的在线会话吗？停用后该员工将被立即强制下线。`,
+    confirmText: '确认停用',
+    cancelText: '取消',
+    variant: 'danger',
+  });
+  if (!confirmed) return;
   try {
     await accessControlApi.revokeUser(u.userId, '应急离职/风控封禁');
+    toast.success(`已停用并吊销员工 ${u.username} 的会话`);
     emit('refreshUsers');
-  } catch (err: any) {
-    emit('error', err.message || '停用账号失败');
+  } catch (err: unknown) {
+    const msg = getErrorMessage(err, '停用账号失败');
+    toast.error(msg);
+    emit('error', msg);
   }
 };
 
 const handleRestore = async (u: AdminUserSummary) => {
   try {
     await accessControlApi.restoreUser(u.userId);
+    toast.success(`已恢复启用员工 ${u.username}`);
     emit('refreshUsers');
-  } catch (err: any) {
-    emit('error', err.message || '恢复账号失败');
+  } catch (err: unknown) {
+    const msg = getErrorMessage(err, '恢复账号失败');
+    toast.error(msg);
+    emit('error', msg);
   }
 };
 </script>

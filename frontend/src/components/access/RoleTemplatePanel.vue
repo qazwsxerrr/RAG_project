@@ -57,7 +57,9 @@
 
 <script setup lang="ts">
 import { ref, watch } from 'vue';
+import { toast } from 'vue-sonner';
 import { accessControlApi } from '../../api/accessControl';
+import { getErrorMessage } from '../../utils/errors';
 import type { AdminRole, Scope } from '../../types/authz';
 
 interface EditableRoleRow {
@@ -115,10 +117,14 @@ const saveRole = async (row: EditableRoleRow) => {
       allowedPositions: row.allowedPositions,
       reason: `治理中心更新角色模板 ${row.roleCode}`,
     });
+    const okText = `角色模板 ${row.roleName || row.roleCode} (${row.roleCode}) 已保存。`;
+    successMsg.value = okText;
+    toast.success(okText);
     emit('changed');
-    successMsg.value = `角色模板 ${row.roleName || row.roleCode} (${row.roleCode}) 已保存。`;
-  } catch (err: any) {
-    errorMsg.value = err.message || `保存角色模板 ${row.roleCode} 失败`;
+  } catch (err: unknown) {
+    const msg = getErrorMessage(err, `保存角色模板 ${row.roleCode} 失败`);
+    errorMsg.value = msg;
+    toast.error(msg);
   } finally {
     savingRoleCode.value = '';
   }
