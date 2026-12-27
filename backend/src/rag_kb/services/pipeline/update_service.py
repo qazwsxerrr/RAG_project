@@ -46,7 +46,7 @@ class BlueGreenUpdateService:
         review_asset_oss_map: Optional[Dict[str, str]] = None,
         pipeline_steps: Optional[List[Dict[str, Any]]] = None,
     ) -> Document:
-        """执行蓝绿事务入库与指针原子切换，并在事务提交后异步同步租户 BM25 索引"""
+        """执行蓝绿事务入库与指针原子切换（PostgreSQL 触发器同事务维护 BM25 索引）"""
         total_chunks = len(chunks)
         if total_chunks == 0:
             raise RuntimeError("【入库红线阻断】待入库切片数量为 0，拒绝提交空数据！")
@@ -66,7 +66,10 @@ class BlueGreenUpdateService:
             raise RuntimeError("【入库红线阻断】缺少归属知识库标识 kb_id！")
 
         kb_obj = (await session.execute(
-            select(KnowledgeBase).where(KnowledgeBase.tenant_id == tenant_id, KnowledgeBase.id == kb_id).execution_options(populate_existing=True)
+            select(KnowledgeBase)
+            .where(KnowledgeBase.tenant_id == tenant_id, KnowledgeBase.id == kb_id)
+            .execution_options(populate_existing=True)
+            .with_for_update(read=True)
         )).scalar_one_or_none()
         if kb_obj is None:
             raise RuntimeError(f"【入库红线阻断】知识库 {kb_id} 不存在或不属于租户 {tenant_id}！")
@@ -181,11 +184,6 @@ class BlueGreenUpdateService:
             await session.rollback()
             raise
 
-        try:
-            from rag_search.bm25_index import sync_document_bm25_after_commit
-            await sync_document_bm25_after_commit(session, tenant_id, doc_id=doc_id, old_doc_id=old_doc_id)
-        except Exception as bm25_err:
-            logger.warning("【BM25 提交后同步告警】文档 id=%s 同步失败（留待查询对账自愈）: %s", doc_id, bm25_err)
         return doc
 
 

@@ -1,4 +1,4 @@
-"""src/rag_kb/api/main.py —— FastAPI 应用入口，负责应用装配、BM25 索引预热与异步生命周期管理。"""
+"""src/rag_kb/api/main.py —— FastAPI 应用入口，负责应用装配与异步生命周期管理。"""
 
 from contextlib import asynccontextmanager
 
@@ -35,7 +35,6 @@ async def lifespan(app: FastAPI):
     from rag_kb.graph.build import close_postgres_checkpointer, init_postgres_checkpointer
     from rag_kb.services.mcp import get_mcp_http_app
     from rag_kb.services.pipeline.ingest_queue import ingest_queue_service
-    from rag_search.bm25_index import close_bm25_indices, init_bm25_indices
 
     setup_logging()
     verify_jwt_setup_on_startup()
@@ -48,16 +47,10 @@ async def lifespan(app: FastAPI):
         await ingest_queue_service.start_worker()
         worker_started = True
         await hydrate_llm_health_tracker_from_db()
-        async with AsyncSessionLocal() as bm25_db:
-            await init_bm25_indices(bm25_db)
         mcp_http_app = get_mcp_http_app()
     except BaseException:
         if worker_started:
             await _safe_await(ingest_queue_service.stop_worker())
-        try:
-            close_bm25_indices()
-        except Exception:
-            pass
         await _safe_await(close_redis_clients())
         if checkpointer_ready:
             await _safe_await(close_postgres_checkpointer())
@@ -69,7 +62,6 @@ async def lifespan(app: FastAPI):
             yield
     finally:
         await ingest_queue_service.stop_worker()
-        close_bm25_indices()
         await close_postgres_checkpointer()
         await close_http_pools()
         await close_redis_clients()

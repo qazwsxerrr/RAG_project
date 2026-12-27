@@ -12,7 +12,6 @@ from rag_kb.core.network.http_pool import close_http_pools
 from rag_kb.core.redis_client import close_redis_clients
 from rag_kb.db.session import engine
 from rag_kb.graph.build import close_postgres_checkpointer, init_postgres_checkpointer
-from rag_search.bm25_index import close_bm25_indices
 
 if sys.platform == "win32":
     def pytest_asyncio_loop_factories(config, item):
@@ -137,5 +136,4 @@ async def cleanup_db_engine():
     await close_postgres_checkpointer()
     await close_http_pools()
     await close_redis_clients()
-    close_bm25_indices()
     await engine.dispose()

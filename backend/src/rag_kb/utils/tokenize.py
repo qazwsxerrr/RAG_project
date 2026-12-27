@@ -13,7 +13,7 @@ STOP_PUNCT_PATTERN = re.compile(r"^[\s!\"#$%&'()*+,-./:;<=>?@\[\\\]^_`{|}~·，�
 
 
 def cut_for_index(text: str) -> str:
-    """提取空格分隔的中文分词序列，供 Tantivy BM25 索引与 PostgreSQL to_tsvector 写入"""
+    """提取空格分隔的中文分词序列，供 PostgreSQL to_tsvector 写入"""
     if not text or not text.strip():
         return ""
     tokens: List[str] = []

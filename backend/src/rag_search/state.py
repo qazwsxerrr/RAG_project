@@ -23,7 +23,6 @@ class RetrievalState(TypedDict):
     rewritten_query: str
     dense_vec: List[float]
     sparse_vec: Dict[str, float]
-    tsquery_tokens: str
 
     # 阶段 2 & 3：四路召回候选
     candidates: Annotated[List[Dict[str, Any]], operator.add]
@@ -72,7 +71,6 @@ def get_default_state(
         "rewritten_query": query.strip(),
         "dense_vec": [],
         "sparse_vec": {},
-        "tsquery_tokens": "",
 
         "candidates": [],
         "fused_chunks": [],

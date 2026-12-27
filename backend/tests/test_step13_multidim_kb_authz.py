@@ -181,7 +181,6 @@ async def _run_all_channels_search(
     """同时在真实 PostgreSQL 16 上执行稠密/稀疏/BM25 三路直查，验证每一路 SQL 前置权限过滤无漏网"""
     q_vec = (await embedding_service.embed_texts([query]))[0]
     q_sparse = tokenize.extract_sparse_vector(query)
-    q_ts = tokenize.cut_for_index(query)
     async with AsyncSessionLocal() as db:
         dense_hits = await dense_channel.search(
             session=db,
@@ -199,7 +198,7 @@ async def _run_all_channels_search(
         )
         bm25_hits = await bm25_channel.search(
             session=db,
-            tsquery_tokens=q_ts,
+            query=query,
             authz_filter_spec=ctx,
             kb_ids=kb_ids,
             top_k=20,
@@ -3729,30 +3728,24 @@ async def _stage1_ephemeral_env():
     try:
         yield env
     finally:
-        import shutil
         from rag_kb.db.models import DocumentReviewItem
-        from rag_search.bm25_index import close_bm25_indices, get_tenant_index_dir
 
-        try:
-            async with AsyncSessionLocal() as db:
-                doc_subq = select(Document.id).where(Document.tenant_id == t_id)
-                await db.execute(delete(DocumentReviewItem).where(DocumentReviewItem.document_id.in_(doc_subq)))
-                await db.execute(delete(DocumentChunk).where(DocumentChunk.document_id.in_(doc_subq)))
-                await db.execute(delete(AuditLog).where(AuditLog.tenant_id == t_id))
-                await db.execute(delete(KbGrant).where(KbGrant.tenant_id == t_id))
-                await db.execute(delete(Document).where(Document.tenant_id == t_id))
-                await db.execute(delete(KnowledgeBase).where(KnowledgeBase.id == kb_id))
-                await db.execute(delete(UserRoleAssignment).where(UserRoleAssignment.tenant_id == t_id))
-                await db.execute(delete(UserDepartment).where(UserDepartment.tenant_id == t_id))
-                await db.execute(delete(SysUser).where(SysUser.tenant_id == t_id))
-                await db.execute(delete(Role).where(Role.tenant_id == t_id))
-                await db.execute(delete(Position).where(Position.tenant_id == t_id))
-                await db.execute(delete(Department).where(Department.tenant_id == t_id))
-                await db.execute(delete(TenantPolicyEpoch).where(TenantPolicyEpoch.tenant_id == t_id))
-                await db.commit()
-        finally:
-            close_bm25_indices(t_id)
-            shutil.rmtree(get_tenant_index_dir(t_id), ignore_errors=True)
+        async with AsyncSessionLocal() as db:
+            doc_subq = select(Document.id).where(Document.tenant_id == t_id)
+            await db.execute(delete(DocumentReviewItem).where(DocumentReviewItem.document_id.in_(doc_subq)))
+            await db.execute(delete(DocumentChunk).where(DocumentChunk.document_id.in_(doc_subq)))
+            await db.execute(delete(AuditLog).where(AuditLog.tenant_id == t_id))
+            await db.execute(delete(KbGrant).where(KbGrant.tenant_id == t_id))
+            await db.execute(delete(Document).where(Document.tenant_id == t_id))
+            await db.execute(delete(KnowledgeBase).where(KnowledgeBase.id == kb_id))
+            await db.execute(delete(UserRoleAssignment).where(UserRoleAssignment.tenant_id == t_id))
+            await db.execute(delete(UserDepartment).where(UserDepartment.tenant_id == t_id))
+            await db.execute(delete(SysUser).where(SysUser.tenant_id == t_id))
+            await db.execute(delete(Role).where(Role.tenant_id == t_id))
+            await db.execute(delete(Position).where(Position.tenant_id == t_id))
+            await db.execute(delete(Department).where(Department.tenant_id == t_id))
+            await db.execute(delete(TenantPolicyEpoch).where(TenantPolicyEpoch.tenant_id == t_id))
+            await db.commit()
 
 
 def _make_unit_vec(v0: float = 1.0, v1: float = 0.0) -> List[float]:
@@ -5931,12 +5924,12 @@ async def test_21_stage1_cross_origin_redirect_block_and_llm_error_sanitization(
 
 
 @pytest.mark.asyncio
-async def test_22_stage2_tantivy_bm25_four_channel_fail_closed_and_dual_stream_moderation(tmp_path):
+async def test_22_stage2_pg_search_bm25_four_channel_fail_closed_and_dual_stream_moderation(tmp_path):
     """
     阶段 2 回归验收：
     22.1 四路召回通道 (dense / sparse / bm25 / hyde) 在空输入与非空输入且 authz_filter_spec=None 时立即 Fail-Closed 抛 ValueError，HyDE 零 LLM 调用；
-    22.2 Tantivy BM25 真实 Okapi 打分、提交后同步失败隔离与自愈、15 条 L4 饥饿回填零泄露、原地 SQL 改内容与知识库改名漂移对账、
-         连续 50 次热查 0 重建、HTTP 删除与末篇文档反向差集清空 (num_docs == 0)；
+    22.2 PostgreSQL + ParadeDB pg_search BM25 真实打分、15 条 L4 饥饿回填零泄露、原地 SQL 改内容与知识库改名触发器同步、
+         连续 50 次热查稳定、HTTP 删除与末篇文档删除后结果归零；
     22.3 ahocorasick-rs 重叠命中/零宽与混淆变体/白名单目录加载，以及 StreamModerator 双流 (reasoning + message) PII 脱敏与推理通道跨分块凭据硬熔断。
     """
     from unittest.mock import AsyncMock
@@ -5946,12 +5939,6 @@ async def test_22_stage2_tantivy_bm25_four_channel_fail_closed_and_dual_stream_m
     from rag_kb.core.security.stream_moderation import FUSE_BREAKER_MESSAGE, StreamModerator
     from rag_kb.services.pipeline.chunker import RawChunkData
     from rag_kb.services.pipeline.update_service import update_service
-    from rag_search.bm25_index import (
-        bm25_index_manager,
-        get_bm25_stats,
-        get_tenant_index_dir,
-        reset_bm25_stats,
-    )
     from rag_search.channels import hyde as hyde_channel
 
     # 22.1 四路召回 Fail-Closed（含空输入与 HyDE 零 LLM 调用验证）
@@ -5972,7 +5959,7 @@ async def test_22_stage2_tantivy_bm25_four_channel_fail_closed_and_dual_stream_m
                     await coro
     assert mock_hyde_llm.await_count == 0
 
-    # 22.2 Tantivy BM25 全生命周期与安全性验证
+    # 22.2 PostgreSQL pg_search BM25 全生命周期与安全性验证
     dummy_vec = _make_unit_vec(0.6, 0.8)
 
     async with _stage1_ephemeral_env() as env:
@@ -5981,7 +5968,6 @@ async def test_22_stage2_tantivy_bm25_four_channel_fail_closed_and_dual_stream_m
         headers = {"Authorization": f"Bearer {tok}"}
         app = _build_test_app()
         transport = httpx.ASGITransport(app=app)
-        handle_key = (t_id, str(get_tenant_index_dir(t_id)))
 
         async with AsyncSessionLocal() as db:
             l2_ctx = await get_current_user_with_db(authorization=f"Bearer {tok}", db=db)
@@ -6026,7 +6012,7 @@ async def test_22_stage2_tantivy_bm25_four_channel_fail_closed_and_dual_stream_m
                 )
                 assert saved.overall_status == "active" and saved.is_active is True
 
-        # (a) 首篇 L2 文档真实入库与 BM25 Okapi 正向得分校验（零 meta-doc 污染 num_docs）
+        # (a) 首篇 L2 文档真实入库与 pg_search BM25 正向得分校验
         doc1_id = uuid.uuid4()
         await _ingest_doc(
             doc1_id,
@@ -6035,29 +6021,24 @@ async def test_22_stage2_tantivy_bm25_four_channel_fail_closed_and_dual_stream_m
         )
         async with AsyncSessionLocal() as db:
             hits_1 = await bm25_channel.search(
-                db, tokenize.cut_for_index("分布式事务协调器 准备阶段 提交阶段"),
+                db, "分布式事务协调器 准备阶段 提交阶段",
                 authz_filter_spec=l2_ctx, top_k=5,
             )
         assert [h["document_id"] for h in hits_1] == [str(doc1_id)]
         assert hits_1[0]["score"] > 0
-        assert bm25_index_manager._handles[handle_key].index.searcher().num_docs == 1
 
-        # (b) 提交后同步失败隔离：ensure_synced 抛异常不影响 PG 提交，后续检索自动漂移对账自愈
+        # (b) 事务提交立即可见（无需提交后额外索引同步钩子）
         doc2_id = uuid.uuid4()
-        with patch(
-            "rag_search.bm25_index.bm25_index_manager.ensure_synced",
-            new=AsyncMock(side_effect=RuntimeError("simulated tantivy lock timeout")),
-        ):
-            await _ingest_doc(
-                doc2_id,
-                "跨区容灾切换演练手册.md",
-                "多活数据中心通过流量调度网关实现秒级RTO切换",
-            )
+        await _ingest_doc(
+            doc2_id,
+            "跨区容灾切换演练手册.md",
+            "多活数据中心通过流量调度网关实现秒级RTO切换",
+        )
         async with AsyncSessionLocal() as db:
             d2_pg = await db.get(Document, doc2_id)
             assert d2_pg is not None and d2_pg.overall_status == "active" and d2_pg.is_active is True
             hits_2 = await bm25_channel.search(
-                db, tokenize.cut_for_index("流量调度网关 秒级RTO切换"),
+                db, "流量调度网关 秒级RTO切换",
                 authz_filter_spec=l2_ctx, top_k=5,
             )
         assert str(doc2_id) in [h["document_id"] for h in hits_2]
@@ -6103,7 +6084,7 @@ async def test_22_stage2_tantivy_bm25_four_channel_fail_closed_and_dual_stream_m
 
         async with AsyncSessionLocal() as db:
             starv_hits = await bm25_channel.search(
-                db, tokenize.cut_for_index(starv_phrase),
+                db, starv_phrase,
                 authz_filter_spec=l2_ctx, top_k=3,
             )
         starv_returned_ids = {h["document_id"] for h in starv_hits}
@@ -6111,7 +6092,7 @@ async def test_22_stage2_tantivy_bm25_four_channel_fail_closed_and_dual_stream_m
         assert starv_returned_ids == {str(i) for i in l2_starv_ids}
         assert starv_returned_ids.isdisjoint({str(i) for i in l4_starv_ids})
 
-        # (d) 原地 SQL 改切片内容与知识库改名漂移对账
+        # (d) 原地 SQL 改切片内容与知识库改名触发器同步
         async with AsyncSessionLocal() as db:
             await db.execute(
                 text("UPDATE rag_document_chunks SET content = '异构算力集群RDMA无损网络拥塞控制' WHERE document_id = :did"),
@@ -6119,7 +6100,7 @@ async def test_22_stage2_tantivy_bm25_four_channel_fail_closed_and_dual_stream_m
             )
             await db.commit()
             rdma_hits = await bm25_channel.search(
-                db, tokenize.cut_for_index("RDMA无损网络拥塞控制"),
+                db, "RDMA无损网络拥塞控制",
                 authz_filter_spec=l2_ctx, top_k=5,
             )
             assert str(doc1_id) in [h["document_id"] for h in rdma_hits]
@@ -6130,32 +6111,28 @@ async def test_22_stage2_tantivy_bm25_four_channel_fail_closed_and_dual_stream_m
             )
             await db.commit()
             kb_hits = await bm25_channel.search(
-                db, tokenize.cut_for_index("星河超算架构专库"),
+                db, "星河超算架构专库",
                 authz_filter_spec=l2_ctx, top_k=5,
             )
             assert len(kb_hits) >= 1 and all(h["kb_name"] == "星河超算架构专库" for h in kb_hits)
 
-        # (e) 连续 50 次热查零重建
-        reset_bm25_stats(t_id)
+        # (e) 连续 50 次热查稳定命中
         async with AsyncSessionLocal() as db:
             for _ in range(50):
-                await bm25_channel.search(
-                    db, tokenize.cut_for_index("RDMA无损网络拥塞控制"),
+                hot_hits = await bm25_channel.search(
+                    db, "RDMA无损网络拥塞控制",
                     authz_filter_spec=l2_ctx, top_k=5,
                 )
-        bm25_stats = get_bm25_stats(t_id)
-        assert bm25_stats["search_calls"] == 50
-        assert bm25_stats["hot_rebuilds"] == 0
-        assert bm25_stats["init_builds"] == 0
+                assert str(doc1_id) in [h["document_id"] for h in hot_hits]
 
-        # (f) HTTP 删除单篇文档即时失效 + 末篇文档删除后反向差集清空 (num_docs == 0)
+        # (f) HTTP 删除单篇文档即时失效 + 末篇文档删除后结果归零
         async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
             r_del = await client.delete(f"/api/v1/documents/{doc1_id}", headers=headers)
             assert r_del.status_code == 200, r_del.text
 
         async with AsyncSessionLocal() as db:
             after_del_1 = await bm25_channel.search(
-                db, tokenize.cut_for_index("RDMA无损网络拥塞控制"),
+                db, "RDMA无损网络拥塞控制",
                 authz_filter_spec=l2_ctx, top_k=5,
             )
             assert str(doc1_id) not in [h["document_id"] for h in after_del_1]
@@ -6166,11 +6143,10 @@ async def test_22_stage2_tantivy_bm25_four_channel_fail_closed_and_dual_stream_m
             await db.execute(delete(Document).where(Document.tenant_id == t_id))
             await db.commit()
             after_del_all = await bm25_channel.search(
-                db, tokenize.cut_for_index("星河超算架构专库"),
+                db, "星河超算架构专库",
                 authz_filter_spec=l2_ctx, top_k=5,
             )
             assert after_del_all == []
-        assert bm25_index_manager._handles[handle_key].index.searcher().num_docs == 0
 
     # 22.3 ahocorasick-rs 重叠/混淆/白名单 与 双流 (reasoning + message) 脱敏及跨块凭据硬熔断
     ac_overlap = AhoCorasickAutomaton(["系统提示", "提示词", "系统提示词"])
@@ -6311,603 +6287,175 @@ async def test_22_stage2_tantivy_bm25_four_channel_fail_closed_and_dual_stream_m
 
 
 @pytest.mark.asyncio
-async def test_23_stage2_bm25_100k_cold_build_large_backfill_and_cancel_lock_safety():
+async def test_23_stage2_pg_search_bm25_tx_isolation_and_backfill():
     """
-    阶段 2 回归验收（大规模与并发取消安全）：
-    23.1 100,000 篇真实 PG 文档冷建（跨 32,767 参数限制）、33,000 候选回表与跨 35,000 并发升密饥饿回填；
-    23.2 等锁期间取消与写索引中途取消后，独立 OS 子进程再次获锁验证（0 fd 泄漏、写线程退出前不提前解锁）；
-    23.3 增量插入/更新/删除后与全新冷建的 Top-K 文档排名顺序 100% 一致性及分数对比。
+    阶段 2 回归验收（PostgreSQL + ParadeDB pg_search 事务隔离、并发读写安全与高密饥饿回填）：
+    23.1 未提交写事务插入后回滚绝不污染跨连接检索；
+    23.2 并发检索与写入在原生 PG MVCC 下零死锁、结果一致；
+    23.3 批量高词频 L4 文档压制下，L2 查询仍通过前置 SQL 授权过滤精确满额回填。
     """
-    import gc
-    import shutil
-    import subprocess
-    import sys
-    import threading
-    import time
-    from unittest.mock import AsyncMock
-
-    import rag_search.bm25_index as bm25_mod
     from rag_kb.api.deps import get_current_user_with_db
-    from rag_search.bm25_index import (
-        bm25_index_manager,
-        close_bm25_indices,
-        get_bm25_stats,
-        get_tenant_index_dir,
-        reset_bm25_stats,
-        sync_tenant_bm25_after_commit,
-    )
 
-    backend_src_dir = str(Path(__file__).resolve().parents[1] / "src")
-    child_env = dict(os.environ)
-    child_env["PYTHONPATH"] = backend_src_dir + (os.pathsep + child_env["PYTHONPATH"] if child_env.get("PYTHONPATH") else "")
-
-    # 23.1 100,000 篇真实 PG 文档冷启动构建 + > 35,000 命中大批回填
+    dummy_vec = _make_unit_vec(0.6, 0.8)
     async with _stage1_ephemeral_env() as env:
         t_id, dept_id, dept_path = env["tenant_id"], env["dept_id"], env["dept_path"]
         kb_id, uid, tok = env["kb_id"], env["user_id"], env["token"]
-        index_dir = get_tenant_index_dir(t_id)
 
         async with AsyncSessionLocal() as db:
             l2_ctx = await get_current_user_with_db(authorization=f"Bearer {tok}", db=db)
+            base_doc_id = uuid.uuid4()
+            db.add(Document(
+                id=base_doc_id, tenant_id=t_id, kb_id=kb_id, classification_level=2, created_by=str(uid),
+                title="base_pg_search.md", file_hash=f"h23b_{base_doc_id.hex}",
+                raw_oss_url=f"https://oss.invalid/{base_doc_id.hex}.md",
+                department_id=dept_id, department_path=dept_path, category="技术规范", tags=[],
+                overall_status="active", current_step_index=11, is_active=True,
+            ))
+            await db.flush()
+            db.add(DocumentChunk(
+                id=uuid.uuid4(), document_id=base_doc_id, chunk_index=0, chunk_label="正文1",
+                content="分布式存储 Raft 共识日志压缩 稳定基线", page_idx=0, department_path=dept_path,
+                dense_embedding=dummy_vec, sparse_vector={"词": 1.0},
+                tsv_content=func.to_tsvector("simple", tokenize.cut_for_index("分布式存储 Raft 共识日志压缩 稳定基线")),
+            ))
+            await db.commit()
+
+        # 23.1 未提交写事务回滚对其他连接不可见，回滚后当前连接也不可见
+        ghost_phrase = "未提交幽灵测试词组_ROLLBACK_ONLY_9981"
+        ghost_doc_id = uuid.uuid4()
+        async with AsyncSessionLocal() as tx_db:
+            tx_db.add(Document(
+                id=ghost_doc_id, tenant_id=t_id, kb_id=kb_id, classification_level=2, created_by=str(uid),
+                title="uncommitted_ghost.md", file_hash=f"h23_ghost_{ghost_doc_id.hex}",
+                raw_oss_url=f"https://oss.invalid/{ghost_doc_id.hex}.md",
+                department_id=dept_id, department_path=dept_path, category="技术规范", tags=[],
+                overall_status="active", current_step_index=11, is_active=True,
+            ))
+            await tx_db.flush()
+            tx_db.add(DocumentChunk(
+                id=uuid.uuid4(), document_id=ghost_doc_id, chunk_index=0, chunk_label="正文1",
+                content=ghost_phrase, page_idx=0, department_path=dept_path,
+                dense_embedding=dummy_vec, sparse_vector={"词": 1.0},
+                tsv_content=func.to_tsvector("simple", tokenize.cut_for_index(ghost_phrase)),
+            ))
+            await tx_db.flush()
+            async with AsyncSessionLocal() as other_db:
+                assert await bm25_channel.search(other_db, ghost_phrase, authz_filter_spec=l2_ctx, top_k=5) == []
+            await tx_db.rollback()
+            assert await bm25_channel.search(tx_db, ghost_phrase, authz_filter_spec=l2_ctx, top_k=5) == []
+
+        # 23.2 并发检索与写入（原生 MVCC 零锁冲突）
+        async def _reader():
+            async with AsyncSessionLocal() as rdb:
+                return await bm25_channel.search(rdb, "分布式存储 Raft 共识日志压缩", authz_filter_spec=l2_ctx, top_k=10)
+
+        async def _writer(idx: int):
+            did = uuid.uuid4()
+            async with AsyncSessionLocal() as wdb:
+                wdb.add(Document(
+                    id=did, tenant_id=t_id, kb_id=kb_id, classification_level=2, created_by=str(uid),
+                    title=f"concurrent_{idx}.md", file_hash=f"h23w_{did.hex}",
+                    raw_oss_url=f"https://oss.invalid/{did.hex}.md",
+                    department_id=dept_id, department_path=dept_path, category="技术规范", tags=[],
+                    overall_status="active", current_step_index=11, is_active=True,
+                ))
+                await wdb.flush()
+                wdb.add(DocumentChunk(
+                    id=uuid.uuid4(), document_id=did, chunk_index=0, chunk_label="正文1",
+                    content=f"分布式存储 Raft 共识日志压缩 并发文档{idx}", page_idx=0, department_path=dept_path,
+                    dense_embedding=dummy_vec, sparse_vector={"词": 1.0},
+                    tsv_content=func.to_tsvector("simple", tokenize.cut_for_index(f"分布式存储 Raft 并发文档{idx}")),
+                ))
+                await wdb.commit()
+            return str(did)
+
+        results = await asyncio.wait_for(
+            asyncio.gather(_reader(), _writer(1), _reader(), _writer(2), _reader()),
+            timeout=15.0,
+        )
+        assert all(isinstance(r, list) and len(r) >= 1 for r in (results[0], results[2], results[4]))
+
+        # 23.3 批量高词频 L4 压制下，L2 查询精确满额回填 5 条且 0 L4 泄露
+        starv_phrase = "量子密钥分发网关"
+        async with AsyncSessionLocal() as db:
             await db.execute(
                 text(
                     """
-                    WITH gen AS (
-                        SELECT
-                            i,
-                            md5(:tid || ':d:' || i::text)::uuid AS doc_id,
-                            md5(:tid || ':c:' || i::text)::uuid AS chunk_id,
-                            CASE
-                                WHEN i <= 35000 THEN '量子密钥分发网关 量子密钥分发网关 量子密钥分发网关'
-                                WHEN i <= 35005 THEN '量子密钥分发网关'
-                                ELSE '常规工程归档记录'
-                            END AS body
-                        FROM generate_series(1, 100000) AS i
-                    ),
-                    ins_docs AS (
-                        INSERT INTO rag_documents (
-                            id, tenant_id, kb_id, classification_level, created_by,
-                            title, file_hash, raw_oss_url, department_id, department_path,
-                            category, tags, overall_status, current_step_index, pipeline_steps,
-                            version, is_active, created_at, updated_at
-                        )
-                        SELECT
-                            doc_id, :tid, :kb_id, 2, :uid,
-                            'bulk_' || i::text || '.md',
-                            'h100k_' || :tid || '_' || i::text,
-                            'https://oss.invalid/bulk/' || i::text || '.md',
-                            :dept_id, :dept_path,
-                            '技术规范', '[]'::jsonb, 'active', 11, '[]'::jsonb,
-                            1, TRUE, NOW(), NOW()
-                        FROM gen
+                    INSERT INTO rag_documents (
+                        id, tenant_id, kb_id, classification_level, created_by,
+                        title, file_hash, raw_oss_url, department_id, department_path,
+                        category, tags, overall_status, current_step_index, pipeline_steps,
+                        version, is_active, created_at, updated_at
                     )
+                    SELECT
+                        md5(:tid || ':d:' || i::text)::uuid, :tid, :kb_id,
+                        CASE WHEN i <= 200 THEN 4 ELSE 2 END, :uid,
+                        'bulk_' || i::text || '.md',
+                        'h23bk_' || :tid || '_' || i::text,
+                        'https://oss.invalid/bulk/' || i::text || '.md',
+                        :dept_id, :dept_path,
+                        '技术规范', '[]'::jsonb, 'active', 11, '[]'::jsonb,
+                        1, TRUE, NOW(), NOW()
+                    FROM generate_series(1, 205) AS i
+                    """
+                ),
+                {"tid": t_id, "kb_id": kb_id, "uid": str(uid), "dept_id": dept_id, "dept_path": dept_path},
+            )
+            await db.execute(
+                text(
+                    """
                     INSERT INTO rag_document_chunks (
                         id, document_id, chunk_index, chunk_label, content,
                         is_code, is_table, dense_embedding, sparse_vector, tsv_content,
                         page_idx, bbox, breadcrumb, department_path, created_at
                     )
                     SELECT
-                        chunk_id, doc_id, 0, '正文1', body,
+                        md5(:tid || ':c:' || i::text)::uuid,
+                        md5(:tid || ':d:' || i::text)::uuid,
+                        0, '正文1',
+                        CASE WHEN i <= 200 THEN '量子密钥分发网关 量子密钥分发网关 量子密钥分发网关' ELSE '量子密钥分发网关' END,
                         FALSE, FALSE, array_fill(0::real, ARRAY[1024])::vector(1024), '{}'::jsonb,
-                        to_tsvector('simple', body),
+                        to_tsvector('simple', CASE WHEN i <= 200 THEN '量子密钥分发网关 量子密钥分发网关 量子密钥分发网关' ELSE '量子密钥分发网关' END),
                         0, '[]'::jsonb, '[]'::jsonb, :dept_path, NOW()
-                    FROM gen
+                    FROM generate_series(1, 205) AS i
                     """
                 ),
-                {"tid": t_id, "kb_id": kb_id, "uid": str(uid), "dept_id": dept_id, "dept_path": dept_path},
+                {"tid": t_id, "dept_path": dept_path},
             )
             await db.commit()
-
-        try:
-            close_bm25_indices(t_id)
-            shutil.rmtree(index_dir, ignore_errors=True)
-
-            async with AsyncSessionLocal() as db:
-                handle = await bm25_index_manager.ensure_synced(db, t_id, source="init")
-                assert handle.index.searcher().num_docs == 100000
-
-                q_tokens = tokenize.cut_for_index("量子密钥分发网关")
-                hits_33k = await bm25_channel.search(db, q_tokens, authz_filter_spec=l2_ctx, top_k=33000)
-                assert len(hits_33k) == 33000
-
-                expected_l2_5_ids = {
-                    str(r[0])
-                    for r in (
-                        await db.execute(
-                            text(
-                                "SELECT md5(:tid || ':d:' || i::text)::uuid "
-                                "FROM generate_series(35001, 35005) AS i"
-                            ),
-                            {"tid": t_id},
-                        )
-                    ).all()
-                }
-                elevated_flag = {"done": False}
-                orig_execute = db.execute
-
-                async def _execute_with_concurrent_elevation(*args, **kwargs):
-                    result = await orig_execute(*args, **kwargs)
-                    if not elevated_flag["done"]:
-                        elevated_flag["done"] = True
-                        async with AsyncSessionLocal() as elev_db:
-                            await elev_db.execute(
-                                text(
-                                    """
-                                    UPDATE rag_documents
-                                    SET classification_level = 4
-                                    WHERE tenant_id = :tid
-                                      AND id IN (
-                                          SELECT md5(:tid || ':d:' || i::text)::uuid
-                                          FROM generate_series(1, 35000) AS i
-                                      )
-                                    """
-                                ),
-                                {"tid": t_id},
-                            )
-                            await elev_db.commit()
-                    return result
-
-                # 保持 Tantivy 10 万篇旧索引且 allowed_doc_ids 含全部 10 万篇，在二次核验前并发将前 35,000 篇升为 L4
-                with (
-                    patch.object(bm25_index_manager, "ensure_synced", new=AsyncMock(return_value=handle)),
-                    patch.object(db, "execute", side_effect=_execute_with_concurrent_elevation),
-                ):
-                    backfill_hits = await bm25_channel.search(db, q_tokens, authz_filter_spec=l2_ctx, top_k=5)
-
-                assert elevated_flag["done"] is True
-                assert len(backfill_hits) == 5, f"跨 35,000 命中回填应精确返回 5 篇 L2，实际: {len(backfill_hits)}"
-                assert {h["document_id"] for h in backfill_hits} == expected_l2_5_ids
-                assert all(h["classification_level"] <= 2 for h in backfill_hits)
-        finally:
-            async with AsyncSessionLocal() as db:
-                doc_subq = select(Document.id).where(Document.tenant_id == t_id)
-                await db.execute(delete(DocumentChunk).where(DocumentChunk.document_id.in_(doc_subq)))
-                await db.execute(delete(Document).where(Document.tenant_id == t_id))
-                await db.commit()
-
-    # 23.2 等锁期间取消与写入中途取消后独立 OS 子进程再次获锁验证
-    dummy_vec = _make_unit_vec(0.6, 0.8)
-
-    async with _stage1_ephemeral_env() as env:
-        t_id, dept_id, dept_path = env["tenant_id"], env["dept_id"], env["dept_path"]
-        kb_id, uid, tok = env["kb_id"], env["user_id"], env["token"]
-        index_dir = get_tenant_index_dir(t_id)
-        index_dir_str = str(index_dir)
-
-        async def _seed_raw_doc(content: str, title: str) -> uuid.UUID:
-            did = uuid.uuid4()
-            async with AsyncSessionLocal() as db:
-                db.add(
-                    Document(
-                        id=did, tenant_id=t_id, kb_id=kb_id, classification_level=2, created_by=str(uid),
-                        title=title, file_hash=f"h23_{did.hex}", raw_oss_url=f"https://oss.invalid/{did.hex}.md",
-                        department_id=dept_id, department_path=dept_path, category="技术规范", tags=[],
-                        overall_status="active", current_step_index=11, is_active=True,
+            expected_l2_5_ids = {
+                str(r[0])
+                for r in (
+                    await db.execute(
+                        text("SELECT md5(:tid || ':d:' || i::text)::uuid FROM generate_series(201, 205) AS i"),
+                        {"tid": t_id},
                     )
-                )
-                await db.flush()
-                db.add(
-                    DocumentChunk(
-                        id=uuid.uuid4(), document_id=did, chunk_index=0, chunk_label="正文1",
-                        content=content, page_idx=0, department_path=dept_path,
-                        dense_embedding=dummy_vec, sparse_vector={"词": 1.0},
-                        tsv_content=func.to_tsvector("simple", tokenize.cut_for_index(content)),
-                    )
-                )
-                await db.commit()
-            return did
-
-        await _seed_raw_doc("基础初始文档内容", "base_doc.md")
-
-        lock_holder_script = (
-            "import sys\n"
-            "from pathlib import Path\n"
-            "from rag_search.bm25_index import _acquire_os_lock, _release_os_lock\n"
-            "fd = _acquire_os_lock(Path(sys.argv[1]))\n"
-            "print('LOCKED', flush=True)\n"
-            "sys.stdin.readline()\n"
-            "_release_os_lock(fd)\n"
-            "print('RELEASED', flush=True)\n"
-        )
-        lock_probe_script = (
-            "import sys, time\n"
-            "from pathlib import Path\n"
-            "from rag_search.bm25_index import _acquire_os_lock, _release_os_lock\n"
-            "t0 = time.monotonic()\n"
-            "fd = _acquire_os_lock(Path(sys.argv[1]))\n"
-            "elapsed = time.monotonic() - t0\n"
-            "_release_os_lock(fd)\n"
-            "print(f'ACQUIRED_OK:{elapsed:.3f}', flush=True)\n"
-        )
-        proc_a = subprocess.Popen(
-            [sys.executable, "-c", lock_holder_script, index_dir_str],
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            env=child_env,
-        )
-        try:
-            ready_line = await asyncio.wait_for(asyncio.to_thread(proc_a.stdout.readline), timeout=15.0)
-            assert ready_line.strip() == "LOCKED", f"子进程 A 未能持锁: {ready_line!r}"
-
-            async with AsyncSessionLocal() as db:
-                wait_task = asyncio.create_task(bm25_index_manager.ensure_synced(db, t_id, source="search"))
-                await asyncio.sleep(0.15)
-                wait_task.cancel()
-                with pytest.raises(asyncio.CancelledError):
-                    await wait_task
-
-            assert proc_a.stdin is not None
-            proc_a.stdin.write("release\n")
-            proc_a.stdin.flush()
-            out_a, err_a = await asyncio.to_thread(proc_a.communicate, None, 10.0)
-            assert proc_a.returncode == 0, f"子进程 A 释放失败: out={out_a!r}, err={err_a!r}"
-        finally:
-            if proc_a.poll() is None:
-                proc_a.kill()
-                await asyncio.to_thread(proc_a.wait, 5.0)
-
-        proc_b = await asyncio.to_thread(
-            subprocess.run,
-            [sys.executable, "-c", lock_probe_script, index_dir_str],
-            capture_output=True,
-            text=True,
-            env=child_env,
-            timeout=15.0,
-        )
-        assert proc_b.returncode == 0, f"子进程 B 获锁失败: out={proc_b.stdout!r}, err={proc_b.stderr!r}"
-        b_lines = [ln for ln in proc_b.stdout.splitlines() if ln.startswith("ACQUIRED_OK:")]
-        assert len(b_lines) == 1
-        assert float(b_lines[0].split(":", 1)[1]) < 3.0, f"子进程 B 获锁超时: {b_lines[0]}"
-
-        # 写入中途取消：确保写线程退出前绝不提前解锁
-        await _seed_raw_doc("写线程取消测试增量文档", "cancel_mid_write.md")
-        real_apply = bm25_mod._apply_diff_to_index
-        entered_evt = threading.Event()
-        exited_evt = threading.Event()
-
-        def _slow_apply(*args, **kwargs):
-            entered_evt.set()
-            try:
-                time.sleep(0.35)
-                return real_apply(*args, **kwargs)
-            finally:
-                exited_evt.set()
-
-        with patch("rag_search.bm25_index._apply_diff_to_index", side_effect=_slow_apply):
-            async with AsyncSessionLocal() as db:
-                write_task = asyncio.create_task(bm25_index_manager.ensure_synced(db, t_id, source="search"))
-                assert await asyncio.to_thread(entered_evt.wait, 5.0), "未进入 _apply_diff_to_index 写线程"
-                write_task.cancel()
-                with pytest.raises(asyncio.CancelledError):
-                    await write_task
-                assert exited_evt.is_set() is True, "写线程尚未退出前绝不可提前释放锁或完成取消收口"
-
-        child_c_script = (
-            "import sys, time\n"
-            "from pathlib import Path\n"
-            "from rag_search.bm25_index import _acquire_os_lock, _open_index, _release_os_lock\n"
-            "p = Path(sys.argv[1])\n"
-            "t0 = time.monotonic()\n"
-            "fd = _acquire_os_lock(p)\n"
-            "elapsed = time.monotonic() - t0\n"
-            "try:\n"
-            "    idx = _open_index(p, create=False)\n"
-            "    idx.reload()\n"
-            "    ndocs = idx.searcher().num_docs\n"
-            "finally:\n"
-            "    _release_os_lock(fd)\n"
-            "print(f'CHILD_C_OK:{ndocs}:{elapsed:.3f}', flush=True)\n"
-        )
-        proc_c = await asyncio.to_thread(
-            subprocess.run,
-            [sys.executable, "-c", child_c_script, index_dir_str],
-            capture_output=True,
-            text=True,
-            env=child_env,
-            timeout=15.0,
-        )
-        assert proc_c.returncode == 0, f"子进程 C 失败: out={proc_c.stdout!r}, err={proc_c.stderr!r}"
-        c_lines = [ln for ln in proc_c.stdout.splitlines() if ln.startswith("CHILD_C_OK:")]
-        assert len(c_lines) == 1
-        _, c_ndocs, c_elapsed = c_lines[0].split(":")
-        assert int(c_ndocs) == 2
-        assert float(c_elapsed) < 3.0
-
-        # 23.3 增量插入/更新/删除后与全新冷建的 Top-K 排名一致性与分数对比
-        async with AsyncSessionLocal() as db:
-            l2_ctx = await get_current_user_with_db(authorization=f"Bearer {tok}", db=db)
-            doc_subq = select(Document.id).where(Document.tenant_id == t_id)
-            await db.execute(delete(DocumentChunk).where(DocumentChunk.document_id.in_(doc_subq)))
-            await db.execute(delete(Document).where(Document.tenant_id == t_id))
-            await db.commit()
-            await bm25_index_manager.ensure_synced(db, t_id, source="search")
-
-        d1 = await _seed_raw_doc("分布式存储 Raft 共识日志压缩 分布式存储 共识日志压缩 常规说明", "rank_1.md")
-        d2 = await _seed_raw_doc("分布式存储 Raft 共识日志压缩 常规说明 常规说明", "rank_2.md")
-        d3 = await _seed_raw_doc("分布式存储 日志压缩 归档", "rank_3.md")
-        d4 = await _seed_raw_doc("Raft 共识 临时草稿", "rank_4.md")
-        async with AsyncSessionLocal() as db:
-            await bm25_index_manager.ensure_synced(db, t_id, source="search")
-
-        d5 = await _seed_raw_doc("分布式存储 Raft 共识日志压缩 分布式存储 Raft 共识日志压缩 分布式存储 Raft 共识日志压缩", "rank_5.md")
-        async with AsyncSessionLocal() as db:
-            await db.execute(
-                text("UPDATE rag_document_chunks SET content = '分布式存储 Raft 共识日志压缩 快照回放 常规归档说明文档补充文本' WHERE document_id = :did"),
-                {"did": d2},
-            )
-            await db.execute(delete(DocumentChunk).where(DocumentChunk.document_id == d4))
-            await db.execute(delete(Document).where(Document.id == d4))
-            await db.commit()
-            await bm25_index_manager.ensure_synced(db, t_id, source="search")
-
-        async with AsyncSessionLocal() as db:
-            await db.execute(
-                text("UPDATE rag_document_chunks SET content = '分布式存储 常规归档 常规归档 常规归档 常规归档' WHERE document_id = :did"),
-                {"did": d3},
-            )
-            await db.commit()
-            await bm25_index_manager.ensure_synced(db, t_id, source="search")
-
-            rank_q = tokenize.cut_for_index("分布式存储 Raft 共识日志压缩")
-            inc_hits = await bm25_channel.search(db, rank_q, authz_filter_spec=l2_ctx, top_k=10)
-
-        inc_order = [h["document_id"] for h in inc_hits]
-        inc_scores = {h["document_id"]: float(h["score"]) for h in inc_hits}
-        assert len(inc_order) == 4 and set(inc_order) == {str(d1), str(d2), str(d3), str(d5)}
-
-        close_bm25_indices(t_id)
-        gc.collect()
-        shutil.rmtree(index_dir)
-        assert not index_dir.exists(), f"索引目录未彻底删除: {index_dir}"
-        reset_bm25_stats(t_id)
-        async with AsyncSessionLocal() as db:
-            await bm25_index_manager.ensure_synced(db, t_id, source="init")
-            assert get_bm25_stats(t_id)["init_builds"] == 1
-            fresh_hits = await bm25_channel.search(db, rank_q, authz_filter_spec=l2_ctx, top_k=10)
-
-        fresh_order = [h["document_id"] for h in fresh_hits]
-        fresh_scores = {h["document_id"]: float(h["score"]) for h in fresh_hits}
-        assert inc_order == fresh_order, f"增量与冷建排名不一致: inc={inc_order}, fresh={fresh_order}"
-        score_diffs = {did: round(inc_scores[did] - fresh_scores[did], 6) for did in inc_order}
-        print(f"[23.3 BM25 score comparison] inc={inc_scores} fresh={fresh_scores} diffs={score_diffs}")
-        assert all(inc_scores[did] > 0.0 and fresh_scores[did] > 0.0 for did in inc_order)
-
-        # 23.4 单连接池 (pool_size=1, max_overflow=0, pool_timeout=5) 混合事务 4 路并发冷查防死锁验证
-        from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
-        from rag_kb.db.session import engine as shared_engine
-
-        close_bm25_indices(t_id)
-        gc.collect()
-        shutil.rmtree(index_dir)
-        assert not index_dir.exists(), f"23.4 索引目录未彻底删除: {index_dir}"
-        reset_bm25_stats(t_id)
-
-        small_engine = create_async_engine(
-            shared_engine.url, pool_size=1, max_overflow=0, pool_timeout=5
-        )
-        SmallSession = async_sessionmaker(small_engine, class_=AsyncSession, expire_on_commit=False)
-        try:
-            async def _cold_search_no_tx():
-                async with SmallSession() as s:
-                    return await bm25_channel.search(s, rank_q, authz_filter_spec=l2_ctx, top_k=5)
-
-            async def _cold_search_in_tx():
-                async with SmallSession() as s:
-                    await s.execute(text("SELECT 1"))
-                    assert s.in_transaction() is True
-                    return await bm25_channel.search(s, rank_q, authz_filter_spec=l2_ctx, top_k=5)
-
-            concurrent_results = await asyncio.wait_for(
-                asyncio.gather(
-                    _cold_search_no_tx(),
-                    _cold_search_no_tx(),
-                    _cold_search_in_tx(),
-                    _cold_search_in_tx(),
-                ),
-                timeout=15.0,
-            )
-            assert len(concurrent_results) == 4
-            ref_ids = [h["document_id"] for h in concurrent_results[0]]
-            assert len(ref_ids) == 4
-            for res in concurrent_results[1:]:
-                assert [h["document_id"] for h in res] == ref_ids
-            assert get_bm25_stats(t_id)["init_builds"] == 1
-        finally:
-            await small_engine.dispose()
-
-        # 23.5 未提交写事务调用同步钩子/搜索后 rollback() 绝不污染共享索引
-        ghost_phrase = "未提交幽灵测试词组_ROLLBACK_ONLY_9981"
-        ghost_q = tokenize.cut_for_index(ghost_phrase)
-        ghost_doc_id = uuid.uuid4()
-        async with AsyncSessionLocal() as tx_db:
-            tx_db.add(
-                Document(
-                    id=ghost_doc_id, tenant_id=t_id, kb_id=kb_id, classification_level=2, created_by=str(uid),
-                    title="uncommitted_ghost.md", file_hash=f"h23_ghost_{ghost_doc_id.hex}",
-                    raw_oss_url=f"https://oss.invalid/{ghost_doc_id.hex}.md",
-                    department_id=dept_id, department_path=dept_path, category="技术规范", tags=[],
-                    overall_status="active", current_step_index=11, is_active=True,
-                )
-            )
-            await tx_db.flush()
-            tx_db.add(
-                DocumentChunk(
-                    id=uuid.uuid4(), document_id=ghost_doc_id, chunk_index=0, chunk_label="正文1",
-                    content=ghost_phrase, page_idx=0, department_path=dept_path,
-                    dense_embedding=dummy_vec, sparse_vector={"词": 1.0},
-                    tsv_content=func.to_tsvector("simple", ghost_q),
-                )
-            )
-            await tx_db.flush()
-            assert tx_db.in_transaction() is True
-            assert await sync_tenant_bm25_after_commit(tx_db, t_id) is False
-            assert await bm25_channel.search(tx_db, ghost_q, authz_filter_spec=l2_ctx, top_k=5) == []
-            await tx_db.rollback()
-
-        disk_idx = bm25_mod._open_index(index_dir, create=False)
-        try:
-            disk_idx.reload()
-            assert disk_idx.searcher().num_docs == 4, (
-                f"回滚后 Tantivy 磁盘索引 num_docs 应仍为 4，实际为 {disk_idx.searcher().num_docs}"
-            )
-        finally:
-            del disk_idx
-            gc.collect()
-
-        async with AsyncSessionLocal() as verify_db:
-            assert await bm25_channel.search(verify_db, ghost_q, authz_filter_spec=l2_ctx, top_k=5) == []
-            existing_hits = await bm25_channel.search(verify_db, rank_q, authz_filter_spec=l2_ctx, top_k=10)
-            assert {h["document_id"] for h in existing_hits} == {str(d1), str(d2), str(d3), str(d5)}
-
-        # 未显式 flush()（autoflush=True）回滚零污染
-        af_doc_id = uuid.uuid4()
-        async with AsyncSession(bind=shared_engine, autoflush=True, expire_on_commit=False) as af_db:
-            af_db.add(
-                Document(
-                    id=af_doc_id, tenant_id=t_id, kb_id=kb_id, classification_level=2, created_by=str(uid),
-                    title="unflushed_autoflush_ghost.md", file_hash=f"h23_af_{af_doc_id.hex}",
-                    raw_oss_url=f"https://oss.invalid/{af_doc_id.hex}.md",
-                    department_id=dept_id, department_path=dept_path, category="技术规范", tags=[],
-                    overall_status="active", current_step_index=11, is_active=True,
-                )
-            )
-            assert bool(af_db.new) is True
-            with patch.object(bm25_index_manager, "_tenant_sync_lock", side_effect=AssertionError("不应触发写锁")):
-                assert await sync_tenant_bm25_after_commit(af_db, t_id) is False
-                assert await bm25_channel.search(af_db, ghost_q, authz_filter_spec=l2_ctx, top_k=5) == []
-            await af_db.rollback()
-        af_disk_idx = bm25_mod._open_index(index_dir, create=False)
-        try:
-            af_disk_idx.reload()
-            assert af_disk_idx.searcher().num_docs == 4
-        finally:
-            del af_disk_idx
-            gc.collect()
+                ).all()
+            }
+            backfill_hits = await bm25_channel.search(db, starv_phrase, authz_filter_spec=l2_ctx, top_k=5)
+            assert len(backfill_hits) == 5
+            assert {h["document_id"] for h in backfill_hits} == expected_l2_5_ids
+            assert all(h["classification_level"] <= 2 for h in backfill_hits)
 
 
 @pytest.mark.asyncio
-async def test_24_stage3_bm25_converged_flag_async_vlm_and_full_lifespan(tmp_path):
+async def test_24_stage3_async_vlm_and_full_lifespan(tmp_path):
     """
     阶段 3 最终验收补齐：
-    24.1 BM25 missing_ids / drifted 未收敛时 converged=False 且 sync_tenant_bm25_after_commit 返回 False，恢复后收敛为 True；
     24.2 独立异步 VLM 5 入口并发验证（零 requests 依赖、本地 Base64、SSRF 放行/拦截、表格空值防御、标题 # 剥离）；
     24.3 完整 rag_kb.api.main.lifespan(app) 启停、/health 探针与退出后零资源泄漏/零 ResourceWarning。
     """
     import gc
     import inspect
-    import shutil
     import warnings
     from unittest.mock import AsyncMock
 
     import rag_kb.core.network.http_pool as http_pool
     import rag_kb.services.parser.vlm_service as vlm_mod
-    import rag_search.bm25_index as bm25_mod
     from rag_kb.api.main import create_app, lifespan
     from rag_kb.core.network.egress import SSRFSecurityError
     from rag_kb.graph.build import get_ingest_graph
     from rag_kb.services.pipeline.ingest_queue import ingest_queue_service
-    from rag_search.bm25_index import (
-        bm25_index_manager,
-        close_bm25_indices,
-        get_tenant_index_dir,
-        sync_tenant_bm25_after_commit,
-    )
-
-    # 24.1 BM25 missing_ids / drifted 未收敛标志回归
-    t_id = f"s3_conv_{uuid.uuid4().hex[:8]}"
-    dept_id = uuid.uuid4()
-    kb_id = uuid.uuid4()
-    doc_id = uuid.uuid4()
-    dept_path = f"/{t_id}/技术部"
-    index_dir = get_tenant_index_dir(t_id)
-    dummy_vec = _make_unit_vec(0.6, 0.8)
-
-    async with AsyncSessionLocal() as db:
-        db.add(Department(id=dept_id, tenant_id=t_id, name="技术部", path=dept_path, sort_order=1, status="ACTIVE"))
-        await db.flush()
-        db.add(
-            KnowledgeBase(
-                id=kb_id, tenant_id=t_id, name=f"阶段3收敛库_{t_id}",
-                owner_department_id=dept_id, owner_dept_path=dept_path,
-                visibility="DEPARTMENT", min_classification_level=1,
-                default_doc_level=2, max_doc_level=4, status="ACTIVE",
-            )
-        )
-        await db.flush()
-        db.add(
-            Document(
-                id=doc_id, tenant_id=t_id, kb_id=kb_id, classification_level=2, created_by=str(uuid.uuid4()),
-                title="s3_conv_doc.md", file_hash=f"h24_{doc_id.hex}",
-                raw_oss_url=f"https://oss.invalid/{doc_id.hex}.md",
-                department_id=dept_id, department_path=dept_path, category="技术规范", tags=[],
-                overall_status="active", current_step_index=11, is_active=True,
-            )
-        )
-        await db.flush()
-        content = "阶段三收敛标志验证文档"
-        db.add(
-            DocumentChunk(
-                id=uuid.uuid4(), document_id=doc_id, chunk_index=0, chunk_label="正文1",
-                content=content, page_idx=0, department_path=dept_path,
-                dense_embedding=dummy_vec, sparse_vector={"词": 1.0},
-                tsv_content=func.to_tsvector("simple", tokenize.cut_for_index(content)),
-            )
-        )
-        await db.commit()
-
-    try:
-        close_bm25_indices(t_id)
-        gc.collect()
-        shutil.rmtree(index_dir, ignore_errors=True)
-
-        # Case A: missing_ids 非空
-        with patch.object(bm25_mod, "_fetch_chunks_for_docs", new=AsyncMock(return_value={})):
-            async with AsyncSessionLocal() as db:
-                assert await sync_tenant_bm25_after_commit(db, t_id) is False
-                handle_a = await bm25_index_manager.ensure_synced(db, t_id, source="hook")
-                assert handle_a.converged is False
-
-        # Case B: drifted 非空（必须在 RC 只读事务内触发 3 次重读漂移分支）
-        close_bm25_indices(t_id)
-        gc.collect()
-        shutil.rmtree(index_dir, ignore_errors=True)
-        sig_seq = 0
-
-        async def _drifting_sigs(_session, _tenant_id):
-            nonlocal sig_seq
-            sig_seq += 1
-            return {str(doc_id): f"drift_sig_{sig_seq}"}
-
-        with patch.object(bm25_mod, "_fetch_pg_doc_sigs", side_effect=_drifting_sigs):
-            async with AsyncSessionLocal() as db:
-                await db.execute(text("SELECT 1"))
-                assert db.in_transaction() is True
-                assert await sync_tenant_bm25_after_commit(db, t_id) is False
-                handle_b = bm25_index_manager._handles.get((t_id, str(index_dir)))
-                assert handle_b is not None and handle_b.converged is False
-                assert sig_seq >= 4
-                await db.rollback()
-
-        # Case C: 恢复正常后全量收敛
-        async with AsyncSessionLocal() as db:
-            assert await sync_tenant_bm25_after_commit(db, t_id) is True
-            handle_c = bm25_index_manager._handles.get((t_id, str(index_dir)))
-            assert handle_c is not None and handle_c.converged is True
-            assert str(doc_id) in (handle_c.synced_sigs or {})
-            assert handle_c.index.searcher().num_docs == 1
-    finally:
-        close_bm25_indices(t_id)
-        gc.collect()
-        shutil.rmtree(index_dir, ignore_errors=True)
-        async with AsyncSessionLocal() as db:
-            doc_subq = select(Document.id).where(Document.tenant_id == t_id)
-            await db.execute(delete(DocumentChunk).where(DocumentChunk.document_id.in_(doc_subq)))
-            await db.execute(delete(Document).where(Document.tenant_id == t_id))
-            await db.execute(delete(KnowledgeBase).where(KnowledgeBase.tenant_id == t_id))
-            await db.execute(delete(Department).where(Department.tenant_id == t_id))
-            await db.commit()
 
     # 24.2 独立异步 VLM 5 入口专项验证
     assert "requests" not in inspect.getsource(vlm_mod)

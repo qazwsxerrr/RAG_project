@@ -12,7 +12,7 @@
 
 | 启动顺序 | 服务组件 | 端口 | 核心职责 | 运行环境 |
 | :---: | :--- | :---: | :--- | :--- |
-| **0** | **PostgreSQL 16 + pgvector** | 5432 | 向量知识库存储与 RBAC 业务表（远程实例） | 独立实例 |
+| **0** | **PostgreSQL 16 + pgvector + pg_search** | 5432 | 向量知识库存储、BM25 全文索引与 RBAC 业务表（推荐 ParadeDB 镜像） | 独立实例 |
 | **0+** | **Redis 7+** | 6379 | Lua 原子滑动窗口限流、并发流护栏与 Streams 削峰队列 | WSL2 / 独立实例 |
 | **1** | **Keycloak (Dev IdP)** | 8180 | 企业统一单点登录与 OIDC 授权 | WSL2 / Java 21 |
 | **2** | **java-admin-service** | 8080 | 签发业务 JWT、提供 JWKS 动态验签与模型密钥短期租约 | WSL2 / Maven |
@@ -32,7 +32,7 @@
 | **Node.js** | >= 18.0.0（推荐 20 LTS） | 前端构建与开发运行环境（支持 npm / pnpm） |
 | **JDK** | **OpenJDK 21** | 运行 Keycloak 与 java-admin-service（`pom.xml` 指定 Java 21） |
 | **Maven** | 3.8+ | 编译与启动 java-admin-service |
-| **数据库** | PostgreSQL 16 | 需安装 `pgvector` 扩展；数据表与角色由程序启动时自动幂等迁移建表 |
+| **数据库** | PostgreSQL 16 | 需安装并预加载 `pgvector`、`pgcrypto` 与 ParadeDB `pg_search`（详见 [PG_SEARCH_MIGRATION_AND_DEPLOYMENT.md](docs/PG_SEARCH_MIGRATION_AND_DEPLOYMENT.md)）；数据表与索引由启动流程自动幂等迁移 |
 | **缓存/队列** | **Redis 7+** | 高并发限流、单用户并发流护栏与异步削峰 Streams 队列（启动强校验） |
 
 ---
@@ -44,7 +44,7 @@
 ### 运行前准备
 
 - 配置根目录 `.env`、Java `.env.vault` 和 `keys/` 密钥文件，核对两端的数据库连接及内部服务凭据。
-- 确认真实 PostgreSQL 16 + pgvector 可连接，配置 OSS、MinerU、模型、Embedding 与 Rerank 服务。
+- 确认真实 PostgreSQL 16 + `pgvector` + `pg_search` 可连接（参考 [PG_SEARCH_MIGRATION_AND_DEPLOYMENT.md](docs/PG_SEARCH_MIGRATION_AND_DEPLOYMENT.md)），配置 OSS、MinerU、模型、Embedding 与 Rerank 服务。
 - 以下 Keycloak 命令要求已安装 `~/keycloak-26.0.0`。
 - **本地 Nginx 配置尚待适配**。仓库 `nginx/` 当前使用 Docker 上游名称。启用本地入口前，需将 Java、Python、Keycloak 上游分别配置为 `127.0.0.1:8080`、`127.0.0.1:8001`、`127.0.0.1:8180`，静态目录配置为 `/mnt/d/ai_code/RAG_project/frontend/dist`，并核对 Keycloak 回调白名单、Java 登录及退出跳转地址与本地入口一致。
 

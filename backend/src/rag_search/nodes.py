@@ -9,7 +9,6 @@ from langgraph.types import StreamWriter
 from rag_kb.core.config import settings
 from rag_kb.core.llm import llm_gateway
 from rag_kb.db.session import AsyncSessionLocal
-from rag_kb.utils import tokenize
 from rag_search import edges, fusion, mmr, rerank as reranker_module
 from rag_search.channels import bm25, dense, hyde, sparse
 from rag_search.state import RetrievalState
@@ -130,19 +129,17 @@ async def prepare_node(state: RetrievalState, writer: StreamWriter, config: Runn
 
     dense_list, sparse_list = await execute_core_embeddings_extraction(texts=[rewritten_query], include_sparse=True, batch_size=1)
     dense_vec, sparse_vec = dense_list[0], (sparse_list[0] if sparse_list else {})
-    tsquery_tokens = tokenize.cut_for_index(rewritten_query)
     cost_ms = int((time.perf_counter() - t0) * 1000)
     summary_desc = (
         f"完成多轮指代消除 (改写为: '{rewritten_query[:25]}...')，提取特征"
         if rewritten_query != query
-        else "查询语义完整自包含，提取 1024 维特征向量与倒排分词"
+        else "查询语义完整自包含，提取 1024 维稠密与稀疏特征向量"
     )
     _emit_thinking(writer, "查询预处理", "已执行", duration_ms=cost_ms, count_change="1 句", summary=summary_desc)
     return {
         "rewritten_query": rewritten_query,
         "dense_vec": dense_vec,
         "sparse_vec": sparse_vec,
-        "tsquery_tokens": tsquery_tokens,
         "trace": [{"node": edges.NODE_PREPARE, "duration_ms": cost_ms, "status": "success", "rewritten_query": rewritten_query}],
     }
 
@@ -165,9 +162,9 @@ async def sparse_node(state: RetrievalState, writer: StreamWriter, config: Runna
 
 async def bm25_node(state: RetrievalState, writer: StreamWriter, config: RunnableConfig) -> Dict[str, Any]:
     return await _execute_recall_node(
-        state, writer, config, edges.NODE_BM25, "关键词召回", "检索 Tantivy Okapi BM25 倒排索引...",
-        lambda n: f"Tantivy Okapi BM25 倒排索引召回 Top-{n}",
-        lambda db: bm25.search(session=db, tsquery_tokens=state["tsquery_tokens"], **_filter_kwargs(state, settings.RETRIEVAL_RECALL_TOP_N)),
+        state, writer, config, edges.NODE_BM25, "关键词召回", "检索 PostgreSQL pg_search BM25 倒排索引...",
+        lambda n: f"PostgreSQL pg_search BM25 倒排索引召回 Top-{n}",
+        lambda db: bm25.search(session=db, query=state["rewritten_query"], **_filter_kwargs(state, settings.RETRIEVAL_RECALL_TOP_N)),
     )
 
 

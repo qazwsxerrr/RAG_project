@@ -355,13 +355,12 @@ async def delete_document(
     db: AsyncSession = Depends(get_db),
     user: EffectiveAuthzContext = Depends(get_current_user_with_db),
 ):
-    """物理删除文档及其全部切片（严格校验 DELETE 动作范围 + KB ACL + 密级 + 提交后 BM25 同步）"""
+    """物理删除文档及其全部切片（严格校验 DELETE 动作范围 + KB ACL + 密级）"""
     doc_uuid = _parse_uuid(doc_id)
     doc = await db.get(Document, doc_uuid)
     if not doc:
         raise HTTPException(status_code=404, detail="未找到该文档或已被删除")
     kb, eff_level = await assert_doc_access(db, user, doc, Permissions.DOC_DELETE.value)
-    doc_tenant_id = doc.tenant_id
 
     await db.execute(delete(DocumentChunk).where(DocumentChunk.document_id == doc_uuid))
     await db.execute(delete(Document).where(Document.id == doc_uuid))
@@ -378,11 +377,6 @@ async def delete_document(
     await delete_doc_checkpoint(norm_doc_id)
     await pipeline_manager.remove_pipeline_async(norm_doc_id)
     cleanup_doc_temp_files(norm_doc_id, mem_temp_path)
-    try:
-        from rag_search.bm25_index import sync_tenant_bm25_after_commit
-        await sync_tenant_bm25_after_commit(db, doc_tenant_id)
-    except Exception as bm25_err:
-        logger.warning("【BM25 删文后同步告警】租户 %s 同步失败: %s", doc_tenant_id, bm25_err)
 
     return {"status": "success", "message": f"文档 {doc_id} 及其切片已彻底删除"}
 

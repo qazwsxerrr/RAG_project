@@ -4,6 +4,7 @@
 """
 
 import uuid
+from pathlib import Path
 from typing import AsyncGenerator, List, Optional, Tuple
 from sqlalchemy import func, select, text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
@@ -234,11 +235,135 @@ async def seed_tenant_defaults(session: AsyncSession, tenant_id: str) -> None:
                 ))
 
 
+def _split_sql_statements(sql_text: str) -> List[str]:
+    """按顶层分号安全拆分 SQL 脚本（跳过注释、处理 E'...'/'...' 字符串与 $tag$...$tag$ 函数体）。"""
+    statements: List[str] = []
+    buf: List[str] = []
+    i, n = 0, len(sql_text)
+    in_single = False
+    in_escape_single = False
+    in_line_comment = False
+    in_block_comment = False
+    dollar_tag: Optional[str] = None
+
+    while i < n:
+        ch = sql_text[i]
+        nxt = sql_text[i + 1] if i + 1 < n else ""
+
+        if in_line_comment:
+            if ch == "\n":
+                in_line_comment = False
+                if buf:
+                    buf.append(" ")
+            i += 1
+            continue
+
+        if in_block_comment:
+            if ch == "*" and nxt == "/":
+                in_block_comment = False
+                if buf:
+                    buf.append(" ")
+                i += 2
+                continue
+            i += 1
+            continue
+
+        if dollar_tag is not None:
+            if sql_text.startswith(dollar_tag, i):
+                buf.append(dollar_tag)
+                i += len(dollar_tag)
+                dollar_tag = None
+                continue
+            buf.append(ch)
+            i += 1
+            continue
+
+        if in_escape_single:
+            if ch == "\\" and i + 1 < n:
+                buf.append(sql_text[i : i + 2])
+                i += 2
+                continue
+            buf.append(ch)
+            if ch == "'" and nxt == "'":
+                buf.append(nxt)
+                i += 2
+                continue
+            if ch == "'":
+                in_escape_single = False
+            i += 1
+            continue
+
+        if in_single:
+            buf.append(ch)
+            if ch == "'" and nxt == "'":
+                buf.append(nxt)
+                i += 2
+                continue
+            if ch == "'":
+                in_single = False
+            i += 1
+            continue
+
+        if ch == "-" and nxt == "-":
+            in_line_comment = True
+            i += 2
+            continue
+        if ch == "/" and nxt == "*":
+            in_block_comment = True
+            i += 2
+            continue
+        if ch == "'":
+            prev = sql_text[i - 1] if i > 0 else ""
+            prev2 = sql_text[i - 2] if i > 1 else ""
+            buf.append(ch)
+            if prev in ("E", "e") and not (prev2.isalnum() or prev2 == "_"):
+                in_escape_single = True
+            else:
+                in_single = True
+            i += 1
+            continue
+        if ch == "$":
+            end_dollar = sql_text.find("$", i + 1)
+            if end_dollar != -1:
+                tag = sql_text[i : end_dollar + 1]
+                inner = tag[1:-1]
+                if inner == "" or (inner[0].isalpha() or inner[0] == "_") and all(c.isalnum() or c == "_" for c in inner):
+                    buf.append(tag)
+                    dollar_tag = tag
+                    i = end_dollar + 1
+                    continue
+        if ch == ";":
+            stmt = "".join(buf).strip()
+            if stmt:
+                statements.append(stmt)
+            buf = []
+            i += 1
+            continue
+
+        buf.append(ch)
+        i += 1
+
+    tail = "".join(buf).strip()
+    if tail:
+        statements.append(tail)
+    return statements
+
+
+_BM25_MIGRATION_PATH = Path(__file__).resolve().parents[3] / "migrations" / "001_pg_search_bm25.sql"
+
+
 async def init_db():
-    """初始化数据库扩展、数据表结构、HNSW/GIN 混合索引及默认租户权限基座"""
+    """初始化数据库扩展、数据表结构、HNSW/GIN/ParadeDB BM25 混合索引及默认租户权限基座"""
+    if not _BM25_MIGRATION_PATH.is_file():
+        raise FileNotFoundError(f"缺少 pg_search BM25 迁移脚本: {_BM25_MIGRATION_PATH}")
+    bm25_sql = _BM25_MIGRATION_PATH.read_text(encoding="utf-8")
+    bm25_statements = _split_sql_statements(bm25_sql)
+
     async with engine.begin() as conn:
+        await conn.execute(text("SELECT pg_advisory_xact_lock(728190341);"))
         await conn.execute(text("CREATE EXTENSION IF NOT EXISTS vector;"))
         await conn.execute(text("CREATE EXTENSION IF NOT EXISTS pgcrypto;"))
+        await conn.execute(text("CREATE EXTENSION IF NOT EXISTS pg_search;"))
         await conn.run_sync(Base.metadata.create_all)
         await conn.execute(text(
             "CREATE INDEX IF NOT EXISTS idx_docs_title_embedding "
@@ -268,6 +393,8 @@ async def init_db():
                 effect
             );
         """))
+        for stmt in bm25_statements:
+            await conn.exec_driver_sql(stmt)
 
     async with AsyncSessionLocal() as session:
         await seed_tenant_defaults(session, settings.DEFAULT_TENANT_ID)

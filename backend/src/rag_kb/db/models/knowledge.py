@@ -146,6 +146,7 @@ class DocumentChunk(Base):
     dense_embedding: Mapped[List[float]] = mapped_column(Vector(1024), nullable=False)
     sparse_vector: Mapped[Dict[str, float]] = mapped_column(JSONB, nullable=False)
     tsv_content: Mapped[Any] = mapped_column(TSVECTOR, nullable=False)
+    bm25_text: Mapped[str] = mapped_column(Text, nullable=False, default="", server_default="", deferred=True)
     page_idx: Mapped[int] = mapped_column(Integer, nullable=False)
     bbox: Mapped[List[int]] = mapped_column(JSONB, default=list)
     breadcrumb: Mapped[List[str]] = mapped_column(JSONB, default=list)

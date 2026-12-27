@@ -1285,18 +1285,17 @@ async def test_06_sse_pipeline_completed_not_dropped_and_idle_converges():
                 chunk_index=0, chunk_label="sec_0", content="任务一回归测试内容",
                 is_code=False, is_table=False, table_html=None, page_idx=0, bbox=[], breadcrumb=["t"], asset_url=None,
             )
-            with patch("rag_search.bm25_index.sync_document_bm25_after_commit", new=AsyncMock()):
-                async with AsyncSessionLocal() as db:
-                    await update_service.ingest_document_with_chunks(
-                        session=db, doc_id=doc_order_id, file_name="order_v2.md", file_hash=f"ht2_{doc_order_id.hex}",
-                        raw_oss_url="https://oss.invalid/t2.md", enhanced_md_oss_url=None,
-                        department_id=dept_id, department_path=dept_path, category="技术规范", tags=[],
-                        title_embedding=vec1024, chunks=[raw_chunk], dense_embeddings=[vec1024],
-                        sparse_vectors=[{"t": 1.0}], tsv_strings=["task1 regression"],
-                        tenant_id=t_id, kb_id=kb_id, classification_level=2, created_by=str(uid),
-                        uploader_clearance=2, target_version=2, old_doc_id=doc_v1_old_id, expected_old_version=1,
-                        pipeline_steps=real_steps,
-                    )
+            async with AsyncSessionLocal() as db:
+                await update_service.ingest_document_with_chunks(
+                    session=db, doc_id=doc_order_id, file_name="order_v2.md", file_hash=f"ht2_{doc_order_id.hex}",
+                    raw_oss_url="https://oss.invalid/t2.md", enhanced_md_oss_url=None,
+                    department_id=dept_id, department_path=dept_path, category="技术规范", tags=[],
+                    title_embedding=vec1024, chunks=[raw_chunk], dense_embeddings=[vec1024],
+                    sparse_vectors=[{"t": 1.0}], tsv_strings=["task1 regression"],
+                    tenant_id=t_id, kb_id=kb_id, classification_level=2, created_by=str(uid),
+                    uploader_clearance=2, target_version=2, old_doc_id=doc_v1_old_id, expected_old_version=1,
+                    pipeline_steps=real_steps,
+                )
 
             async with AsyncSessionLocal() as db:
                 d_old = await db.get(Document, doc_v1_old_id)
