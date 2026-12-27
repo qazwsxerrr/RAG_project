@@ -2,6 +2,7 @@ import { createParser, type EventSourceMessage, type ParseError } from 'eventsou
 import type { ThinkingProcess, CitationSource } from '../types';
 import { useAuthStore, isTokenExpired } from '../stores/auth';
 import { getErrorMessage } from '../utils/errors';
+import { createHttpStatusError, readResponseErrorMessage } from './client';
 
 export interface ChatQueryPayload {
   query: string;
@@ -35,25 +36,6 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 
 function isAbortError(err: unknown): boolean {
   return isRecord(err) && err.name === 'AbortError';
-}
-
-function extractDetail(payload: unknown): string {
-  if (!isRecord(payload)) return '';
-  const detail = payload.detail;
-  return typeof detail === 'string' && detail.trim() ? detail.trim() : '';
-}
-
-function setInterceptAlert(
-  authStore: ReturnType<typeof useAuthStore>,
-  msg: string,
-  durationMs: number
-): void {
-  authStore.interceptAlert = msg;
-  setTimeout(() => {
-    if (authStore.interceptAlert === msg) {
-      authStore.interceptAlert = '';
-    }
-  }, durationMs);
 }
 
 export const retrievalApi = {
@@ -108,62 +90,20 @@ export const retrievalApi = {
         });
       }
 
-      if (response.status === 429) {
-        let errorDetail = '请求过于频繁，请稍后重试';
-        try {
-          const errJson: unknown = await response.json();
-          const detail = extractDetail(errJson);
-          if (detail) {
-            errorDetail = detail;
-          }
-        } catch {
-          // ignore non-json body
-        }
-        const rawRetryAfter = response.headers.get('retry-after');
-        const retryAfter = rawRetryAfter ? rawRetryAfter.trim() : '';
-        const msg =
-          retryAfter && !errorDetail.includes('秒后重试')
-            ? `${errorDetail}（建议等待 ${retryAfter} 秒后重试）`
-            : errorDetail;
-        setInterceptAlert(authStore, msg, 4500);
-        throw new Error(msg);
-      }
-
-      if (response.status === 403) {
-        let errorMsg = '您当前无权查阅所选部门资料，如需访问请联系管理员开通权限。';
-        try {
-          const errJson: unknown = await response.json();
-          const detail = extractDetail(errJson);
-          if (detail) {
-            errorMsg = detail;
-          }
-        } catch {
-          // ignore non-json body
-        }
-        authStore.isPermissionDenied = true;
-        setInterceptAlert(authStore, errorMsg, 5000);
-        throw new Error(errorMsg);
-      }
-
       if (!response.ok) {
-        let errorMsg = `HTTP ${response.status}`;
-        try {
-          const errJson: unknown = await response.json();
-          const detail = extractDetail(errJson);
-          if (detail) {
-            errorMsg = detail;
-          }
-        } catch {
-          try {
-            const text = await response.text();
-            if (text.trim()) {
-              errorMsg = text.trim();
-            }
-          } catch {
-            // ignore body read error
-          }
-        }
-        throw new Error(errorMsg);
+        const fallback =
+          response.status === 429
+            ? '请求过于频繁，请稍后重试'
+            : response.status === 403
+              ? '您当前无权查阅所选部门资料，如需访问请联系管理员开通权限。'
+              : `HTTP ${response.status}`;
+        const detail = await readResponseErrorMessage(response, fallback);
+        throw createHttpStatusError({
+          status: response.status,
+          detail,
+          retryAfter: response.headers.get('retry-after'),
+          authStore,
+        });
       }
 
       if (!response.body) {

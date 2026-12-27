@@ -40,6 +40,86 @@ export interface UnwrappedAxiosInstance
   ): Promise<R>;
 }
 
+export function extractErrorDetail(payload: unknown): string {
+  if (typeof payload === 'string') {
+    return payload.trim();
+  }
+  if (typeof payload === 'object' && payload !== null) {
+    const rec = payload as Record<string, unknown>;
+    const candidate = rec.detail ?? rec.message ?? rec.error;
+    if (typeof candidate === 'string' && candidate.trim()) {
+      return candidate.trim();
+    }
+  }
+  return '';
+}
+
+export async function readResponseErrorMessage(
+  response: Response,
+  fallback: string
+): Promise<string> {
+  let rawText = '';
+  try {
+    rawText = (await response.text()).trim();
+  } catch {
+    return fallback;
+  }
+  if (!rawText) {
+    return fallback;
+  }
+  try {
+    const parsed: unknown = JSON.parse(rawText);
+    return extractErrorDetail(parsed) || fallback;
+  } catch {
+    return rawText;
+  }
+}
+
+function setInterceptAlert(
+  authStore: ReturnType<typeof useAuthStore>,
+  msg: string,
+  durationMs: number
+): void {
+  authStore.interceptAlert = msg;
+  setTimeout(() => {
+    if (authStore.interceptAlert === msg) {
+      authStore.interceptAlert = '';
+    }
+  }, durationMs);
+}
+
+export function createHttpStatusError(options: {
+  status?: number;
+  detail: string;
+  retryAfter?: unknown;
+  authStore?: ReturnType<typeof useAuthStore>;
+}): Error {
+  const { status, detail, retryAfter: rawRetryAfter } = options;
+  const authStore = options.authStore ?? useAuthStore();
+
+  // 遇到 429 高并发限流或并发护栏拦截：透传真实 Retry-After 冷却提示并弹顶栏提醒
+  if (status === 429) {
+    const retryAfter =
+      rawRetryAfter !== undefined && rawRetryAfter !== null ? String(rawRetryAfter).trim() : '';
+    const msg =
+      retryAfter && !detail.includes('秒后重试')
+        ? `${detail}（建议等待 ${retryAfter} 秒后重试）`
+        : detail;
+    setInterceptAlert(authStore, msg, 4500);
+    return new Error(msg);
+  }
+
+  // 遇到 403 权限不足：标记 isPermissionDenied，绝不重试与换票 (§2.4 规范)
+  if (status === 403) {
+    authStore.isPermissionDenied = true;
+    setInterceptAlert(authStore, detail, 5000);
+    console.warn(`[API 权限拦截 403] 越权或缺乏权限: ${detail}`);
+    return new Error(detail);
+  }
+
+  return new Error(detail);
+}
+
 const rawClient = axios.create({
   baseURL: '/api/v1',
   timeout: 60000,
@@ -70,41 +150,22 @@ rawClient.interceptors.request.use(async (config) => {
 // Fail-Fast: 拦截并抛出真实错误信息；遇到 401 透明重试一次，遇到 403 明确标记无权限拒绝重试
 rawClient.interceptors.response.use(
   (response) => response.data,
-  async (error: AxiosError<{ detail?: string }>) => {
+  async (error: AxiosError) => {
     const originalRequest = error.config as RetryableRequestConfig | undefined;
     const status = error.response?.status;
-    const errorDetail = error.response?.data?.detail || error.message || '网络请求失败';
+    const errorDetail =
+      extractErrorDetail(error.response?.data) || error.message || '网络请求失败';
     const authStore = useAuthStore();
 
-    // 遇到 429 高并发限流或并发护栏拦截：透传真实 Retry-After 冷却提示并弹顶栏提醒
-    if (status === 429) {
-      const rawRetryAfter = error.response?.headers?.['retry-after'];
-      const retryAfter =
-        rawRetryAfter !== undefined && rawRetryAfter !== null ? String(rawRetryAfter).trim() : '';
-      const msg =
-        retryAfter && !String(errorDetail).includes('秒后重试')
-          ? `${errorDetail}（建议等待 ${retryAfter} 秒后重试）`
-          : errorDetail;
-      authStore.interceptAlert = msg;
-      setTimeout(() => {
-        if (authStore.interceptAlert === msg) {
-          authStore.interceptAlert = '';
-        }
-      }, 4500);
-      return Promise.reject(new Error(msg));
-    }
-
-    // 遇到 403 权限不足：标记 isPermissionDenied，绝不重试与换票 (§2.4 规范)
-    if (status === 403) {
-      authStore.isPermissionDenied = true;
-      authStore.interceptAlert = errorDetail;
-      setTimeout(() => {
-        if (authStore.interceptAlert === errorDetail) {
-          authStore.interceptAlert = '';
-        }
-      }, 5000);
-      console.warn(`[API 权限拦截 403] 越权或缺乏权限: ${errorDetail}`);
-      return Promise.reject(new Error(errorDetail));
+    if (status === 429 || status === 403) {
+      return Promise.reject(
+        createHttpStatusError({
+          status,
+          detail: errorDetail,
+          retryAfter: error.response?.headers?.['retry-after'],
+          authStore,
+        })
+      );
     }
 
     // 遇到 401 且尚未重试过时，先比对是否已被并发请求换出新令牌，避免重复触发换票风暴

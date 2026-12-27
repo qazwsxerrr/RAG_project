@@ -6,13 +6,7 @@
       />
       <DialogContent
         aria-modal="true"
-        :class="
-          cn(
-            'fixed left-1/2 top-1/2 z-50 -translate-x-1/2 -translate-y-1/2 w-[calc(100%-2rem)] max-w-lg max-h-[90vh] rounded-2xl bg-white border border-slate-200 shadow-2xl flex flex-col overflow-hidden focus:outline-none',
-            contentClass
-          )
-        "
-        @pointer-down-outside="handleOutsideInteract"
+        :class="cn(variantConfig.contentClass, contentClass)"
         @interact-outside="handleOutsideInteract"
         @escape-key-down="handleEscapeKeyDown"
         @open-auto-focus="(e) => emit('openAutoFocus', e)"
@@ -33,7 +27,7 @@
             <DialogClose
               v-if="showCloseButton"
               type="button"
-              aria-label="关闭弹窗"
+              :aria-label="variantConfig.closeLabel"
               class="p-1.5 rounded-lg text-slate-400 hover:text-slate-700 hover:bg-slate-100 transition-colors cursor-pointer shrink-0"
             >
               <X class="w-4 h-4" />
@@ -41,9 +35,9 @@
           </div>
         </template>
         <template v-else>
-          <DialogTitle class="sr-only">{{ title || ariaLabel || '对话框' }}</DialogTitle>
+          <DialogTitle class="sr-only">{{ title || ariaLabel || variantConfig.fallbackTitle }}</DialogTitle>
           <DialogDescription class="sr-only">
-            {{ description || title || ariaLabel || '对话框内容' }}
+            {{ description || title || ariaLabel || variantConfig.fallbackDescription }}
           </DialogDescription>
           <slot name="header" />
         </template>
@@ -55,7 +49,23 @@
   </DialogRoot>
 </template>
 
+<script lang="ts">
+export interface BaseDialogProps {
+  open: boolean;
+  title?: string;
+  description?: string;
+  ariaLabel?: string;
+  contentClass?: string;
+  overlayClass?: string;
+  preventOutsideClose?: boolean;
+  preventEscapeClose?: boolean;
+  showCloseButton?: boolean;
+  variant?: 'dialog' | 'drawer';
+}
+</script>
+
 <script setup lang="ts">
+import { computed } from 'vue';
 import {
   DialogClose,
   DialogContent,
@@ -68,24 +78,29 @@ import {
 import { X } from 'lucide-vue-next';
 import { cn } from '../../lib/utils';
 
-const props = withDefaults(
-  defineProps<{
-    open: boolean;
-    title?: string;
-    description?: string;
-    ariaLabel?: string;
-    contentClass?: string;
-    overlayClass?: string;
-    preventOutsideClose?: boolean;
-    preventEscapeClose?: boolean;
-    showCloseButton?: boolean;
-  }>(),
-  {
-    preventOutsideClose: false,
-    preventEscapeClose: false,
-    showCloseButton: true,
-  }
-);
+const VARIANT_CONFIG = {
+  dialog: {
+    contentClass:
+      'fixed left-1/2 top-1/2 z-50 -translate-x-1/2 -translate-y-1/2 w-[calc(100%-2rem)] max-w-lg max-h-[90vh] rounded-2xl bg-white border border-slate-200 shadow-2xl flex flex-col overflow-hidden focus:outline-none',
+    closeLabel: '关闭弹窗',
+    fallbackTitle: '对话框',
+    fallbackDescription: '对话框内容',
+  },
+  drawer: {
+    contentClass:
+      'fixed inset-y-0 right-0 z-50 w-full max-w-2xl bg-white h-full shadow-2xl border-l border-slate-200 flex flex-col focus:outline-none',
+    closeLabel: '关闭抽屉',
+    fallbackTitle: '侧边抽屉',
+    fallbackDescription: '侧边抽屉内容',
+  },
+} as const;
+
+const props = withDefaults(defineProps<BaseDialogProps>(), {
+  preventOutsideClose: false,
+  preventEscapeClose: false,
+  showCloseButton: true,
+  variant: 'dialog',
+});
 
 const emit = defineEmits<{
   (e: 'update:open', val: boolean): void;
@@ -93,6 +108,8 @@ const emit = defineEmits<{
   (e: 'escapeKeyDown', event: KeyboardEvent): void;
   (e: 'openAutoFocus', event: Event): void;
 }>();
+
+const variantConfig = computed(() => VARIANT_CONFIG[props.variant]);
 
 const handleOpenChange = (val: boolean) => {
   emit('update:open', val);

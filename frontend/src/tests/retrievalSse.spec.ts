@@ -305,4 +305,79 @@ describe('retrievalApi.streamChat SSE & auth protocol', () => {
 
     expect(onError).not.toHaveBeenCalled();
   });
+
+  it('reads plain-text error response body only once without losing message', async () => {
+    const authStore = useAuthStore();
+    authStore.token = makeValidJwt('user');
+
+    const plainErrorResponse = new Response(
+      new ReadableStream<Uint8Array>({
+        start(controller) {
+          controller.enqueue(new TextEncoder().encode('Bad Gateway: upstream unavailable'));
+          controller.close();
+        },
+      }),
+      { status: 502, headers: { 'Content-Type': 'text/plain' } }
+    );
+    const textSpy = vi.spyOn(plainErrorResponse, 'text');
+    const jsonSpy = vi.spyOn(plainErrorResponse, 'json');
+
+    globalThis.fetch = vi.fn<typeof fetch>().mockResolvedValueOnce(plainErrorResponse);
+
+    const onError = vi.fn();
+    await retrievalApi.streamChat({ query: 'plain-502' }, { onError });
+
+    expect(textSpy).toHaveBeenCalledTimes(1);
+    expect(jsonSpy).not.toHaveBeenCalled();
+    expect(onError).toHaveBeenCalledTimes(1);
+    expect((onError.mock.calls[0][0] as Error).message).toBe('Bad Gateway: upstream unavailable');
+  });
+
+  it('handles plain-text 429/403, JSON message field, and empty/unrecognized error bodies', async () => {
+    vi.useFakeTimers();
+    const authStore = useAuthStore();
+    authStore.token = makeValidJwt('user');
+
+    const makeTextResp = (text: string, status: number, headers?: Record<string, string>) =>
+      new Response(
+        new ReadableStream<Uint8Array>({
+          start(controller) {
+            controller.enqueue(new TextEncoder().encode(text));
+            controller.close();
+          },
+        }),
+        { status, headers }
+      );
+
+    globalThis.fetch = vi
+      .fn<typeof fetch>()
+      .mockResolvedValueOnce(makeTextResp('触发网关限流', 429, { 'retry-after': '7' }))
+      .mockResolvedValueOnce(makeTextResp('禁止访问该部门资料', 403))
+      .mockResolvedValueOnce(makeTextResp(JSON.stringify({ message: '模型队列繁忙' }), 503))
+      .mockResolvedValueOnce(makeTextResp('{}', 500))
+      .mockResolvedValueOnce(makeTextResp('   ', 429));
+
+    const err429 = vi.fn();
+    await retrievalApi.streamChat({ query: 'q-429' }, { onError: err429 });
+    expect((err429.mock.calls[0][0] as Error).message).toBe('触发网关限流（建议等待 7 秒后重试）');
+    expect(authStore.interceptAlert).toBe('触发网关限流（建议等待 7 秒后重试）');
+
+    const err403 = vi.fn();
+    await retrievalApi.streamChat({ query: 'q-403' }, { onError: err403 });
+    expect(authStore.isPermissionDenied).toBe(true);
+    expect(authStore.interceptAlert).toBe('禁止访问该部门资料');
+    expect((err403.mock.calls[0][0] as Error).message).toBe('禁止访问该部门资料');
+
+    const errMsgJson = vi.fn();
+    await retrievalApi.streamChat({ query: 'q-503' }, { onError: errMsgJson });
+    expect((errMsgJson.mock.calls[0][0] as Error).message).toBe('模型队列繁忙');
+
+    const errEmptyObj = vi.fn();
+    await retrievalApi.streamChat({ query: 'q-500' }, { onError: errEmptyObj });
+    expect((errEmptyObj.mock.calls[0][0] as Error).message).toBe('HTTP 500');
+
+    const errEmpty429 = vi.fn();
+    await retrievalApi.streamChat({ query: 'q-429-empty' }, { onError: errEmpty429 });
+    expect((errEmpty429.mock.calls[0][0] as Error).message).toBe('请求过于频繁，请稍后重试');
+  });
 });

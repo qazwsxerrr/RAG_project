@@ -7,7 +7,7 @@
             <th
               v-for="header in headerGroup.headers"
               :key="header.id"
-              :class="getThClass(header.column.columnDef.meta)"
+              :class="HEADER_CLASSES[header.column.id] ?? 'py-3 px-2 xl:px-3'"
               :aria-sort="getAriaSort(header.column.getCanSort(), header.column.getIsSorted())"
             >
               <button
@@ -29,7 +29,7 @@
 
         <tbody class="divide-y divide-slate-100 font-normal">
           <tr v-if="loading && documents.length === 0">
-            <td colspan="7" class="py-12 text-center text-slate-400">
+            <td :colspan="columns.length" class="py-12 text-center text-slate-400">
               <span class="inline-flex items-center gap-2">
                 <Loader2 class="w-4 h-4 text-blue-500 animate-spin" />
                 <span>正在加载文档列表...</span>
@@ -37,14 +37,14 @@
             </td>
           </tr>
           <tr v-else-if="table.getRowModel().rows.length === 0">
-            <td colspan="7" class="py-12 text-center text-slate-400">
+            <td :colspan="columns.length" class="py-12 text-center text-slate-400">
               暂无符合条件的文档
             </td>
           </tr>
 
           <tr
             v-for="row in table.getRowModel().rows"
-            :key="row.original.doc_id"
+            :key="row.id"
             class="hover:bg-slate-50/80 transition-colors group"
           >
             <!-- 文档名称 -->
@@ -115,7 +115,7 @@
             <!-- 入库时间 -->
             <td
               class="py-3 px-2 xl:px-3 whitespace-nowrap text-slate-400 font-mono text-[11px]"
-              :title="formatFullDate(row.original.created_at)"
+              :title="formatDate(row.original.created_at, true)"
             >
               {{ formatDate(row.original.created_at) }}
             </td>
@@ -192,14 +192,12 @@
         <label class="inline-flex items-center gap-1.5 text-slate-500">
           <span>每页</span>
           <select
-            :value="pagination.pageSize"
+            :value="table.getState().pagination.pageSize"
             aria-label="每页显示条数"
             class="px-2 py-1 rounded-lg border border-slate-200 bg-white text-slate-700 text-xs outline-none focus:border-blue-500 cursor-pointer"
             @change="handlePageSizeChange"
           >
-            <option :value="15">15 条</option>
-            <option :value="30">30 条</option>
-            <option :value="50">50 条</option>
+            <option v-for="size in PAGE_SIZE_OPTIONS" :key="size" :value="size">{{ size }} 条</option>
           </select>
         </label>
 
@@ -229,18 +227,15 @@
 </template>
 
 <script setup lang="ts">
-import { computed, ref, watch } from 'vue';
+import { computed, watch } from 'vue';
 import {
   FlexRender,
+  createColumnHelper,
   getCoreRowModel,
   getPaginationRowModel,
   getSortedRowModel,
   useVueTable,
-  type ColumnDef,
-  type PaginationState,
   type SortDirection,
-  type SortingState,
-  type Updater,
 } from '@tanstack/vue-table';
 import {
   ArrowDown,
@@ -258,9 +253,13 @@ import type { DocumentItem } from '@/types';
 import StatusTag from './StatusTag.vue';
 import ClassificationBadge from '@/components/common/ClassificationBadge.vue';
 
-interface DocColumnMeta {
-  thClass: string;
-}
+const PAGE_SIZE_OPTIONS = [15, 30, 50] as const;
+
+const HEADER_CLASSES: Record<string, string> = {
+  file_name: 'py-3 px-2.5 xl:px-3.5',
+  kb_name: 'py-3 px-2.5 xl:px-3.5',
+  actions: 'py-3 px-2.5 xl:px-3.5 text-right sticky right-0 bg-slate-50/95 z-10',
+};
 
 const props = withDefaults(
   defineProps<{
@@ -284,77 +283,27 @@ defineEmits<{
   (e: 'deleteDoc', doc: DocumentItem): void;
 }>();
 
-const sorting = ref<SortingState>([{ id: 'created_at', desc: true }]);
-const pagination = ref<PaginationState>({ pageIndex: 0, pageSize: 15 });
+const columnHelper = createColumnHelper<DocumentItem>();
 
-function resolveUpdater<T>(updater: Updater<T>, current: T): T {
-  return typeof updater === 'function' ? (updater as (prev: T) => T)(current) : updater;
-}
-
-function parseTimestamp(isoStr?: string): number {
-  if (!isoStr) return 0;
-  const ts = Date.parse(isoStr);
-  return Number.isNaN(ts) ? 0 : ts;
-}
-
-const columns: ColumnDef<DocumentItem, unknown>[] = [
-  {
-    id: 'file_name',
-    accessorKey: 'file_name',
+const columns = [
+  columnHelper.accessor('file_name', {
     header: '文档名称',
-    enableSorting: true,
     sortingFn: (rowA, rowB) =>
       rowA.original.file_name.localeCompare(rowB.original.file_name, 'zh-CN'),
-    meta: { thClass: 'py-3 px-2.5 xl:px-3.5' } satisfies DocColumnMeta,
-  },
-  {
-    id: 'kb_name',
-    accessorKey: 'kb_name',
-    header: '所属知识库',
-    enableSorting: false,
-    meta: { thClass: 'py-3 px-2.5 xl:px-3.5' } satisfies DocColumnMeta,
-  },
-  {
-    id: 'classification',
-    accessorFn: (row) => row.effective_classification_level ?? row.classification_level ?? 0,
-    header: '密级',
-    enableSorting: true,
-    sortingFn: 'basic',
-    meta: { thClass: 'py-3 px-2 xl:px-3' } satisfies DocColumnMeta,
-  },
-  {
-    id: 'category',
-    accessorKey: 'category',
-    header: '分类',
-    enableSorting: false,
-    meta: { thClass: 'py-3 px-2 xl:px-3' } satisfies DocColumnMeta,
-  },
-  {
-    id: 'status',
-    accessorKey: 'status',
-    header: '状态',
-    enableSorting: true,
-    sortingFn: (rowA, rowB) =>
-      (rowA.original.status || '').localeCompare(rowB.original.status || '', 'en'),
-    meta: { thClass: 'py-3 px-2 xl:px-3' } satisfies DocColumnMeta,
-  },
-  {
+  }),
+  columnHelper.display({ id: 'kb_name', header: '所属知识库' }),
+  columnHelper.accessor(
+    (row) => row.effective_classification_level ?? row.classification_level ?? 0,
+    { id: 'classification', header: '密级' }
+  ),
+  columnHelper.display({ id: 'category', header: '分类' }),
+  columnHelper.accessor('status', { header: '状态', sortingFn: 'text' }),
+  columnHelper.accessor((row) => Date.parse(row.created_at) || 0, {
     id: 'created_at',
-    accessorFn: (row) => parseTimestamp(row.created_at),
     header: '入库时间',
-    enableSorting: true,
     sortDescFirst: true,
-    sortingFn: 'basic',
-    meta: { thClass: 'py-3 px-2 xl:px-3' } satisfies DocColumnMeta,
-  },
-  {
-    id: 'actions',
-    header: '操作',
-    enableSorting: false,
-    meta: {
-      thClass: 'py-3 px-2.5 xl:px-3.5 text-right sticky right-0 bg-slate-50/95 z-10',
-    } satisfies DocColumnMeta,
-  },
+  }),
+  columnHelper.display({ id: 'actions', header: '操作' }),
 ];
 
 const table = useVueTable({
@@ -362,23 +311,10 @@ const table = useVueTable({
     return props.documents;
   },
   columns,
-  state: {
-    get sorting() {
-      return sorting.value;
-    },
-    get pagination() {
-      return pagination.value;
-    },
-  },
-  onSortingChange: (updater) => {
-    sorting.value = resolveUpdater(updater, sorting.value);
-    pagination.value = {
-      ...pagination.value,
-      pageIndex: 0,
-    };
-  },
-  onPaginationChange: (updater) => {
-    pagination.value = resolveUpdater(updater, pagination.value);
+  getRowId: (row) => row.doc_id,
+  initialState: {
+    sorting: [{ id: 'created_at', desc: true }],
+    pagination: { pageIndex: 0, pageSize: PAGE_SIZE_OPTIONS[0] },
   },
   getCoreRowModel: getCoreRowModel(),
   getSortedRowModel: getSortedRowModel(),
@@ -387,49 +323,34 @@ const table = useVueTable({
 });
 
 watch(
-  () => props.filterKey,
+  [() => props.filterKey, () => table.getState().sorting],
   () => {
-    if (pagination.value.pageIndex !== 0) {
-      pagination.value = {
-        ...pagination.value,
-        pageIndex: 0,
-      };
+    if (table.getState().pagination.pageIndex !== 0) {
+      table.resetPageIndex();
+    }
+  }
+);
+
+watch(
+  () => table.getPageCount(),
+  (pageCount) => {
+    const maxIndex = Math.max(0, pageCount - 1);
+    if (table.getState().pagination.pageIndex > maxIndex) {
+      table.setPageIndex(maxIndex);
     }
   }
 );
 
 const pageCountDisplay = computed(() => Math.max(1, table.getPageCount()));
 const currentPageDisplay = computed(() =>
-  Math.min(pagination.value.pageIndex + 1, pageCountDisplay.value)
-);
-
-watch(
-  () => [props.documents.length, pagination.value.pageSize] as const,
-  () => {
-    const maxIndex = Math.max(0, Math.ceil(props.documents.length / pagination.value.pageSize) - 1);
-    if (pagination.value.pageIndex > maxIndex) {
-      pagination.value = {
-        ...pagination.value,
-        pageIndex: maxIndex,
-      };
-    }
-  }
+  Math.min(table.getState().pagination.pageIndex + 1, pageCountDisplay.value)
 );
 
 const handlePageSizeChange = (event: Event) => {
-  const target = event.target as HTMLSelectElement | null;
-  const nextSize = Number(target?.value);
-  if (nextSize === 15 || nextSize === 30 || nextSize === 50) {
+  const nextSize = Number((event.target as HTMLSelectElement | null)?.value);
+  if (PAGE_SIZE_OPTIONS.includes(nextSize as (typeof PAGE_SIZE_OPTIONS)[number])) {
     table.setPageSize(nextSize);
   }
-};
-
-const getThClass = (meta: unknown): string => {
-  if (typeof meta === 'object' && meta !== null && 'thClass' in meta) {
-    const val = (meta as { thClass?: unknown }).thClass;
-    if (typeof val === 'string') return val;
-  }
-  return 'py-3 px-2 xl:px-3';
 };
 
 const getAriaSort = (
@@ -445,27 +366,26 @@ const getAriaSort = (
 const isPdfFile = (name: string) => /\.pdf$/i.test(name || '');
 const isMarkdownFile = (name: string) => /\.(md|markdown)$/i.test(name || '');
 
-const formatDate = (isoStr: string) => {
+const formatDate = (isoStr: string, full = false) => {
   if (!isoStr) return '-';
   const d = new Date(isoStr);
-  return d.toLocaleString('zh-CN', {
-    month: '2-digit',
-    day: '2-digit',
-    hour: '2-digit',
-    minute: '2-digit',
-  });
-};
-
-const formatFullDate = (isoStr: string) => {
-  if (!isoStr) return '-';
-  const d = new Date(isoStr);
-  return d.toLocaleString('zh-CN', {
-    year: 'numeric',
-    month: '2-digit',
-    day: '2-digit',
-    hour: '2-digit',
-    minute: '2-digit',
-    second: '2-digit',
-  });
+  return d.toLocaleString(
+    'zh-CN',
+    full
+      ? {
+          year: 'numeric',
+          month: '2-digit',
+          day: '2-digit',
+          hour: '2-digit',
+          minute: '2-digit',
+          second: '2-digit',
+        }
+      : {
+          month: '2-digit',
+          day: '2-digit',
+          hour: '2-digit',
+          minute: '2-digit',
+        }
+  );
 };
 </script>

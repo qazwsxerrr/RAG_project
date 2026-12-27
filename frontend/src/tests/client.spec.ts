@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createPinia, setActivePinia } from 'pinia';
 import { AxiosError, AxiosHeaders, type AxiosAdapter, type AxiosResponse, type InternalAxiosRequestConfig } from 'axios';
-import { apiClient } from '../api/client';
+import { apiClient, readResponseErrorMessage } from '../api/client';
 import { useAuthStore } from '../stores/auth';
 
 function encodeBase64Url(input: string): string {
@@ -149,5 +149,72 @@ describe('apiClient interceptors', () => {
 
     vi.advanceTimersByTime(4500);
     expect(authStore.interceptAlert).toBe('');
+  });
+
+  it('preserves plain-text response data and avoids duplicating Retry-After hint', async () => {
+    vi.useFakeTimers();
+    const authStore = useAuthStore();
+    authStore.token = makeValidJwt('user');
+
+    apiClient.defaults.adapter = async (config) => {
+      throw new AxiosError(
+        'Request failed',
+        'ERR_BAD_RESPONSE',
+        config,
+        undefined,
+        {
+          data: '  Gateway Timeout from upstream  ',
+          status: 504,
+          statusText: 'Gateway Timeout',
+          headers: {},
+          config,
+        }
+      );
+    };
+    await expect(apiClient.get('/documents')).rejects.toThrow('Gateway Timeout from upstream');
+
+    apiClient.defaults.adapter = async (config) => {
+      throw makeHttpError(config, 429, '请等待 30 秒后重试', { 'retry-after': '30' });
+    };
+    await expect(apiClient.post('/retrieval/chat', {})).rejects.toThrow('请等待 30 秒后重试');
+    expect(authStore.interceptAlert).toBe('请等待 30 秒后重试');
+  });
+});
+
+describe('readResponseErrorMessage', () => {
+  it('reads body once and supports JSON fields, plain text, empty body, and fallback', async () => {
+    const createStreamResponse = (body: string, status = 500) =>
+      new Response(
+        new ReadableStream<Uint8Array>({
+          start(controller) {
+            controller.enqueue(new TextEncoder().encode(body));
+            controller.close();
+          },
+        }),
+        { status }
+      );
+
+    const jsonDetailResp = createStreamResponse(JSON.stringify({ detail: '详情错误' }));
+    const detailTextSpy = vi.spyOn(jsonDetailResp, 'text');
+    const detailJsonSpy = vi.spyOn(jsonDetailResp, 'json');
+    expect(await readResponseErrorMessage(jsonDetailResp, 'fallback')).toBe('详情错误');
+    expect(detailTextSpy).toHaveBeenCalledTimes(1);
+    expect(detailJsonSpy).not.toHaveBeenCalled();
+
+    expect(
+      await readResponseErrorMessage(createStreamResponse(JSON.stringify({ message: '消息错误' })), 'fallback')
+    ).toBe('消息错误');
+    expect(
+      await readResponseErrorMessage(createStreamResponse(JSON.stringify({ error: '通用错误' })), 'fallback')
+    ).toBe('通用错误');
+    expect(
+      await readResponseErrorMessage(createStreamResponse(JSON.stringify({})), 'fallback')
+    ).toBe('fallback');
+    expect(
+      await readResponseErrorMessage(createStreamResponse('  纯文本错误内容  '), 'fallback')
+    ).toBe('纯文本错误内容');
+    expect(
+      await readResponseErrorMessage(createStreamResponse('   '), 'fallback')
+    ).toBe('fallback');
   });
 });
