@@ -629,6 +629,86 @@ async def test_04_gateway_truncation_no_failover_no_trip_and_midstream_audit():
     assert mid_details["usage"] == {"output_tokens": 3}
     assert "USAGE_LEAK_999" not in str(mid_details)
 
+    # 统一结构化错误分类与熔断策略回归：
+    # 1) 首字前返回中文 "余额不足" / "insufficient_quota" 均首败立即熔断并切换备节点，且脱敏文案不含原文；
+    # 2) 流中途返回 "insufficient_quota" / "余额不足" 均首败立即熔断，且禁止重试与切换备节点；
+    # 3) 首字前与流中途返回瞬时限流 "rate_limit_exceeded" 均不立即熔断；
+    # 4) 流中途返回 5xx (ERR_UPSTREAM_OUTAGE) 禁止重试与切换备节点。
+    def _new_gw() -> ResilientLLMGateway:
+        return ResilientLLMGateway(config=ResilientLLMConfig(
+            primary=primary, fallbacks=[fallback], circuit_breaker_min_calls=5,
+            circuit_breaker_consecutive_failures=3, circuit_breaker_cooldown_seconds=60,
+        ))
+
+    for pre_payload, expect_open, forbid_raw in (
+        ('{"error":{"message":"余额不足"}}', True, "余额不足"),
+        ('{"error":{"code":"insufficient_quota"}}', True, None),
+        ('{"error":{"code":"rate_limit_exceeded"}}', False, None),
+    ):
+        gw_case = _new_gw()
+        case_calls: List[str] = []
+
+        @asynccontextmanager
+        async def _fake_pre(method, url, headers=None, json=None, _p=pre_payload):
+            case_calls.append(url)
+            if "deepseek" in url:
+                body = f"data: {_p}\n\n".encode("utf-8")
+            else:
+                body = (
+                    b'data: {"choices":[{"delta":{"content":"ok"}}]}\n\n'
+                    b'data: {"choices":[{"delta":{},"finish_reason":"stop"}]}\n\n'
+                    b'data: [DONE]\n\n'
+                )
+            yield httpx.Response(200, request=httpx.Request(method, url), content=body)
+
+        with (
+            patch("rag_kb.core.llm.client.stream_external", side_effect=_fake_pre),
+            patch("rag_kb.core.llm.client.record_audit_log", new=AsyncMock()) as mock_pre_aud,
+            patch("rag_kb.core.llm.client.trigger_webhook_alert", new=AsyncMock(return_value=False)),
+        ):
+            out = [ev async for ev in gw_case.stream_chat([{"role": "user", "content": "hi"}])]
+        assert out == [("message", "ok")]
+        assert len(case_calls) == 2 and "deepseek" in case_calls[0] and "siliconflow" in case_calls[1]
+        assert gw_case.health_tracker.get_node_state("p-node") == ("OPEN" if expect_open else "CLOSED")
+        fail_aud = next(c.kwargs for c in mock_pre_aud.await_args_list if c.kwargs.get("status") == "FAILED")
+        assert fail_aud["details"]["error_category"] == "ERR_UPSTREAM_QUOTA"
+        if forbid_raw:
+            assert forbid_raw not in (fail_aud.get("error_msg") or "")
+
+    for mid_payload, expect_cat, expect_open, forbid_raw in (
+        ('{"error":{"code":"insufficient_quota"}}', "ERR_UPSTREAM_QUOTA", True, None),
+        ('{"error":{"message":"余额不足"}}', "ERR_UPSTREAM_QUOTA", True, "余额不足"),
+        ('{"error":{"code":"rate_limit_exceeded"}}', "ERR_UPSTREAM_QUOTA", False, None),
+        ('{"error":{"code":"server_error"}}', "ERR_UPSTREAM_OUTAGE", False, None),
+    ):
+        gw_mid = _new_gw()
+        mid_calls: List[str] = []
+
+        @asynccontextmanager
+        async def _fake_mid(method, url, headers=None, json=None, _p=mid_payload):
+            mid_calls.append(url)
+            body = (
+                'data: {"choices":[{"delta":{"content":"first"}}]}\n\n'
+                f'data: {_p}\n\n'
+            ).encode("utf-8")
+            yield httpx.Response(200, request=httpx.Request(method, url), content=body)
+
+        with (
+            patch("rag_kb.core.llm.client.stream_external", side_effect=_fake_mid),
+            patch("rag_kb.core.llm.client.record_audit_log", new=AsyncMock()) as mock_mid_aud,
+            patch("rag_kb.core.llm.client.trigger_webhook_alert", new=AsyncMock(return_value=False)),
+        ):
+            with pytest.raises(RuntimeError, match="流式输出中途传输中断") as mid_exc:
+                async for _ in gw_mid.stream_chat([{"role": "user", "content": "hi"}]):
+                    pass
+        assert len(mid_calls) == 1 and "deepseek" in mid_calls[0], f"流中途严禁重试或切节点: {mid_calls}"
+        assert gw_mid.health_tracker.get_node_state("p-node") == ("OPEN" if expect_open else "CLOSED")
+        mid_aud = mock_mid_aud.await_args.kwargs
+        assert mid_aud["details"]["error_category"] == expect_cat
+        assert mid_aud["details"]["mid_stream"] is True
+        if forbid_raw:
+            assert forbid_raw not in str(mid_exc.value) and forbid_raw not in (mid_aud.get("error_msg") or "")
+
 
 @pytest.mark.asyncio
 async def test_05_retrieval_chat_audit_history_atomicity_and_ownership():

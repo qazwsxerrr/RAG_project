@@ -12,6 +12,14 @@ import re
 from typing import Any, AsyncGenerator, Dict, Optional, Tuple
 import httpx
 
+from rag_kb.core.resilience.classifier import (
+    KNOWN_UPSTREAM_ERROR_CODES,
+    KNOWN_UPSTREAM_ERROR_TYPES,
+    ErrorClassification,
+    build_error_classification,
+    classify_upstream_error_payload,
+)
+
 _CJK_RE = re.compile(r"[\u4e00-\u9fff]")
 
 
@@ -51,9 +59,17 @@ def _capture_usage(usage_out: Optional[Dict[str, Any]], usage: Any) -> None:
 class LLMStreamError(RuntimeError):
     """LLM 流式响应异常、协议错误或意外断流"""
 
-    def __init__(self, message: str, *, error_category: str = "ERR_UPSTREAM_OUTAGE", finish_reason: Optional[str] = None):
+    def __init__(
+        self,
+        message: str,
+        *,
+        error_category: str = "ERR_UPSTREAM_OUTAGE",
+        finish_reason: Optional[str] = None,
+        classification: Optional[ErrorClassification] = None,
+    ):
         super().__init__(message)
-        self.error_category = error_category
+        self.classification = classification if classification is not None else build_error_classification(error_category)
+        self.error_category = self.classification.category
         self.finish_reason = finish_reason
 
 
@@ -61,56 +77,13 @@ class LLMStreamTruncatedError(LLMStreamError):
     """LLM 流式响应因达到 Token 上限被截断"""
 
     def __init__(self, message: str, *, finish_reason: str = "length"):
-        super().__init__(message, error_category="ERR_OUTPUT_TRUNCATED", finish_reason=finish_reason)
+        super().__init__(
+            message,
+            classification=build_error_classification("ERR_OUTPUT_TRUNCATED"),
+            finish_reason=finish_reason,
+        )
 
 
-_KNOWN_ERROR_TYPES = frozenset({
-    "invalid_request_error",
-    "authentication_error",
-    "permission_error",
-    "not_found_error",
-    "rate_limit_error",
-    "insufficient_quota",
-    "billing_error",
-    "api_error",
-    "server_error",
-    "overloaded_error",
-    "timeout_error",
-    "content_policy_violation",
-    "content_filter",
-    "safety_error",
-    "safety_filter",
-    "safety_violation",
-    "upstream_error",
-})
-_KNOWN_ERROR_CODES = frozenset({
-    "400", "401", "403", "404", "408", "409", "413", "422", "429",
-    "500", "502", "503", "504", "529",
-    "invalid_api_key",
-    "api_key_disabled",
-    "authentication_error",
-    "permission_denied",
-    "unauthorized",
-    "forbidden",
-    "insufficient_quota",
-    "quota_exceeded",
-    "rate_limit_exceeded",
-    "billing_hard_limit_reached",
-    "invalid_request_error",
-    "context_length_exceeded",
-    "model_not_found",
-    "content_filter",
-    "content_policy_violation",
-    "data_inspection_failed",
-    "prompt_injection",
-    "safety_error",
-    "safety_filter",
-    "safety_violation",
-    "server_error",
-    "internal_error",
-    "overloaded",
-    "timeout",
-})
 _KNOWN_INCOMPLETE_REASONS = frozenset({
     "max_output_tokens",
     "length",
@@ -147,10 +120,8 @@ def _allow_enum(value: Any, allowed: frozenset[str], fallback: str) -> str:
     return token if token in allowed else fallback
 
 
-def _classify_and_format_upstream_error(err_obj: Any) -> Tuple[str, str]:
-    """脱敏前委托分类器做精确归因，对外仅返回白名单枚举 type/code，严禁放行上游原文或类密钥字符串。"""
-    from rag_kb.core.resilience.classifier import classify_upstream_error_payload
-
+def _classify_and_format_upstream_error(err_obj: Any) -> Tuple[ErrorClassification, str]:
+    """脱敏前完成一次性结构化分类，对外仅返回白名单枚举 type/code，严禁放行上游原文或类密钥字符串。"""
     err_code = None
     err_type = None
     raw_msg = ""
@@ -161,15 +132,15 @@ def _classify_and_format_upstream_error(err_obj: Any) -> Tuple[str, str]:
     elif err_obj is not None:
         raw_msg = str(err_obj)
 
-    category = classify_upstream_error_payload(err_code, err_type, raw_msg)
+    classification = classify_upstream_error_payload(err_code, err_type, raw_msg)
     parts = []
-    safe_type = _allow_enum(err_type, _KNOWN_ERROR_TYPES, "")
+    safe_type = _allow_enum(err_type, KNOWN_UPSTREAM_ERROR_TYPES, "")
     if safe_type:
         parts.append(f"type={safe_type}")
-    safe_code = _allow_enum(err_code, _KNOWN_ERROR_CODES, "")
+    safe_code = _allow_enum(err_code, KNOWN_UPSTREAM_ERROR_CODES, "")
     if safe_code:
         parts.append(f"code={safe_code}")
-    return category, (", ".join(parts) if parts else "upstream_error")
+    return classification, (", ".join(parts) if parts else "upstream_error")
 
 
 def _raise_for_incomplete_response(resp_obj: Dict[str, Any], event_label: str) -> None:
@@ -243,15 +214,15 @@ async def parse_sse_stream(
             try:
                 err_chunk = json.loads(raw)
             except json.JSONDecodeError:
-                err_cat, err_label = _classify_and_format_upstream_error(raw)
-                raise LLMStreamError(f"上游流式响应返回错误事件 ({err_label})", error_category=err_cat) from None
+                err_cls, err_label = _classify_and_format_upstream_error(raw)
+                raise LLMStreamError(f"上游流式响应返回错误事件 ({err_label})", classification=err_cls) from None
             if isinstance(err_chunk, dict):
                 _capture_usage(usage_out, err_chunk.get("usage"))
                 err_src = err_chunk.get("error") if err_chunk.get("error") not in (None, False, "", {}) else err_chunk
             else:
                 err_src = err_chunk
-            err_cat, err_label = _classify_and_format_upstream_error(err_src)
-            raise LLMStreamError(f"上游流式响应返回错误事件 ({err_label})", error_category=err_cat)
+            err_cls, err_label = _classify_and_format_upstream_error(err_src)
+            raise LLMStreamError(f"上游流式响应返回错误事件 ({err_label})", classification=err_cls)
 
         if raw == "[DONE]":
             saw_done = True
@@ -267,8 +238,8 @@ async def parse_sse_stream(
 
         if chunk.get("type") == "error" or (chunk.get("error") not in (None, False, "", {})):
             _capture_usage(usage_out, chunk.get("usage"))
-            err_cat, err_label = _classify_and_format_upstream_error(chunk.get("error") if chunk.get("error") not in (None, False, "", {}) else chunk)
-            raise LLMStreamError(f"上游流式响应返回错误事件 ({err_label})", error_category=err_cat)
+            err_cls, err_label = _classify_and_format_upstream_error(chunk.get("error") if chunk.get("error") not in (None, False, "", {}) else chunk)
+            raise LLMStreamError(f"上游流式响应返回错误事件 ({err_label})", classification=err_cls)
 
         # ==============================================================================
         # 分支 1：新一代 Responses 协议 (原生事件驱动，零标签污染)
@@ -284,8 +255,8 @@ async def parse_sse_stream(
 
             if chunk_type == "response.failed":
                 err_src = resp_obj.get("error") if isinstance(resp_obj, dict) and resp_obj.get("error") else chunk
-                err_cat, err_label = _classify_and_format_upstream_error(err_src)
-                raise LLMStreamError(f"上游 Responses 流执行失败 ({err_label})", error_category=err_cat)
+                err_cls, err_label = _classify_and_format_upstream_error(err_src)
+                raise LLMStreamError(f"上游 Responses 流执行失败 ({err_label})", classification=err_cls)
             if chunk_type == "response.cancelled":
                 raise LLMStreamError("上游 Responses 流被取消 (response.cancelled)", finish_reason="cancelled")
             if chunk_type == "response.incomplete":
@@ -301,10 +272,10 @@ async def parse_sse_stream(
                     _raise_for_incomplete_response(resp_obj, "response.completed")
                 if resp_status in ("failed", "cancelled"):
                     err_src = resp_obj.get("error") if resp_obj.get("error") else chunk
-                    err_cat, err_label = _classify_and_format_upstream_error(err_src)
+                    err_cls, err_label = _classify_and_format_upstream_error(err_src)
                     raise LLMStreamError(
                         f"上游 Responses 流结束状态异常 ({resp_status}, {err_label})",
-                        error_category=err_cat,
+                        classification=err_cls,
                         finish_reason=resp_status,
                     )
                 if resp_status != "completed":

@@ -24,7 +24,7 @@ from rag_kb.core.logging.context import get_request_id
 from rag_kb.core.network.http_pool import format_safe_upstream_meta, request_external, stream_external
 from rag_kb.core.resilience.alert import trigger_webhook_alert
 from rag_kb.core.resilience.circuit_breaker import ModelHealthTracker
-from rag_kb.core.resilience.classifier import classify_error, is_fatal_quota_exhausted
+from rag_kb.core.resilience.classifier import ErrorClassification, classify_exception
 
 logger = logging.getLogger("rag_kb.llm_gateway")
 
@@ -262,28 +262,36 @@ class ResilientLLMGateway:
         candidates.extend(f for f in fallbacks if f.name != self.config.primary.name)
         return candidates
 
-    async def _handle_node_failure_async(
-        self, req_id: str, node: ModelNodeConfig, idx: int, candidate_nodes: List[ModelNodeConfig],
-        total_ms: int, exc: Exception, err_category: str,
+    async def _record_failure_and_alert(
+        self,
+        req_id: str,
+        node: ModelNodeConfig,
+        total_ms: int,
+        exc: Exception,
+        classification: ErrorClassification,
+        *,
+        safe_err: str,
+        extra_details: Optional[Dict[str, Any]] = None,
     ) -> None:
-        """统一处理异步链路节点失败：释放许可、更新状态机、写入审计、推送告警、判断是否 Fail-Fast 或记录切换"""
-        immediate_trip = err_category == "ERR_UPSTREAM_QUOTA" and is_fatal_quota_exhausted(exc)
+        """统一释放许可、驱动熔断状态机、写入失败审计并按冷却策略发送告警。"""
+        err_category = classification.category
         self.health_tracker.release_execution_permit(node.name)
-        self.health_tracker.record_failure(node.name, total_ms, err_category, immediate_trip=immediate_trip)
-
-        safe_err = self._safe_exc_detail(exc, 500)
+        self.health_tracker.record_failure(
+            node.name, total_ms, err_category, immediate_trip=classification.immediate_trip,
+        )
         logger.error(f"[{req_id}][LLM_FAILOVER] 节点 [{node.name}] 发生故障 ({err_category}): {safe_err} | 耗时: {total_ms}ms")
+        details: Dict[str, Any] = {
+            "error_category": err_category,
+            "model": node.model,
+            "truncated": isinstance(exc, LLMStreamTruncatedError),
+            "finish_reason": getattr(exc, "finish_reason", None),
+        }
+        if extra_details:
+            details.update(extra_details)
         await record_audit_log(
             action="LLM_INFERENCE", resource_id=node.name, duration_ms=total_ms,
-            status="FAILED", error_msg=safe_err,
-            details={
-                "error_category": err_category,
-                "model": node.model,
-                "truncated": isinstance(exc, LLMStreamTruncatedError),
-                "finish_reason": getattr(exc, "finish_reason", None),
-            },
+            status="FAILED", error_msg=safe_err, details=details,
         )
-
         if self.health_tracker.should_alert(node.name):
             err_rate, avg_lat, p95_lat = self.health_tracker.get_sla_stats(node.name)
             sent = await trigger_webhook_alert(
@@ -294,10 +302,21 @@ class ResilientLLMGateway:
             if sent:
                 self.health_tracker.mark_alert_sent(node.name)
 
+    async def _handle_node_failure_async(
+        self, req_id: str, node: ModelNodeConfig, idx: int, candidate_nodes: List[ModelNodeConfig],
+        total_ms: int, exc: Exception, classification: ErrorClassification,
+    ) -> None:
+        """统一处理异步链路节点失败：记录熔断与告警，判断是否 Fail-Fast 或记录热切换。"""
+        err_category = classification.category
+        safe_err = self._safe_exc_detail(exc, 500)
+        await self._record_failure_and_alert(
+            req_id, node, total_ms, exc, classification, safe_err=safe_err,
+        )
+
         if err_category == "ERR_MODALITY_UNSUPPORTED":
             node.supports_vision = False
             logger.warning(f"[{req_id}][LLM_FAILOVER] 节点 [{node.name}] 不支持多模态视觉输入，标记 supports_vision=False 并切换下一候选节点。")
-        elif err_category in ("ERR_SECURITY", "ERR_BAD_REQUEST", "ERR_OUTPUT_TRUNCATED"):
+        elif not classification.failover:
             raise exc
 
         if idx < len(candidate_nodes) - 1:
@@ -412,21 +431,17 @@ class ResilientLLMGateway:
                         last_error = exc
                         total_ms = int((time.perf_counter() - t0) * 1000)
                         is_truncated = isinstance(exc, LLMStreamTruncatedError)
-                        err_category = classify_error(exc)
+                        classification = classify_exception(exc)
+                        err_category = classification.category
                         safe_err = self._safe_exc_detail(exc, 500)
                         node_errors.append(f"[{node.name} (model={node.model})]: ({err_category}) {safe_err}")
                         if token_yielded:
                             ttft_ms = int((first_token_time - t0) * 1000) if first_token_time else None
-                            self.health_tracker.release_execution_permit(node.name)
                             permit_active = False
-                            self.health_tracker.record_failure(node.name, total_ms, err_category)
-                            await record_audit_log(
-                                action="LLM_INFERENCE", resource_id=node.name, duration_ms=total_ms,
-                                status="FAILED", error_msg=safe_err,
-                                details={
-                                    "model": node.model, "ttft_ms": ttft_ms, "backend": eff_backend,
-                                    "failover": idx > 0, "error_category": err_category,
-                                    "truncated": is_truncated, "finish_reason": getattr(exc, "finish_reason", None),
+                            await self._record_failure_and_alert(
+                                req_id, node, total_ms, exc, classification, safe_err=safe_err,
+                                extra_details={
+                                    "ttft_ms": ttft_ms, "backend": eff_backend, "failover": idx > 0,
                                     "estimated_output_tokens": estimated_output_tokens,
                                     "usage": dict(usage_out) if usage_out else None,
                                     "usage_source": "upstream" if usage_out else "estimated",
@@ -439,13 +454,13 @@ class ResilientLLMGateway:
                                     finish_reason=getattr(exc, "finish_reason", "length"),
                                 ) from None
                             raise RuntimeError(f"流式输出中途传输中断: {safe_err}") from None
-                        if not node_retried and err_category == "ERR_UPSTREAM_OUTAGE":
+                        if not node_retried and classification.retryable_same_node:
                             node_retried = True
                             logger.warning(f"[{req_id}][LLMGateway] 节点 [{node.name}] 遇到瞬态故障 ({self._safe_exc_detail(exc, 300)})，执行 250ms 极速重试...")
                             await asyncio.sleep(0.25)
                             continue
                         permit_active = False
-                        await self._handle_node_failure_async(req_id, node, idx, candidate_nodes, total_ms, exc, err_category)
+                        await self._handle_node_failure_async(req_id, node, idx, candidate_nodes, total_ms, exc, classification)
                         break
             finally:
                 if permit_active:
@@ -510,16 +525,17 @@ class ResilientLLMGateway:
                     except Exception as exc:
                         last_error = exc
                         total_ms = int((time.perf_counter() - t0) * 1000)
-                        err_category = classify_error(exc)
+                        classification = classify_exception(exc)
+                        err_category = classification.category
                         safe_err = self._safe_exc_detail(exc, 500)
                         node_errors.append(f"[{node.name} (model={node.model})]: ({err_category}) {safe_err}")
-                        if not node_retried and err_category == "ERR_UPSTREAM_OUTAGE":
+                        if not node_retried and classification.retryable_same_node:
                             node_retried = True
                             logger.warning(f"[{req_id}][LLMGateway] 节点 [{node.name}] 瞬态异常 ({self._safe_exc_detail(exc, 300)})，执行 250ms 重试...")
                             await asyncio.sleep(0.25)
                             continue
                         permit_active = False
-                        await self._handle_node_failure_async(req_id, node, idx, candidate_nodes, total_ms, exc, err_category)
+                        await self._handle_node_failure_async(req_id, node, idx, candidate_nodes, total_ms, exc, classification)
                         break
             finally:
                 if permit_active:
