@@ -18,6 +18,7 @@ from rag_kb.core.resilience.classifier import (
     ErrorClassification,
     build_error_classification,
     classify_upstream_error_payload,
+    extract_error_fields,
 )
 
 _CJK_RE = re.compile(r"[\u4e00-\u9fff]")
@@ -122,15 +123,7 @@ def _allow_enum(value: Any, allowed: frozenset[str], fallback: str) -> str:
 
 def _classify_and_format_upstream_error(err_obj: Any) -> Tuple[ErrorClassification, str]:
     """脱敏前完成一次性结构化分类，对外仅返回白名单枚举 type/code，严禁放行上游原文或类密钥字符串。"""
-    err_code = None
-    err_type = None
-    raw_msg = ""
-    if isinstance(err_obj, dict):
-        err_code = err_obj.get("code")
-        err_type = err_obj.get("type")
-        raw_msg = str(err_obj.get("message") or "")
-    elif err_obj is not None:
-        raw_msg = str(err_obj)
+    err_code, err_type, raw_msg = extract_error_fields(err_obj)
 
     classification = classify_upstream_error_payload(err_code, err_type, raw_msg)
     parts = []
@@ -218,10 +211,7 @@ async def parse_sse_stream(
                 raise LLMStreamError(f"上游流式响应返回错误事件 ({err_label})", classification=err_cls) from None
             if isinstance(err_chunk, dict):
                 _capture_usage(usage_out, err_chunk.get("usage"))
-                err_src = err_chunk.get("error") if err_chunk.get("error") not in (None, False, "", {}) else err_chunk
-            else:
-                err_src = err_chunk
-            err_cls, err_label = _classify_and_format_upstream_error(err_src)
+            err_cls, err_label = _classify_and_format_upstream_error(err_chunk)
             raise LLMStreamError(f"上游流式响应返回错误事件 ({err_label})", classification=err_cls)
 
         if raw == "[DONE]":
@@ -238,7 +228,7 @@ async def parse_sse_stream(
 
         if chunk.get("type") == "error" or (chunk.get("error") not in (None, False, "", {})):
             _capture_usage(usage_out, chunk.get("usage"))
-            err_cls, err_label = _classify_and_format_upstream_error(chunk.get("error") if chunk.get("error") not in (None, False, "", {}) else chunk)
+            err_cls, err_label = _classify_and_format_upstream_error(chunk)
             raise LLMStreamError(f"上游流式响应返回错误事件 ({err_label})", classification=err_cls)
 
         # ==============================================================================
@@ -254,7 +244,7 @@ async def parse_sse_stream(
                 _capture_usage(usage_out, chunk["usage"])
 
             if chunk_type == "response.failed":
-                err_src = resp_obj.get("error") if isinstance(resp_obj, dict) and resp_obj.get("error") else chunk
+                err_src = resp_obj if isinstance(resp_obj, dict) and resp_obj.get("error") else chunk
                 err_cls, err_label = _classify_and_format_upstream_error(err_src)
                 raise LLMStreamError(f"上游 Responses 流执行失败 ({err_label})", classification=err_cls)
             if chunk_type == "response.cancelled":
@@ -271,7 +261,7 @@ async def parse_sse_stream(
                 if resp_status == "incomplete":
                     _raise_for_incomplete_response(resp_obj, "response.completed")
                 if resp_status in ("failed", "cancelled"):
-                    err_src = resp_obj.get("error") if resp_obj.get("error") else chunk
+                    err_src = resp_obj if resp_obj.get("error") else chunk
                     err_cls, err_label = _classify_and_format_upstream_error(err_src)
                     raise LLMStreamError(
                         f"上游 Responses 流结束状态异常 ({resp_status}, {err_label})",

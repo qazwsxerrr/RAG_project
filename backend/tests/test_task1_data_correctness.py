@@ -22,7 +22,7 @@ from rag_kb.core.constants import IngestStatus
 from rag_kb.core.llm.client import ResilientLLMGateway
 from rag_kb.core.llm.stream_parser import LLMStreamError, LLMStreamTruncatedError, parse_sse_stream
 from rag_kb.core.resilience.circuit_breaker import CallMetric, ModelHealthTracker
-from rag_kb.core.resilience.classifier import classify_error
+from rag_kb.core.resilience.classifier import classify_error, classify_exception
 from rag_kb.core.security.stream_moderation import FUSE_BREAKER_MESSAGE, StreamModerator
 from rag_kb.db.chat_store import chat_store
 from rag_kb.db.models import AuditLog, ChatMessage, ChatSession, Department, Document, DocumentChunk, KnowledgeBase
@@ -709,6 +709,134 @@ async def test_04_gateway_truncation_no_failover_no_trip_and_midstream_audit():
         if forbid_raw:
             assert forbid_raw not in str(mid_exc.value) and forbid_raw not in (mid_aud.get("error_msg") or "")
 
+    # 统一 HTTP 与 SSE（经 parse_sse_stream 实测）结构化错误分类一致性回归
+    req_http = httpx.Request("POST", "https://api.deepseek.com/v1/chat/completions")
+    matrix = [
+        (400, {"error": {"code": "insufficient_quota"}}, "ERR_UPSTREAM_QUOTA", True, True),
+        (403, {"error": {"code": "content_filter"}}, "ERR_SECURITY", False, False),
+        (429, {"error": {"message": "余额不足"}}, "ERR_UPSTREAM_QUOTA", True, True),
+        (429, {"error": {"type": "billing_error", "message": "limit"}}, "ERR_UPSTREAM_QUOTA", True, True),
+        (429, {"error": {"code": "billing_error", "message": "limit"}}, "ERR_UPSTREAM_QUOTA", True, True),
+        (403, {"error": "invalid_request_error", "message": "content_filter"}, "ERR_SECURITY", False, False),
+        (403, {"error": {"type": "invalid_request_error", "message": "Blocked", "detail": "content_filter"}}, "ERR_SECURITY", False, False),
+        (400, {"error": {"code": 400, "message": "Model does not support image input"}}, "ERR_MODALITY_UNSUPPORTED", False, True),
+        (400, {"error": {"type": "invalid_request_error", "message": "Model does not support image input"}}, "ERR_MODALITY_UNSUPPORTED", False, True),
+        (401, {"error": {"code": "invalid_api_key", "message": "Invalid API key; see docs for rate limits"}}, "ERR_UPSTREAM_AUTH", True, True),
+        (401, {"error": {"type": "invalid_request_error", "message": "Incorrect API key"}}, "ERR_UPSTREAM_AUTH", True, True),
+        (403, {"error": "Forbidden", "detail": {"code": "content_filter"}}, "ERR_SECURITY", False, False),
+        (400, {"error": {"code": "invalid_request_error", "message": "Model does not support image input"}}, "ERR_MODALITY_UNSUPPORTED", False, True),
+        (404, {"error": {"message": "Image not available (HTTP 404)"}}, "ERR_BAD_REQUEST", False, False),
+        (404, {"error": {"type": "not_found_error", "message": "Image not available"}}, "ERR_BAD_REQUEST", False, False),
+        (429, {"type": "error", "detail": {"type": "billing_error", "message": "limit"}}, "ERR_UPSTREAM_QUOTA", True, True),
+        (401, {"type": "error", "error": "Upstream error", "detail": {"type": "authentication_error"}}, "ERR_UPSTREAM_AUTH", True, True),
+    ]
+    for status_code, body_dict, exp_cat, exp_trip, exp_failover in matrix:
+        raw_json = json.dumps(body_dict, ensure_ascii=True)
+        resp_http = httpx.Response(status_code, request=req_http, content=raw_json.encode("utf-8"), headers={"content-type": "application/json"})
+        cls_http = classify_exception(httpx.HTTPStatusError(f"HTTP {status_code}", request=req_http, response=resp_http))
+        sse_resp = httpx.Response(200, request=req_http, content=f"event: error\ndata: {raw_json}\n\n".encode("utf-8"))
+        with pytest.raises(LLMStreamError) as sse_exc:
+            async for _ in parse_sse_stream(sse_resp):
+                pass
+        cls_sse = classify_exception(sse_exc.value)
+        assert cls_http == cls_sse, f"HTTP({status_code}, {body_dict}) vs SSE 分类不一致: {cls_http} != {cls_sse}"
+        assert cls_http.category == exp_cat
+        assert cls_http.immediate_trip is exp_trip
+        assert cls_http.failover is exp_failover
+
+    # 网关 stream_chat() 与 chat() 端到端行为验证：
+    # - HTTP 403 + content_filter：不熔断、不切备节点、抛 HTTPStatusError、审计记 ERR_SECURITY
+    # - HTTP 400 + insufficient_quota：立即熔断 OPEN 并自动切备节点成功返回
+    for mode in ("stream_chat", "chat"):
+        gw_sec = _new_gw()
+        sec_http_calls: List[str] = []
+
+        @asynccontextmanager
+        async def _fake_stream_403_filter(method, url, headers=None, json=None):
+            sec_http_calls.append(url)
+            yield httpx.Response(
+                403, request=httpx.Request(method, url),
+                content=b'{"error":{"code":"content_filter","message":"blocked"}}',
+                headers={"content-type": "application/json"},
+            )
+
+        async def _fake_req_403_filter(method, url, headers=None, json=None, timeout=None):
+            sec_http_calls.append(url)
+            return httpx.Response(
+                403, request=httpx.Request(method, url),
+                content=b'{"error":{"code":"content_filter","message":"blocked"}}',
+                headers={"content-type": "application/json"},
+            )
+
+        with (
+            patch("rag_kb.core.llm.client.stream_external", side_effect=_fake_stream_403_filter),
+            patch("rag_kb.core.llm.client.request_external", side_effect=_fake_req_403_filter),
+            patch("rag_kb.core.llm.client.record_audit_log", new=AsyncMock()) as mock_aud_403,
+            patch("rag_kb.core.llm.client.trigger_webhook_alert", new=AsyncMock(return_value=False)),
+        ):
+            with pytest.raises(httpx.HTTPStatusError):
+                if mode == "stream_chat":
+                    async for _ in gw_sec.stream_chat([{"role": "user", "content": "hi"}]):
+                        pass
+                else:
+                    await gw_sec.chat([{"role": "user", "content": "hi"}])
+        assert len(sec_http_calls) == 1 and "deepseek" in sec_http_calls[0]
+        assert gw_sec.health_tracker.get_node_state("p-node") == "CLOSED"
+        assert mock_aud_403.await_args.kwargs["details"]["error_category"] == "ERR_SECURITY"
+
+        gw_quota = _new_gw()
+        quota_http_calls: List[str] = []
+
+        @asynccontextmanager
+        async def _fake_stream_400_quota(method, url, headers=None, json=None):
+            quota_http_calls.append(url)
+            if "deepseek" in url:
+                yield httpx.Response(
+                    400, request=httpx.Request(method, url),
+                    content=b'{"error":{"code":"insufficient_quota","message":"quota exhausted"}}',
+                    headers={"content-type": "application/json"},
+                )
+            else:
+                yield httpx.Response(
+                    200, request=httpx.Request(method, url),
+                    content=(
+                        b'data: {"choices":[{"delta":{"content":"ok-fb"}}]}\n\n'
+                        b'data: {"choices":[{"delta":{},"finish_reason":"stop"}]}\n\n'
+                        b'data: [DONE]\n\n'
+                    ),
+                )
+
+        async def _fake_req_400_quota(method, url, headers=None, json=None, timeout=None):
+            quota_http_calls.append(url)
+            if "deepseek" in url:
+                return httpx.Response(
+                    400, request=httpx.Request(method, url),
+                    content=b'{"error":{"code":"insufficient_quota","message":"quota exhausted"}}',
+                    headers={"content-type": "application/json"},
+                )
+            return httpx.Response(
+                200, request=httpx.Request(method, url),
+                content=b'{"choices":[{"message":{"content":"ok-fb"}}]}',
+                headers={"content-type": "application/json"},
+            )
+
+        with (
+            patch("rag_kb.core.llm.client.stream_external", side_effect=_fake_stream_400_quota),
+            patch("rag_kb.core.llm.client.request_external", side_effect=_fake_req_400_quota),
+            patch("rag_kb.core.llm.client.record_audit_log", new=AsyncMock()) as mock_aud_400q,
+            patch("rag_kb.core.llm.client.trigger_webhook_alert", new=AsyncMock(return_value=False)),
+        ):
+            if mode == "stream_chat":
+                out_q = [ev async for ev in gw_quota.stream_chat([{"role": "user", "content": "hi"}])]
+                assert out_q == [("message", "ok-fb")]
+            else:
+                out_q_txt = await gw_quota.chat([{"role": "user", "content": "hi"}])
+                assert out_q_txt == "ok-fb"
+        assert len(quota_http_calls) == 2 and "deepseek" in quota_http_calls[0] and "siliconflow" in quota_http_calls[1]
+        assert gw_quota.health_tracker.get_node_state("p-node") == "OPEN"
+        fail_aud_400q = next(c.kwargs for c in mock_aud_400q.await_args_list if c.kwargs.get("status") == "FAILED")
+        assert fail_aud_400q["details"]["error_category"] == "ERR_UPSTREAM_QUOTA"
+
 
 @pytest.mark.asyncio
 async def test_05_retrieval_chat_audit_history_atomicity_and_ownership():
@@ -730,6 +858,8 @@ async def test_05_retrieval_chat_audit_history_atomicity_and_ownership():
         sess_http_err = (await chat_store.create_session(tenant_id=t_id, user_id=uid, title="HTTP异常测试"))["id"]
         sess_cancel = (await chat_store.create_session(tenant_id=t_id, user_id=uid, title="取消测试"))["id"]
         sess_aclose = (await chat_store.create_session(tenant_id=t_id, user_id=uid, title="关闭测试"))["id"]
+        sess_revoked = (await chat_store.create_session(tenant_id=t_id, user_id=uid, title="撤销字符数测试"))["id"]
+        sess_mw_body = (await chat_store.create_session(tenant_id=t_id, user_id=uid, title="中间件断连测试"))["id"]
         sess_concurrent = str(uuid.uuid4())
         sess_foreign = (await chat_store.create_session(tenant_id=t_id, user_id=str(uuid.uuid4()), title="他人会话"))["id"]
 
@@ -1217,11 +1347,187 @@ async def test_05_retrieval_chat_audit_history_atomicity_and_ownership():
                 async with AsyncSessionLocal() as db:
                     await db.execute(delete(ChatSession).where(ChatSession.id == uuid.UUID(empty_sess)))
                     await db.commit()
+
+            # 5j. 挂载真实 TraceLoggingMiddleware 与直调无中间件 ASGI 响应：
+            # 正常完成、正文后断开（含 ABORTED 审计校验）、响应头极早断开均严格释放槽位 1 次，且仅放行 ConnectionResetError
+            from rag_kb.core.logging.middleware import TraceLoggingMiddleware
+
+            mw_app = FastAPI()
+            mw_app.add_middleware(TraceLoggingMiddleware)
+            mw_app.include_router(retrieval_router, prefix="/api/v1")
+
+            def _is_only_connection_reset(exc: BaseException) -> bool:
+                if isinstance(exc, ConnectionResetError):
+                    return True
+                if isinstance(exc, BaseExceptionGroup):
+                    return bool(exc.exceptions) and all(_is_only_connection_reset(sub) for sub in exc.exceptions)
+                return False
+
+            async def _run_sse_case(target_app: FastAPI, disconnect_mode: str, conv_id: str) -> Tuple[int, str, bool]:
+                body_bytes = json.dumps({"query": f"断连测试-{disconnect_mode}", "conversation_id": conv_id}).encode("utf-8")
+                req_sent = False
+                disconnected = asyncio.Event()
+                status_val = 0
+                buf = ""
+                saw_disconnect_err = False
+
+                async def _receive() -> Dict[str, Any]:
+                    nonlocal req_sent
+                    if not req_sent:
+                        req_sent = True
+                        return {"type": "http.request", "body": body_bytes, "more_body": False}
+                    await disconnected.wait()
+                    return {"type": "http.disconnect"}
+
+                async def _send(message: Dict[str, Any]) -> None:
+                    nonlocal status_val, buf
+                    if message["type"] == "http.response.start":
+                        status_val = int(message["status"])
+                        if disconnect_mode == "header_disconnect":
+                            disconnected.set()
+                            raise ConnectionResetError("client closed during response headers")
+                        return
+                    if message["type"] == "http.response.body":
+                        chunk = message.get("body", b"").decode("utf-8", errors="replace")
+                        buf += chunk
+                        if disconnect_mode == "body_disconnect" and "event: message" in buf:
+                            disconnected.set()
+                            raise ConnectionResetError("client closed after first body chunk")
+
+                scope = {
+                    "type": "http",
+                    "asgi": {"version": "3.0", "spec_version": "2.3"},
+                    "http_version": "1.1",
+                    "method": "POST",
+                    "scheme": "http",
+                    "path": "/api/v1/retrieval/chat",
+                    "raw_path": b"/api/v1/retrieval/chat",
+                    "query_string": b"",
+                    "headers": [
+                        (b"content-type", b"application/json"),
+                        (b"authorization", f"Bearer {tok}".encode("utf-8")),
+                    ],
+                    "server": ("test", 80),
+                    "client": ("127.0.0.1", 12345),
+                }
+                try:
+                    await target_app(scope, _receive, _send)
+                except BaseException as exc:
+                    if not _is_only_connection_reset(exc):
+                        raise
+                    saw_disconnect_err = True
+                return status_val, buf, saw_disconnect_err
+
+            for target_app, mode, conv_id in (
+                (mw_app, "normal", sess_ok),
+                (mw_app, "body_disconnect", sess_mw_body),
+                (mw_app, "header_disconnect", sess_ok),
+                (app, "header_disconnect", sess_ok),
+            ):
+                rel_mw = AsyncMock()
+                with (
+                    patch("rag_kb.api.retrieval.get_retrieval_graph", return_value=_FakeRetrievalGraph()),
+                    patch("rag_kb.api.retrieval.stream_answer", side_effect=_ok_stream),
+                    patch("rag_kb.api.retrieval.acquire_chat_stream_slot", new=AsyncMock(return_value=f"slot-{mode}")),
+                    patch("rag_kb.api.retrieval.release_chat_stream_slot", new=rel_mw),
+                ):
+                    st_mw, raw_mw, disc_err = await _run_sse_case(target_app, mode, conv_id)
+                assert rel_mw.await_count == 1, f"{mode} 槽位释放次数异常: {rel_mw.await_count}"
+                if mode == "normal":
+                    assert st_mw == 200 and not disc_err and "event: done" in raw_mw
+                else:
+                    assert disc_err is True
+            async with AsyncSessionLocal() as db:
+                mw_ab_row = (await db.execute(
+                    select(AuditLog).where(AuditLog.action == "RETRIEVAL_CHAT", AuditLog.resource_id == sess_mw_body).order_by(AuditLog.created_at.desc()).limit(1)
+                )).scalar_one()
+                assert mw_ab_row.status == "ABORTED" and mw_ab_row.details.get("partial_answer_length") == len("完整回答内容")
+
+            # 5j-2. 释放并发槽位期间收到外部 Task.cancel()：必须完成释放且不得吞掉取消
+            rel_started = asyncio.Event()
+            rel_allow_finish = asyncio.Event()
+            rel_completed = asyncio.Event()
+
+            async def _slow_release(*_args, **_kwargs):
+                rel_started.set()
+                await rel_allow_finish.wait()
+                rel_completed.set()
+
+            rel_cancel_mock = AsyncMock(side_effect=_slow_release)
+
+            async def _run_cancel_during_release():
+                with (
+                    patch("rag_kb.api.retrieval.authenticate_bearer_header", new=AsyncMock(return_value=viewer_ctx)),
+                    patch("rag_kb.api.retrieval.enforce_user_rate_limit", new=AsyncMock()),
+                    patch("rag_kb.api.retrieval.validate_requested_kb_ids", new=AsyncMock(return_value=None)),
+                    patch("rag_kb.api.retrieval.get_session_auth_error", new=AsyncMock(return_value=None)),
+                    patch("rag_kb.api.retrieval.get_retrieval_graph", return_value=_FakeRetrievalGraph()),
+                    patch("rag_kb.api.retrieval.stream_answer", side_effect=_ok_stream),
+                    patch("rag_kb.api.retrieval.chat_store.append_turn", new=AsyncMock(return_value={"user_message_id": "u", "assistant_message_id": "a"})),
+                    patch("rag_kb.api.retrieval.record_audit_log", new=AsyncMock()),
+                    patch("rag_kb.api.retrieval.acquire_chat_stream_slot", new=AsyncMock(return_value="slot-rel-cancel")),
+                    patch("rag_kb.api.retrieval.release_chat_stream_slot", new=rel_cancel_mock),
+                ):
+                    resp_rc = await chat_endpoint(
+                        httpx.Request("POST", "http://test/api/v1/retrieval/chat"),
+                        ChatQueryRequest(query="释放期取消", conversation_id=sess_ok),
+                        authorization="Bearer test",  # type: ignore[arg-type]
+                    )
+                    async for _ in resp_rc.body_iterator:
+                        pass
+
+            rc_task = asyncio.create_task(_run_cancel_during_release())
+            await asyncio.wait_for(rel_started.wait(), timeout=3.0)
+            rc_task.cancel()
+            await asyncio.sleep(0.02)
+            rel_allow_finish.set()
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(rc_task, timeout=3.0)
+            assert rc_task.cancelled() is True
+            assert rel_completed.is_set() and rel_cancel_mock.await_count == 1
+
+            # 5k. 流中途权限撤销：aborted_chars 精确等于已下发正文字符数（不含 reasoning）
+            auth_calls = 0
+
+            async def _revoke_on_fourth(*_args, **_kwargs):
+                nonlocal auth_calls
+                auth_calls += 1
+                return "auth_revoked" if auth_calls >= 3 else None
+
+            async def _chunked_stream_for_revoke(*_args, **_kwargs):
+                yield ("reasoning", "思考过程不计入")
+                yield ("message", "第一段")
+                yield ("message", "第二段")
+                yield ("message", "第三段")
+                await asyncio.sleep(0.85)
+                yield ("message", "第四段")
+
+            rel_rev = AsyncMock()
+            with (
+                patch("rag_kb.api.retrieval.get_retrieval_graph", return_value=_FakeRetrievalGraph()),
+                patch("rag_kb.api.retrieval.get_session_auth_error", side_effect=_revoke_on_fourth),
+                patch("rag_kb.api.retrieval.stream_answer", side_effect=_chunked_stream_for_revoke),
+                patch("rag_kb.api.retrieval.acquire_chat_stream_slot", new=AsyncMock(return_value="slot-rev-chars")),
+                patch("rag_kb.api.retrieval.release_chat_stream_slot", new=rel_rev),
+            ):
+                st_rev, frames_rev = await _stream_asgi_sse(
+                    app, "POST", "/api/v1/retrieval/chat", headers,
+                    json_body={"query": "流中途撤权字符数", "conversation_id": sess_revoked},
+                    stop_events=("auth_revoked", "done", "error"),
+                )
+            assert st_rev == 200 and rel_rev.await_count == 1
+            assert frames_rev[-1]["event"] == "auth_revoked"
+            assert all("第四段" not in str(f["data"]) for f in frames_rev)
+            async with AsyncSessionLocal() as db:
+                rev_row = (await db.execute(
+                    select(AuditLog).where(AuditLog.action == "RETRIEVAL_CHAT", AuditLog.resource_id == sess_revoked).order_by(AuditLog.created_at.desc()).limit(1)
+                )).scalar_one()
+                assert rev_row.status == "REVOKED" and rev_row.details.get("aborted_chars") == 9
         finally:
             async with AsyncSessionLocal() as db:
-                for sid_str in (sess_trunc, sess_ok, sess_fused, sess_del, sess_persist_fail, sess_blocked_fail, sess_http_err, sess_cancel, sess_aclose, sess_concurrent, sess_foreign):
+                for sid_str in (sess_trunc, sess_ok, sess_fused, sess_del, sess_persist_fail, sess_blocked_fail, sess_http_err, sess_cancel, sess_aclose, sess_revoked, sess_mw_body, sess_concurrent, sess_foreign):
                     await db.execute(delete(ChatSession).where(ChatSession.id == uuid.UUID(sid_str)))
-                await db.execute(delete(AuditLog).where(AuditLog.resource_id.in_([sess_trunc, sess_ok, sess_fused, sess_del, sess_persist_fail, sess_blocked_fail, sess_http_err, sess_cancel, sess_aclose])))
+                await db.execute(delete(AuditLog).where(AuditLog.resource_id.in_([sess_trunc, sess_ok, sess_fused, sess_del, sess_persist_fail, sess_blocked_fail, sess_http_err, sess_cancel, sess_aclose, sess_revoked, sess_mw_body])))
                 await db.commit()
 
 

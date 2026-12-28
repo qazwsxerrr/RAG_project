@@ -14,8 +14,9 @@
 
 import asyncio
 from dataclasses import dataclass
+import json
 import re
-from typing import Any, Optional
+from typing import Any, Optional, Tuple
 import httpx
 from rag_kb.core.security.prompt_guard import PromptSecurityError
 
@@ -31,6 +32,8 @@ class ErrorClassification:
 _AUTH_CODE_RE = re.compile(r"\b(?:http|status(?:_code)?|code)\s*[:=]?\s*(?:401|403)\b")
 _QUOTA_CODE_RE = re.compile(r"\b(?:http|status(?:_code)?|code)\s*[:=]?\s*429\b")
 _BAD_REQ_CODE_RE = re.compile(r"\b(?:http|status(?:_code)?|code)\s*[:=]?\s*(?:400|404|413|422)\b")
+_STATUS_CODE_RE = re.compile(r"\b(?:http|status(?:_code)?|code)\s*[:=]?\s*([45]\d{2})\b")
+_MODALITY_BAD_REQ_MARKERS = frozenset({"invalid_request_error", "bad_request_error"})
 
 _HTTP_ERROR_CODES = frozenset({
     "400", "401", "403", "404", "408", "409", "413", "422", "429",
@@ -73,13 +76,14 @@ _AUTH_KEYWORDS = (
     "api key disabled",
     "api key is disabled",
     "invalid api key",
+    "incorrect api key",
     "unauthorized",
     "forbidden",
     "authentication failed",
     "permission denied",
 )
 _FATAL_QUOTA_TYPES = frozenset({"insufficient_quota", "billing_error"})
-_FATAL_QUOTA_CODES = frozenset({"insufficient_quota", "quota_exceeded", "billing_hard_limit_reached"})
+_FATAL_QUOTA_CODES = frozenset({"insufficient_quota", "quota_exceeded", "billing_hard_limit_reached", "billing_error"})
 _FATAL_QUOTA_KEYWORDS = (
     "insufficient quota",
     "quota exceeded",
@@ -157,18 +161,110 @@ def _normalize_text(text: str) -> str:
     return re.sub(r"[_-]+", " ", (text or "").lower())
 
 
-def _extract_http_error_text(exc: httpx.HTTPStatusError) -> str:
-    resp_text = ""
-    if exc.response is not None:
+def extract_error_fields(data: Any) -> Tuple[Any, Any, str]:
+    """统一从 HTTP JSON 或 SSE 错误对象提取 (code, type, raw_msg)，避免字符串 error 遮蔽同级 message/detail/msg。"""
+    if isinstance(data, list) and len(data) == 1 and isinstance(data[0], dict):
+        data = data[0]
+    if isinstance(data, dict):
+        err_obj = data.get("error")
+        err_code = err_obj.get("code") if isinstance(err_obj, dict) and err_obj.get("code") is not None else data.get("code")
+        outer_type = None if data.get("type") == "error" else data.get("type")
+        err_type = err_obj.get("type") if isinstance(err_obj, dict) and err_obj.get("type") is not None else outer_type
+        msg_parts: list[str] = []
+
+        def _push_text(val: Any) -> None:
+            if isinstance(val, str):
+                stripped = val.strip()
+                if stripped and stripped not in msg_parts:
+                    msg_parts.append(stripped)
+
+        def _push_detail(val: Any) -> None:
+            nonlocal err_code, err_type
+            if isinstance(val, dict):
+                if err_code is None and val.get("code") is not None:
+                    err_code = val.get("code")
+                if err_type is None and val.get("type") is not None:
+                    err_type = val.get("type")
+                for d_key in ("code", "type", "message", "detail", "msg"):
+                    _push_text(val.get(d_key))
+            else:
+                _push_text(val)
+
+        if isinstance(err_obj, str):
+            _push_text(err_obj)
+        elif isinstance(err_obj, dict):
+            _push_text(err_obj.get("message"))
+            _push_detail(err_obj.get("detail"))
+            _push_text(err_obj.get("msg"))
+        _push_text(data.get("message"))
+        _push_detail(data.get("detail"))
+        _push_text(data.get("msg"))
+
+        raw_msg = " ".join(msg_parts)
+        if not raw_msg:
+            if isinstance(err_obj, dict):
+                raw_msg = json.dumps(err_obj, ensure_ascii=False)
+            elif err_code is None and err_type is None:
+                raw_msg = json.dumps(data, ensure_ascii=False)
+        return (err_code, err_type, raw_msg)
+    if data is None:
+        return (None, None, "")
+    if isinstance(data, str):
+        return (None, None, data)
+    return (None, None, json.dumps(data, ensure_ascii=False))
+
+
+def _extract_http_error_payload(exc: httpx.HTTPStatusError) -> Tuple[Any, Any, str]:
+    if exc.response is None:
+        return (None, None, str(exc))
+    try:
+        data = exc.response.json()
+    except Exception:
         try:
             resp_text = exc.response.text
         except Exception:
             resp_text = ""
-    return f"{exc} {resp_text}".lower().strip()
+        return (None, None, resp_text)
+    return extract_error_fields(data)
 
 
-def classify_upstream_error_payload(err_code: Any, err_type: Any, raw_msg: str) -> ErrorClassification:
-    """在脱敏前对上游错误载荷做一次性结构化分类，保留 immediate_trip 供熔断器直接消费。"""
+def _is_modality_unsupported(text: str) -> bool:
+    payload_param_errors = (
+        "image_url format",
+        "unsupported format",
+        "invalid image format",
+        "invalid_image_format",
+        "must be larger than",
+        "must be smaller than",
+        "dimension",
+        "height(",
+        "width(",
+        "failed to download",
+        "unable to download",
+        "image size",
+        "context_length_exceeded",
+        "maximum context length",
+    )
+    if any(p in text for p in payload_param_errors):
+        return False
+    has_modality_term = any(m in text for m in ("image", "vision", "modality", "multimodal", "visual"))
+    has_unsupported_term = any(
+        u in text for u in (
+            "does not support", "not support", "not supported", "unsupported modality",
+            "invalid modality", "not available", "text-only", "only supports text",
+        )
+    )
+    return has_modality_term and has_unsupported_term
+
+
+def _classify_error_payload(
+    err_code: Any,
+    err_type: Any,
+    raw_msg: str,
+    *,
+    http_status: Optional[int] = None,
+) -> Optional[ErrorClassification]:
+    """HTTP、SSE 与通用异常共用的业务语义优先分类器。"""
     code_str = "" if (err_code is None or isinstance(err_code, bool)) else str(err_code).strip().lower()
     type_str = "" if err_type is None else str(err_type).strip().lower()
     haystack = f"{code_str} {type_str} {raw_msg or ''}".lower()
@@ -178,30 +274,55 @@ def classify_upstream_error_payload(err_code: Any, err_type: Any, raw_msg: str) 
         return build_error_classification("ERR_SECURITY")
 
     if (
-        code_str in ("401", "403")
-        or code_str in _AUTH_CODES
-        or type_str in _AUTH_TYPES
-        or any(k in norm_haystack for k in _AUTH_KEYWORDS)
-        or _AUTH_CODE_RE.search(haystack)
-    ):
-        return build_error_classification("ERR_UPSTREAM_AUTH")
-
-    if (
         code_str in _FATAL_QUOTA_CODES
         or type_str in _FATAL_QUOTA_TYPES
         or any(k in norm_haystack for k in _FATAL_QUOTA_KEYWORDS)
     ):
         return build_error_classification("ERR_UPSTREAM_QUOTA", immediate_trip=True)
 
+    if code_str in _AUTH_CODES or type_str in _AUTH_TYPES:
+        return build_error_classification("ERR_UPSTREAM_AUTH")
+
     if (
-        code_str == "429"
-        or code_str in _RATE_LIMIT_CODES
+        code_str in _RATE_LIMIT_CODES
         or type_str in _RATE_LIMIT_TYPES
         or any(k in norm_haystack for k in _RATE_LIMIT_KEYWORDS)
-        or _QUOTA_CODE_RE.search(haystack)
     ):
         return build_error_classification("ERR_UPSTREAM_QUOTA", immediate_trip=False)
 
+    if any(k in norm_haystack for k in _AUTH_KEYWORDS):
+        return build_error_classification("ERR_UPSTREAM_AUTH")
+
+    if http_status is not None:
+        has_modality_hint = http_status in (400, 422)
+    elif code_str in _HTTP_ERROR_CODES:
+        has_modality_hint = code_str in ("400", "422")
+    else:
+        embedded_statuses = _STATUS_CODE_RE.findall(haystack)
+        if embedded_statuses:
+            has_modality_hint = all(s in ("400", "422") for s in embedded_statuses)
+        else:
+            has_modality_hint = (
+                type_str in _MODALITY_BAD_REQ_MARKERS or code_str in _MODALITY_BAD_REQ_MARKERS
+            )
+    if has_modality_hint and _is_modality_unsupported(haystack):
+        return build_error_classification("ERR_MODALITY_UNSUPPORTED")
+
+    if http_status is not None:
+        if http_status in (401, 403):
+            return build_error_classification("ERR_UPSTREAM_AUTH")
+        if http_status == 429:
+            return build_error_classification("ERR_UPSTREAM_QUOTA", immediate_trip=False)
+        if http_status in (400, 404, 413, 422):
+            return build_error_classification("ERR_BAD_REQUEST")
+        if http_status in (500, 502, 503, 504, 529):
+            return build_error_classification("ERR_UPSTREAM_OUTAGE")
+        return None
+
+    if code_str in ("401", "403") or _AUTH_CODE_RE.search(haystack):
+        return build_error_classification("ERR_UPSTREAM_AUTH")
+    if code_str == "429" or _QUOTA_CODE_RE.search(haystack):
+        return build_error_classification("ERR_UPSTREAM_QUOTA", immediate_trip=False)
     if (
         code_str in ("400", "404", "413", "422")
         or code_str in _BAD_REQUEST_CODES
@@ -211,7 +332,12 @@ def classify_upstream_error_payload(err_code: Any, err_type: Any, raw_msg: str) 
     ):
         return build_error_classification("ERR_BAD_REQUEST")
 
-    return build_error_classification("ERR_UPSTREAM_OUTAGE")
+    return None
+
+
+def classify_upstream_error_payload(err_code: Any, err_type: Any, raw_msg: str) -> ErrorClassification:
+    """在脱敏前对上游错误载荷做一次性结构化分类，保留 immediate_trip 供熔断器直接消费。"""
+    return _classify_error_payload(err_code, err_type, raw_msg) or build_error_classification("ERR_UPSTREAM_OUTAGE")
 
 
 def classify_exception(exc: Exception) -> ErrorClassification:
@@ -225,61 +351,21 @@ def classify_exception(exc: Exception) -> ErrorClassification:
     if isinstance(exc, LLMStreamError):
         return exc.classification
 
-    search_str = _extract_http_error_text(exc) if isinstance(exc, httpx.HTTPStatusError) else str(exc).lower()
-    norm_str = _normalize_text(search_str)
-
     if isinstance(exc, httpx.HTTPStatusError):
-        status = exc.response.status_code
-        if status in (400, 422):
-            if any(k in norm_str for k in _SECURITY_KEYWORDS):
-                return build_error_classification("ERR_SECURITY")
-            payload_param_errors = (
-                "image_url format",
-                "unsupported format",
-                "invalid image format",
-                "invalid_image_format",
-                "must be larger than",
-                "must be smaller than",
-                "dimension",
-                "height(",
-                "width(",
-                "failed to download",
-                "unable to download",
-                "image size",
-                "context_length_exceeded",
-                "maximum context length",
-            )
-            if not any(p in search_str for p in payload_param_errors):
-                has_modality_term = any(m in search_str for m in ("image", "vision", "modality", "multimodal", "visual"))
-                has_unsupported_term = any(
-                    u in search_str for u in (
-                        "does not support", "not support", "not supported", "unsupported modality",
-                        "invalid modality", "not available", "text-only", "only supports text",
-                    )
-                )
-                if has_modality_term and has_unsupported_term:
-                    return build_error_classification("ERR_MODALITY_UNSUPPORTED")
-            return build_error_classification("ERR_BAD_REQUEST")
-        if status in (401, 403):
-            return build_error_classification("ERR_UPSTREAM_AUTH")
-        if status == 429:
-            is_fatal = any(k in norm_str for k in _FATAL_QUOTA_KEYWORDS)
-            return build_error_classification("ERR_UPSTREAM_QUOTA", immediate_trip=is_fatal)
-        if status in (500, 502, 503, 504, 529):
-            return build_error_classification("ERR_UPSTREAM_OUTAGE")
-        if status in (404, 413):
-            return build_error_classification("ERR_BAD_REQUEST")
+        err_code, err_type, raw_msg = _extract_http_error_payload(exc)
+        status = exc.response.status_code if exc.response is not None else None
+        classified = _classify_error_payload(err_code, err_type, raw_msg, http_status=status)
+        if classified is not None:
+            return classified
+        search_str = f"{exc} {raw_msg}".lower().strip()
+    else:
+        raw_str = str(exc)
+        classified = _classify_error_payload(None, None, raw_str)
+        if classified is not None:
+            return classified
+        search_str = raw_str.lower()
 
-    if any(k in norm_str for k in _SECURITY_KEYWORDS):
-        return build_error_classification("ERR_SECURITY")
-    if any(k in norm_str for k in _AUTH_KEYWORDS) or _AUTH_CODE_RE.search(search_str):
-        return build_error_classification("ERR_UPSTREAM_AUTH")
-    if any(k in norm_str for k in _FATAL_QUOTA_KEYWORDS):
-        return build_error_classification("ERR_UPSTREAM_QUOTA", immediate_trip=True)
-    if any(k in norm_str for k in _RATE_LIMIT_KEYWORDS) or _QUOTA_CODE_RE.search(search_str):
-        return build_error_classification("ERR_UPSTREAM_QUOTA", immediate_trip=False)
-    if any(k in norm_str for k in _BAD_REQUEST_KEYWORDS) or _BAD_REQ_CODE_RE.search(search_str):
-        return build_error_classification("ERR_BAD_REQUEST")
+    norm_str = _normalize_text(search_str)
     if isinstance(exc, (httpx.TimeoutException, TimeoutError, asyncio.TimeoutError)) or any(k in search_str for k in _TIMEOUT_KEYWORDS):
         return build_error_classification("ERR_NETWORK_TIMEOUT")
     if any(k in norm_str for k in _OUTAGE_KEYWORDS):

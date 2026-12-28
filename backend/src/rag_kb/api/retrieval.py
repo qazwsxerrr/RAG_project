@@ -4,7 +4,7 @@ import asyncio
 import logging
 import time
 import uuid
-from typing import Any, AsyncGenerator, Dict, List, Optional, Tuple
+from typing import Any, AsyncGenerator, Awaitable, Callable, Dict, List, Optional, Tuple
 import anyio
 from fastapi import APIRouter, Depends, Header, HTTPException, Request
 from fastapi.responses import StreamingResponse
@@ -33,6 +33,25 @@ from rag_search.state import get_default_state
 logger = logging.getLogger(__name__)
 router = APIRouter(tags=["检索与智能问答"])
 _SSE_HEADERS = {"Cache-Control": "no-cache", "Connection": "keep-alive", "X-Accel-Buffering": "no"}
+
+
+class _SlotManagedStreamingResponse(StreamingResponse):
+    """覆盖完整 ASGI 响应生命周期的并发槽位释放兜底，防止响应头发送期极早断连泄漏槽位。"""
+
+    def __init__(self, *args: Any, on_close: Callable[[], Awaitable[None]], **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        self._on_close = on_close
+
+    async def __call__(self, scope: Any, receive: Any, send: Any) -> None:
+        try:
+            await super().__call__(scope, receive, send)
+        finally:
+            try:
+                aclose = getattr(self.body_iterator, "aclose", None)
+                if callable(aclose):
+                    await aclose()
+            finally:
+                await self._on_close()
 
 
 def _strip_raw_oss(items: List[dict]) -> List[dict]:
@@ -280,7 +299,8 @@ async def chat_endpoint(
         if slot_released:
             return
         slot_released = True
-        await _run_shielded(release_chat_stream_slot(user.tenant_id, user.user_id, active_stream_slot))
+        if await _run_shielded(release_chat_stream_slot(user.tenant_id, user.user_id, active_stream_slot)):
+            raise asyncio.CancelledError()
 
     try:
         is_safe, error_msg = validate_prompt_security(request.query)
@@ -301,6 +321,7 @@ async def chat_endpoint(
         used_doc_ids: List[str] = []
         watched_doc_uuids: List[uuid.UUID] = []
         full_answer_parts: List[str] = []
+        answer_chars = 0
         full_reasoning_parts: List[str] = []
         moderation_meta: Dict[str, Any] = {}
         builder = ThinkingProcessBuilder()
@@ -319,7 +340,7 @@ async def chat_endpoint(
                 "source_doc_ids": used_doc_ids,
             }
             if partial:
-                details["partial_answer_length"] = len("".join(full_answer_parts))
+                details["partial_answer_length"] = answer_chars
             return details
 
         async def _finish_with_audit(
@@ -431,7 +452,7 @@ async def chat_endpoint(
             async for evt_type, token in stream_answer(
                 request.query, final_chunks, citations, moderation_meta=moderation_meta,
             ):
-                revoked_frame = await _check_auth_revoked(aborted_chars=len("".join(full_answer_parts)))
+                revoked_frame = await _check_auth_revoked(aborted_chars=answer_chars)
                 if revoked_frame:
                     yield revoked_frame
                     return
@@ -440,6 +461,7 @@ async def chat_endpoint(
                     yield format_sse("reasoning", {"content": token})
                 else:
                     full_answer_parts.append(token)
+                    answer_chars += len(token)
                     yield format_sse("message", {"content": token})
 
             full_answer, full_reasoning = "".join(full_answer_parts), "".join(full_reasoning_parts)
@@ -498,13 +520,21 @@ async def chat_endpoint(
             await _finish_with_audit(status="FAILED", duration_ms=_elapsed_ms(), error_msg=audit_msg, details=details)
             yield format_sse("error", {"error": client_msg})
         finally:
+            cancelled_in_cleanup = False
             if not stream_finished:
                 abort_msg = "客户端断开连接，合规拦截响应已中止" if blocked_stage else "客户端断开连接，流式回答已中止"
-                await _run_shielded(record_audit_log(
+                cancelled_in_cleanup = await _run_shielded(record_audit_log(
                     action="RETRIEVAL_CHAT", resource_id=request.conversation_id,
                     duration_ms=_elapsed_ms(), status="ABORTED",
                     error_msg=abort_msg, details=_base_details(partial=True),
                 ))
-            await _release_slot_once()
+            try:
+                await _release_slot_once()
+            except asyncio.CancelledError:
+                cancelled_in_cleanup = True
+            if cancelled_in_cleanup:
+                raise asyncio.CancelledError()
 
-    return StreamingResponse(chat_event_stream(), media_type="text/event-stream", headers=_SSE_HEADERS)
+    return _SlotManagedStreamingResponse(
+        chat_event_stream(), media_type="text/event-stream", headers=_SSE_HEADERS, on_close=_release_slot_once,
+    )
