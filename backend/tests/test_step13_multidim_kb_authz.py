@@ -45,7 +45,7 @@ from rag_kb.core.authz import (
 from rag_kb.core.config import settings
 from rag_kb.core.logging.audit import AuditWriteError
 from rag_kb.core.redis_client import get_redis_client
-from rag_kb.db.chat_store import append_message, build_authorized_history
+from rag_kb.db.chat_store import append_turn, build_authorized_history
 from rag_kb.db.models import (
     AuditLog,
     ChatMessage,
@@ -777,17 +777,10 @@ async def test_05_acl_expiry_cross_tenant_redis_history_dedup_mcp_no_oss_url():
 
     try:
         # 先在有权限状态下写入一条引用 L3 业财合同的对话回答
-        await append_message(
+        await append_turn(
             session_id=str(session_id),
-            role="user",
-            content="ERP 外部实施商合同总价是多少？",
-            tenant_id=tenant_id,
-            user_id=mgr_uid,
-        )
-        await append_message(
-            session_id=str(session_id),
-            role="assistant",
-            content="根据商务合同，ERP 外部实施商合同总价为 420万元，违约金比例为每日 0.3%。",
+            user_content="ERP 外部实施商合同总价是多少？",
+            assistant_content="根据商务合同，ERP 外部实施商合同总价为 420万元，违约金比例为每日 0.3%。",
             citations=[
                 {
                     "doc_id": contract_doc_id,

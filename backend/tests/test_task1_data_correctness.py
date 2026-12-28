@@ -1173,7 +1173,9 @@ async def test_05_retrieval_chat_audit_history_atomicity_and_ownership():
             assert all("CLEANUP_SENTINEL_777" not in msg for msg in log_records)
             assert any("RuntimeError" in msg for msg in log_records)
 
-            # 5i. 同新会话 UUID 并发 append_turn 必须重试避免 IntegrityError 且保持时间严格递增
+            # 5i. 旧 append_message/add_message 已移除；同新会话 UUID 并发 append_turn 重试避免 IntegrityError 且保持时间严格递增，已有空会话首轮更新标题并剥离 raw_oss_url
+            assert not hasattr(chat_store, "append_message")
+            assert not hasattr(chat_store, "add_message")
             res_pair = await asyncio.gather(
                 chat_store.append_turn(sess_concurrent, user_content="并发Q1", assistant_content="并发A1", source_doc_ids=[], tenant_id=t_id, user_id=uid),
                 chat_store.append_turn(sess_concurrent, user_content="并发Q2", assistant_content="并发A2", source_doc_ids=[], tenant_id=t_id, user_id=uid),
@@ -1183,6 +1185,21 @@ async def test_05_retrieval_chat_audit_history_atomicity_and_ownership():
             assert len(msgs_conc) == 4
             timestamps = [m["created_at"] for m in msgs_conc]
             assert timestamps == sorted(timestamps) and len(set(timestamps)) == 4
+            empty_sess = (await chat_store.create_session(tenant_id=t_id, user_id=uid, title="新会话"))["id"]
+            try:
+                await chat_store.append_turn(
+                    empty_sess, user_content="首轮提问自动标题", assistant_content="首轮回答",
+                    citations=[{"document_id": "d1", "raw_oss_url": "https://secret.invalid/oss"}],
+                    source_doc_ids=[], tenant_id=t_id, user_id=uid,
+                )
+                updated_sess = await chat_store.get_session(empty_sess, tenant_id=t_id, user_id=uid)
+                assert updated_sess is not None and updated_sess["title"] == "首轮提问自动标题"
+                em_msgs = await chat_store.get_messages(empty_sess)
+                assert len(em_msgs) == 2 and "raw_oss_url" not in str(em_msgs[1]["citations"])
+            finally:
+                async with AsyncSessionLocal() as db:
+                    await db.execute(delete(ChatSession).where(ChatSession.id == uuid.UUID(empty_sess)))
+                    await db.commit()
         finally:
             async with AsyncSessionLocal() as db:
                 for sid_str in (sess_trunc, sess_ok, sess_fused, sess_del, sess_persist_fail, sess_blocked_fail, sess_http_err, sess_cancel, sess_aclose, sess_concurrent, sess_foreign):

@@ -1,7 +1,7 @@
 """src/rag_kb/db/chat_store.py —— 对话会话的数据访问层（含完整来源文档 ID 持久化与当前 READ 实时复核）。
 
 严格遵循方案 §3.3.3：
-1. append_message 保存生成每条助手回答实际使用的完整 source_doc_ids（不只是展示引用），且落库前剥离 raw_oss_url；
+1. append_turn 保存生成每条助手回答实际使用的完整 source_doc_ids（不只是展示引用），且落库前剥离 raw_oss_url；
 2. get_authorized_messages / build_authorized_history 在回看与构造多轮问答上下文时，逐条按当前 READ 权限复核：
    - 若助手消息 source_doc_ids 为 None（无法核实来源的旧回答）或任一来源文档已失权/删除，
      绝不返回或复用该回答的正文、引用、思考过程及摘要！
@@ -321,88 +321,6 @@ async def get_messages(session_id: str, limit: int = 50) -> List[Dict[str, Any]]
         ]
 
 
-async def append_message(
-    session_id: str,
-    role: str,
-    content: str,
-    citations: Optional[List[dict]] = None,
-    source_doc_ids: Optional[List[str]] = None,
-    reasoning_content: Optional[str] = None,
-    thinking_process: Optional[Dict[str, Any]] = None,
-    tenant_id: str = "default_tenant",
-    user_id: Optional[str] = None,
-) -> Dict[str, Any]:
-    """向会话追加一条消息（强制归属校验 + 剥离 raw_oss_url + 记录完整 source_doc_ids）"""
-    from datetime import datetime, timezone
-    now = datetime.now(timezone.utc)
-    safe_citations = _sanitize_citations_for_storage(citations)
-    normalized_sources: Optional[List[str]] = None
-    if source_doc_ids is not None:
-        normalized_sources = sorted({str(d) for d in source_doc_ids if d})
-    elif role == "user":
-        normalized_sources = []
-
-    async with AsyncSessionLocal() as db:
-        sid = to_session_uuid(session_id)
-        msg_id = uuid.uuid4()
-
-        stmt = select(ChatSession).where(ChatSession.id == sid).with_for_update()
-        res = await db.execute(stmt)
-        sess = res.scalar_one_or_none()
-
-        if sess is not None:
-            if sess.tenant_id != tenant_id or (user_id and sess.user_id != user_id):
-                raise PermissionError("【越权访问拦截】您无权向其他员工的会话追加消息")
-
-        count_stmt = select(func.count(ChatMessage.id)).where(
-            ChatMessage.session_id == sid,
-            ChatMessage.role == "user",
-        )
-        user_msg_count = (await db.execute(count_stmt)).scalar() or 0
-
-        if not sess:
-            sess = ChatSession(
-                id=sid,
-                title=make_title(content) if role == "user" else "新会话",
-                tenant_id=tenant_id,
-                user_id=user_id,
-                created_at=now,
-                updated_at=now,
-            )
-            db.add(sess)
-            await db.flush()
-        else:
-            if role == "user" and user_msg_count == 0:
-                sess.title = make_title(content)
-            sess.updated_at = now
-
-        new_msg = ChatMessage(
-            id=msg_id,
-            session_id=sid,
-            role=role,
-            content=content,
-            citations=safe_citations,
-            source_doc_ids=normalized_sources,
-            reasoning_content=reasoning_content,
-            thinking_process=thinking_process,
-            created_at=now,
-        )
-        db.add(new_msg)
-
-        await db.commit()
-        return {
-            "id": str(new_msg.id),
-            "session_id": str(new_msg.session_id),
-            "role": new_msg.role,
-            "content": new_msg.content,
-            "citations": new_msg.citations,
-            "source_doc_ids": new_msg.source_doc_ids,
-            "reasoning_content": new_msg.reasoning_content,
-            "thinking_process": new_msg.thinking_process,
-            "created_at": new_msg.created_at.isoformat(),
-        }
-
-
 async def update_session(
     session_id: str,
     title: Optional[str] = None,
@@ -561,9 +479,6 @@ async def append_turn(
     return None
 
 
-add_message = append_message
-
-
 class ChatStore:
     create_session = staticmethod(create_session)
     list_sessions = staticmethod(list_sessions)
@@ -572,9 +487,7 @@ class ChatStore:
     get_messages = staticmethod(get_messages)
     get_authorized_messages = staticmethod(get_authorized_messages)
     build_authorized_history = staticmethod(build_authorized_history)
-    append_message = staticmethod(append_message)
     append_turn = staticmethod(append_turn)
-    add_message = staticmethod(append_message)
     update_session = staticmethod(update_session)
     delete_session = staticmethod(delete_session)
 
