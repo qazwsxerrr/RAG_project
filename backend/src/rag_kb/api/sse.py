@@ -37,9 +37,53 @@ redis.call('EXPIRE', KEYS[3], tonumber(ARGV[2]))
 return {epoch, id}
 """
 _RUNNING_REPLAY_EVENTS = frozenset({"pipeline_queued", "step_progress", "review_completed", "pipeline_resumed"})
-_TERMINAL_STATUSES = frozenset({IngestStatus.COMPLETED.value, IngestStatus.FAILED.value, "completed", "failed", "cancelled", "archived", "active"})
-# 仅压缩 completed/active/cancelled/archived，严禁复用含 failed 的 _TERMINAL_STATUSES，以保留失败重试与挂起审核/防重现场
-_COMPACTABLE_STATUSES = frozenset({IngestStatus.COMPLETED.value, "completed", "active", "cancelled", "archived"})
+COMPLETED_STATUSES = frozenset({IngestStatus.COMPLETED.value, "completed", "active"})
+TERMINAL_DB_STATUSES = frozenset({
+    IngestStatus.COMPLETED.value, IngestStatus.FAILED.value, "completed", "failed", "cancelled", "archived", "active",
+})
+# 仅压缩 completed/active/cancelled/archived，严禁复用含 failed 的 TERMINAL_DB_STATUSES，以保留失败重试与挂起审核/防重现场
+COMPACTABLE_STATUSES = frozenset({IngestStatus.COMPLETED.value, "completed", "active", "cancelled", "archived"})
+TERMINAL_SSE_EVENTS = frozenset({"pipeline_completed", "pipeline_failed", "pipeline_cancelled"})
+EVENT_TO_TERMINAL_STATUS = {
+    "pipeline_completed": IngestStatus.COMPLETED.value,
+    "pipeline_cancelled": "cancelled",
+    "pipeline_failed": IngestStatus.FAILED.value,
+}
+_TERMINAL_STATUSES = TERMINAL_DB_STATUSES
+_COMPACTABLE_STATUSES = COMPACTABLE_STATUSES
+
+
+def is_completed_status(status: Any) -> bool:
+    return str(status or "") in COMPLETED_STATUSES
+
+
+def is_terminal_status(status: Any) -> bool:
+    return str(status or "") in TERMINAL_DB_STATUSES
+
+
+def finalize_completed_steps(
+    steps: Sequence[Any],
+    *,
+    existing_steps: Optional[Sequence[Any]] = None,
+    was_human_reviewed: bool = False,
+) -> List[Any]:
+    """固化已完成流水线步骤：剥离 _pending_resume、保护第 7 步跳过/完成态并置第 11 步完成。"""
+    out = _strip_pending_resume_steps(steps)
+    n_steps = len(STEP_NAMES)
+    if len(out) != n_steps:
+        return out
+    has_existing = existing_steps is not None and len(existing_steps) == n_steps
+    if isinstance(out[6], dict):
+        if has_existing and isinstance(existing_steps[6], dict) and existing_steps[6].get("status") in ("skipped", "completed"):  # type: ignore[index]
+            if out[6].get("status") not in ("skipped", "completed"):
+                out[6]["status"] = existing_steps[6]["status"]  # type: ignore[index]
+                out[6]["error"] = None
+        elif not has_existing and not was_human_reviewed and out[6].get("status") == "waiting":
+            out[6]["status"] = "skipped"
+    if isinstance(out[10], dict):
+        out[10]["status"] = "completed"
+        out[10]["error"] = None
+    return out
 _COMPACT_SUMMARY_KEYS = frozenset({
     "doc_id", "tenant_id", "kb_id", "kb_name", "classification_level",
     "created_by", "uploader_clearance", "file_name", "file_hash",
@@ -118,7 +162,7 @@ def build_pipeline_snapshot(
 ) -> PipelineSnapshotResponse:
     """统一流水线状态快照构造单一事实源（供内存态与 DB/Checkpointer 恢复态共用）"""
     reviews = _normalize_review_items(doc_id, pending_reviews)
-    is_completed = overall_status in (IngestStatus.COMPLETED.value, "completed", "active")
+    is_completed = is_completed_status(overall_status)
     norm_status = IngestStatus.COMPLETED.value if overall_status == "active" else overall_status
     eff_step_idx = len(STEP_NAMES) if overall_status == "active" else _clamp_step(current_step_index)
     eff_step_name = STEP_NAMES[eff_step_idx - 1] if (overall_status == "active" or not current_step_name) else current_step_name
@@ -288,7 +332,7 @@ class IngestPipelineManager:
                 if self._subscribers.get(did) or did in self._active_states:
                     continue
                 last_evt = hist[-1].get("event") if hist and isinstance(hist[-1], dict) else None
-                if last_evt in ("pipeline_completed", "pipeline_failed", "pipeline_cancelled") or not hist:
+                if last_evt in TERMINAL_SSE_EVENTS or not hist:
                     stateless_terminal.append(did)
                 else:
                     stateless_other.append(did)
@@ -351,40 +395,78 @@ class IngestPipelineManager:
         if changed:
             self._event_history[doc_id] = compacted_hist
 
+    def evict_finished(self) -> None:
+        self._evict_finished_if_needed()
+
+    def converge_terminal_state(
+        self,
+        doc_id: str,
+        status: str,
+        *,
+        state: Optional[Dict[str, Any]] = None,
+        match_states: Tuple[Any, ...] = (),
+        match_statuses: Optional[frozenset[str]] = None,
+        evict: bool = True,
+    ) -> Optional[Dict[str, Any]]:
+        """统一收敛本地终态：对齐完成步序、清空临时路径、压缩摘要/历史强引用并按需 LRU 淘汰。"""
+        norm_status = IngestStatus.COMPLETED.value if status == "active" else status
+        if state is not None:
+            cur: Optional[Dict[str, Any]] = state
+            self._active_states[doc_id] = cur  # type: ignore[assignment]
+        else:
+            cur = self._active_states.get(doc_id)
+
+        matched = True
+        if cur is not None and (match_states or match_statuses is not None):
+            matched = (cur in match_states) or (
+                match_statuses is not None and cur.get("overall_status") in match_statuses
+            )
+
+        result = cur
+        if cur is not None and matched:
+            cur["overall_status"] = norm_status
+            if norm_status == IngestStatus.COMPLETED.value:
+                cur.update({
+                    "current_step_index": len(STEP_NAMES),
+                    "current_step_name": STEP_NAMES[-1],
+                    "error": None,
+                })
+            if norm_status in COMPACTABLE_STATUSES:
+                cur["temp_file_path"] = None
+                result = compact_terminal_state(cur)
+                self._active_states[doc_id] = result  # type: ignore[assignment]
+            self._active_states.move_to_end(doc_id)
+
+        if norm_status in COMPACTABLE_STATUSES and (cur is None or matched):
+            self._compact_local_history(doc_id)
+        if evict:
+            self._evict_finished_if_needed()
+        return result
+
     def compact_state(self, doc_id: str) -> Optional[Dict[str, Any]]:
         st = self._active_states.get(doc_id)
-        if st is None or st.get("overall_status") not in _COMPACTABLE_STATUSES:
+        if st is None or st.get("overall_status") not in COMPACTABLE_STATUSES:
             return st
-        compacted = compact_terminal_state(st)
-        self._active_states[doc_id] = compacted  # type: ignore[assignment]
-        self._active_states.move_to_end(doc_id)
-        self._compact_local_history(doc_id)
-        return compacted
+        return self.converge_terminal_state(doc_id, str(st.get("overall_status")), evict=False)
 
     def update_state(self, doc_id: str, state: IngestState):
-        if state.get("overall_status") in _COMPACTABLE_STATUSES:
-            self._active_states[doc_id] = compact_terminal_state(state)  # type: ignore[assignment]
-            self._compact_local_history(doc_id)
-        else:
-            state["file_bytes"] = None
-            self._active_states[doc_id] = state
+        if state.get("overall_status") in COMPACTABLE_STATUSES:
+            self.converge_terminal_state(doc_id, str(state["overall_status"]), state=state, evict=False)
+            return
+        state["file_bytes"] = None
+        self._active_states[doc_id] = state
         self._active_states.move_to_end(doc_id)
 
     def apply_external_terminal(self, doc_id: str, event_name: str, data: Optional[Dict[str, Any]] = None) -> None:
         """将跨进程经 DB 与世代核验通过的终态事件同步收敛到本进程内存缓存并压缩历史。"""
-        if event_name not in ("pipeline_completed", "pipeline_cancelled", "pipeline_failed"):
+        term_status = EVENT_TO_TERMINAL_STATUS.get(event_name)
+        if term_status is None:
             return
         payload = data if isinstance(data, dict) else {}
         state = self._active_states.get(doc_id)
         if state is not None:
             apply_sse_event_to_state(state, event_name, payload)
-            if event_name in ("pipeline_completed", "pipeline_cancelled"):
-                if event_name == "pipeline_completed":
-                    state.update({"current_step_index": len(STEP_NAMES), "current_step_name": STEP_NAMES[-1], "error": None})
-                self.compact_state(doc_id)
-        elif event_name in ("pipeline_completed", "pipeline_cancelled"):
-            self._compact_local_history(doc_id)
-        self._evict_finished_if_needed()
+        self.converge_terminal_state(doc_id, term_status, evict=True)
 
     async def broadcast(self, doc_id: str, event_name: str, data: Dict[str, Any]):
         """通过单次 Redis Lua 原子世代+编号+追加桥接跨进程 SSE 回放，并向本进程订阅者发送纯唤醒信号"""
@@ -426,14 +508,13 @@ class IngestPipelineManager:
         state = self._active_states.get(doc_id)
         if state:
             apply_sse_event_to_state(state, event_name, data)
-            if event_name in ("pipeline_completed", "pipeline_cancelled"):
-                self.compact_state(doc_id)
-        elif event_name in ("pipeline_completed", "pipeline_cancelled"):
-            self._compact_local_history(doc_id)
+        term_status = EVENT_TO_TERMINAL_STATUS.get(event_name)
+        if term_status is not None:
+            self.converge_terminal_state(doc_id, term_status, evict=False)
         for wake_evt in list(self._subscribers.get(doc_id, [])):
             wake_evt.set()
-        if event_name in ("pipeline_completed", "pipeline_failed", "pipeline_cancelled"):
-            self._evict_finished_if_needed()
+        if term_status is not None:
+            self.evict_finished()
 
     def subscribe(self, doc_id: str) -> asyncio.Event:
         wake_evt = asyncio.Event()
@@ -626,8 +707,8 @@ async def recover_pipeline_from_db_and_checkpoint(
         return doc, kb, eff_level, running_state  # type: ignore[return-value]
 
     if state is None:
-        if doc.overall_status in _COMPACTABLE_STATUSES:
-            pipeline_manager._compact_local_history(norm_doc_id)
+        if doc.overall_status in COMPACTABLE_STATUSES:
+            pipeline_manager.converge_terminal_state(norm_doc_id, doc.overall_status, evict=False)
         return doc, kb, eff_level, None
     _sync_doc_meta(state, doc, kb)
     step_idx = len(STEP_NAMES) if doc.overall_status == "active" else _clamp_step(doc.current_step_index)
@@ -640,6 +721,6 @@ async def recover_pipeline_from_db_and_checkpoint(
         step_err = next((s.get("error") for s in state["steps"] if isinstance(s, dict) and s.get("error")), None)
         if step_err:
             state["error"] = step_err
-    if state.get("overall_status") in _COMPACTABLE_STATUSES:
-        state = pipeline_manager.compact_state(norm_doc_id)  # type: ignore[assignment]
+    if state.get("overall_status") in COMPACTABLE_STATUSES:
+        state = pipeline_manager.converge_terminal_state(norm_doc_id, str(state["overall_status"]), evict=False)  # type: ignore[assignment]
     return doc, kb, eff_level, state

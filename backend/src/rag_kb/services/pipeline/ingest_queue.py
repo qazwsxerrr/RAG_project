@@ -9,7 +9,7 @@ import anyio
 from langgraph.types import Command
 from sqlalchemy import select
 
-from rag_kb.api.sse import pipeline_manager
+from rag_kb.api.sse import finalize_completed_steps, is_completed_status, pipeline_manager
 from rag_kb.core.config import settings
 from rag_kb.core.constants import IngestStatus, STEP_NAMES
 from rag_kb.core.logging.context import get_request_id, reset_trace_context, set_trace_context
@@ -530,20 +530,11 @@ class RedisIngestQueueService:
             if not doc or doc.overall_status in ("cancelled", "archived"):
                 return
             if doc.overall_status == "active":
-                if overall_status in (IngestStatus.COMPLETED.value, "completed", "active"):
+                if is_completed_status(overall_status):
                     if steps is not None:
-                        merged_steps = clear_pending_resume_decision(steps)
                         existing_steps = doc.pipeline_steps if isinstance(doc.pipeline_steps, list) and len(doc.pipeline_steps) == 11 else None
-                        if existing_steps is not None and isinstance(merged_steps, list) and len(merged_steps) == 11:
-                            merged_steps = [dict(s) if isinstance(s, dict) else s for s in merged_steps]
-                            if isinstance(existing_steps[6], dict) and existing_steps[6].get("status") in ("skipped", "completed"):
-                                if isinstance(merged_steps[6], dict) and merged_steps[6].get("status") not in ("skipped", "completed"):
-                                    merged_steps[6]["status"] = existing_steps[6]["status"]
-                                    merged_steps[6]["error"] = None
-                            if isinstance(merged_steps[10], dict) and merged_steps[10].get("status") != "completed":
-                                merged_steps[10]["status"] = "completed"
-                                merged_steps[10]["error"] = None
-                        doc.pipeline_steps, doc.current_step_index = merged_steps, 11
+                        doc.pipeline_steps = finalize_completed_steps(steps, existing_steps=existing_steps)
+                        doc.current_step_index = 11
                         await session.commit()
                     elif extract_pending_resume_decision(doc.pipeline_steps) is not None:
                         doc.pipeline_steps = clear_pending_resume_decision(doc.pipeline_steps)
@@ -577,9 +568,6 @@ class RedisIngestQueueService:
                 if evt_name == "duplicate_warning":
                     interrupted_state, deferred_event = (IngestStatus.DUPLICATE_WARNING.value, 11, STEP_NAMES[10]), ("duplicate_warning", dict(chunk))
                     continue
-                if evt_name == "pipeline_completed":
-                    interrupted_state, deferred_event = None, ("pipeline_completed", dict(chunk))
-                    continue
                 await pipeline_manager.broadcast(doc_id, evt_name, chunk)
             elif mode == "values" and isinstance(chunk, dict):
                 interrupts = chunk.get("__interrupt__")
@@ -607,21 +595,25 @@ class RedisIngestQueueService:
             if deferred_event and deferred_event[0] == "review_required" and deferred_event[1].get("pending_reviews") and not latest_state.get("pending_reviews"):
                 latest_state["pending_reviews"] = deferred_event[1]["pending_reviews"]
             doc_exists = await self._update_mem_state_with_db_truth(doc_id, latest_state)
-            if doc_exists:
-                if (
-                    deferred_event is None
-                    and not interrupted_state
-                    and str(latest_state.get("overall_status") or "") in (IngestStatus.COMPLETED.value, "completed", "active")
-                    and not latest_state.get("error")
-                ):
-                    deferred_event = self._build_completed_event(doc_id, latest_state)
-                elif deferred_event is not None and deferred_event[0] == "pipeline_completed":
-                    refreshed_payload = dict(deferred_event[1])
-                    for meta_key in ("kb_id", "classification_level", "version"):
-                        if latest_state.get(meta_key) is not None:
-                            refreshed_payload[meta_key] = latest_state[meta_key]
-                    deferred_event = ("pipeline_completed", refreshed_payload)
+            if doc_exists and (
+                deferred_event is None
+                and not interrupted_state
+                and is_completed_status(latest_state.get("overall_status"))
+                and not latest_state.get("error")
+            ):
+                deferred_event = self._build_completed_event(doc_id, latest_state)
         return (latest_state or pipeline_manager.get_state(doc_id) or fallback_state), (deferred_event if doc_exists else None)
+
+    async def _finalize_and_resolve_deferred_event(
+        self, doc_id: str, final_state: Dict[str, Any], pending_evt: Optional[Tuple[str, Dict[str, Any]]]
+    ) -> Optional[Tuple[str, Dict[str, Any]]]:
+        await self._finalize_post_graph_state(doc_id, final_state)
+        final_after = pipeline_manager.get_state(doc_id) or final_state or {}
+        if pending_evt is not None and pending_evt[0] == "pipeline_completed" and (
+            str(final_after.get("overall_status") or "") == IngestStatus.FAILED.value or final_after.get("error")
+        ):
+            return None
+        return pending_evt
 
     async def _finalize_post_graph_state(self, doc_id: str, fallback_state: Dict[str, Any]) -> None:
         final_state = pipeline_manager.get_state(doc_id) or fallback_state or {}
@@ -637,17 +629,11 @@ class RedisIngestQueueService:
             await self._sync_db_pipeline_state(doc_id, IngestStatus.DUPLICATE_WARNING.value, 11, final_state.get("steps"))
             return
 
-        is_completed = final_status in (IngestStatus.COMPLETED.value, "completed", "active")
+        is_completed = is_completed_status(final_status)
         if not is_completed:
             db_status = await self._get_db_doc_status(doc_id)
             if db_status in ("cancelled", "archived"):
-                mem_st = pipeline_manager.get_state(doc_id)
-                if mem_st is not None:
-                    mem_st["overall_status"] = db_status
-                    pipeline_manager.compact_state(doc_id)
-                else:
-                    pipeline_manager._compact_local_history(doc_id)
-                pipeline_manager._evict_finished_if_needed()
+                pipeline_manager.converge_terminal_state(doc_id, db_status, evict=True)
                 return
             is_completed = db_status == "active"
         if is_completed:
@@ -674,23 +660,13 @@ class RedisIngestQueueService:
                     except Exception as ckpt_err:
                         logger.warning("[IngestQueue] 完成收尾清理 Checkpoint 失败 (doc_id=%s): %s", doc_id, type(ckpt_err).__name__)
                 finally:
-                    mem_st = pipeline_manager.get_state(doc_id)
-                    if mem_st is not None and (
-                        mem_st is final_state
-                        or mem_st is fallback_state
-                        or mem_st.get("overall_status") in ("running", "completed", "active")
-                    ):
-                        mem_st.update({
-                            "overall_status": IngestStatus.COMPLETED.value,
-                            "current_step_index": 11,
-                            "current_step_name": STEP_NAMES[10],
-                            "error": None,
-                            "temp_file_path": None,
-                        })
-                        pipeline_manager.compact_state(doc_id)
-                    elif mem_st is None:
-                        pipeline_manager._compact_local_history(doc_id)
-                    pipeline_manager._evict_finished_if_needed()
+                    pipeline_manager.converge_terminal_state(
+                        doc_id,
+                        IngestStatus.COMPLETED.value,
+                        match_states=(final_state, fallback_state),
+                        match_statuses=frozenset({"running", "completed", "active"}),
+                        evict=True,
+                    )
             return
 
         step = final_state.get("failed_step") or final_state.get("current_step_index", 1)
@@ -761,7 +737,7 @@ class RedisIngestQueueService:
                     merged_status = str(merged_after.get("overall_status") or merged.get("overall_status") or "")
                     if merged_status == IngestStatus.DUPLICATE_WARNING.value:
                         return self._build_duplicate_warning_event(norm_doc_id, merged_after)
-                    if merged_status in (IngestStatus.COMPLETED.value, "completed", "active") and not merged_after.get("error"):
+                    if is_completed_status(merged_status) and not merged_after.get("error"):
                         return self._build_completed_event(norm_doc_id, merged_after)
                     return None
 
@@ -880,13 +856,7 @@ class RedisIngestQueueService:
                     pipeline_manager.update_state(norm_doc_id, work_state)
                     await pipeline_manager.broadcast(norm_doc_id, "pipeline_resumed", {"doc_id": norm_doc_id, "from_step": eff_start_step, "message": resume_message})
                     final_state, pending_evt = await self._stream_graph_and_merge(norm_doc_id, actual_input, work_state, preserve_keys=preserve_keys)
-                    await self._finalize_post_graph_state(norm_doc_id, final_state)
-                    final_after = pipeline_manager.get_state(norm_doc_id) or final_state or {}
-                    if pending_evt is not None and pending_evt[0] == "pipeline_completed" and (
-                        str(final_after.get("overall_status") or "") == IngestStatus.FAILED.value or final_after.get("error")
-                    ):
-                        return None
-                    return pending_evt
+                    return await self._finalize_and_resolve_deferred_event(norm_doc_id, final_state, pending_evt)
                 except Exception as err:
                     if work_state is not None:
                         work_state["resume_from_step"] = None
@@ -1051,12 +1021,7 @@ class RedisIngestQueueService:
                         retry_res = await _handle_transient_retry(final_state, str(err_msg or ""), log_retry=True)
                         if retry_res is not None:
                             return retry_res
-                    await self._finalize_post_graph_state(doc_id, final_state)
-                    final_after = pipeline_manager.get_state(doc_id) or final_state or {}
-                    if pending_evt is not None and pending_evt[0] == "pipeline_completed" and (
-                        str(final_after.get("overall_status") or "") == IngestStatus.FAILED.value or final_after.get("error")
-                    ):
-                        pending_evt = None
+                    pending_evt = await self._finalize_and_resolve_deferred_event(doc_id, final_state, pending_evt)
                     return ("done", pending_evt, None)
                 except Exception as err:
                     state["resume_from_step"] = None

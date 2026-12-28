@@ -314,6 +314,7 @@ async def test_02_completed_and_cancelled_ingest_compacts_large_objects_without_
             st_failed, _ = _make_heavy_state(doc_failed_id, IngestStatus.FAILED.value, None)
             pipeline_manager.update_state(str(doc_failed_id), st_failed)
             assert pipeline_manager.compact_state(str(doc_failed_id)) is st_failed
+            assert pipeline_manager.converge_terminal_state(str(doc_failed_id), IngestStatus.FAILED.value, evict=False) is st_failed
             kept_failed = pipeline_manager.get_state(str(doc_failed_id))
             assert kept_failed is not None and len(kept_failed["dense_embeddings"]) == 4 and len(kept_failed["raw_chunks"]) == 4
             assert can_safely_jump_to_step(kept_failed, 11) is True
@@ -385,7 +386,7 @@ async def test_02_completed_and_cancelled_ingest_compacts_large_objects_without_
                 old_limit = pipeline_manager._max_completed_history
                 pipeline_manager._max_completed_history = 0
                 try:
-                    pipeline_manager._evict_finished_if_needed()
+                    pipeline_manager.evict_finished()
                 finally:
                     pipeline_manager._max_completed_history = old_limit
                 assert pipeline_manager.get_state(str(doc_cancel_err_id)) is None
@@ -443,7 +444,7 @@ async def test_02_completed_and_cancelled_ingest_compacts_large_objects_without_
                 old_limit = pipeline_manager._max_completed_history
                 pipeline_manager._max_completed_history = 0
                 try:
-                    pipeline_manager._evict_finished_if_needed()
+                    pipeline_manager.evict_finished()
                 finally:
                     pipeline_manager._max_completed_history = old_limit
                 assert pipeline_manager.get_state(lag_ce_s) is None
@@ -486,7 +487,7 @@ async def test_02_completed_and_cancelled_ingest_compacts_large_objects_without_
                     old_limit = pipeline_manager._max_completed_history
                     pipeline_manager._max_completed_history = 0
                     try:
-                        pipeline_manager._evict_finished_if_needed()
+                        pipeline_manager.evict_finished()
                     finally:
                         pipeline_manager._max_completed_history = old_limit
                     assert pipeline_manager.get_state(xp_s) is None
@@ -528,7 +529,7 @@ async def test_02_completed_and_cancelled_ingest_compacts_large_objects_without_
                         bounded_mgr.register_pipeline(did, d_st)
                         d_st["overall_status"] = IngestStatus.COMPLETED.value
                         bounded_mgr.compact_state(did)
-                        bounded_mgr._evict_finished_if_needed()
+                        bounded_mgr.evict_finished()
                         await bounded_mgr.broadcast(did, "pipeline_completed", {"doc_id": did})
                     assert len(bounded_mgr._active_states) == 1 and rev_keep_id in bounded_mgr._active_states
                     assert len(bounded_mgr._event_history) == 1 and rev_keep_id in bounded_mgr._event_history
@@ -538,6 +539,10 @@ async def test_02_completed_and_cancelled_ingest_compacts_large_objects_without_
                 finally:
                     for did in (rev_keep_id, *done_ids):
                         await bounded_mgr.remove_pipeline_async(did)
+
+                # 2j-2. StoreNode 不直接发早产 pipeline_completed
+                store_src = (Path(__file__).resolve().parents[1] / "src" / "rag_kb" / "nodes" / "store.py").read_text(encoding="utf-8")
+                assert "pipeline_completed" not in store_src
 
                 # 2k. 临时目录 Path.is_dir() 抛 OSError 时文件清理仅执行 1 次、不跳过 Checkpoint 删除且不覆盖外层 CancelledError
                 from rag_kb.services.pipeline import ingest_queue as iq_mod

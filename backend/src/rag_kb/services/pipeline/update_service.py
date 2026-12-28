@@ -6,6 +6,7 @@ from typing import Any, Dict, List, Optional
 from sqlalchemy import delete, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from rag_kb.api.sse import finalize_completed_steps
 from rag_kb.db.models import Document, DocumentChunk, DocumentReviewItem, KnowledgeBase
 from rag_kb.services.pipeline.chunker import RawChunkData
 
@@ -163,15 +164,7 @@ class BlueGreenUpdateService:
                 else doc.pipeline_steps
             )
             if isinstance(src_steps, list) and len(src_steps) == 11:
-                finalized_steps = [dict(s) if isinstance(s, dict) else s for s in src_steps]
-                if isinstance(finalized_steps[0], dict) and "_pending_resume" in finalized_steps[0]:
-                    finalized_steps[0].pop("_pending_resume", None)
-                if isinstance(finalized_steps[6], dict) and not was_human_reviewed and finalized_steps[6].get("status") == "waiting":
-                    finalized_steps[6]["status"] = "skipped"
-                if isinstance(finalized_steps[10], dict):
-                    finalized_steps[10]["status"] = "completed"
-                    finalized_steps[10]["error"] = None
-                doc.pipeline_steps = finalized_steps
+                doc.pipeline_steps = finalize_completed_steps(src_steps, was_human_reviewed=was_human_reviewed)
             if old_doc is not None:
                 old_doc.overall_status, old_doc.is_active = "archived", False
                 logger.info("【蓝绿无损切换完成】旧版 (v%s, id=%s) -> archived，新版 (v%s, id=%s) -> active", old_doc.version, old_doc_id, target_version, doc_id)

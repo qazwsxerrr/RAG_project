@@ -296,19 +296,6 @@ class StoreNode(BaseNode):
         state["classification_level"] = eff_doc_level
         state["overall_status"] = IngestStatus.COMPLETED.value
 
-        if writer and callable(writer):
-            writer({
-                "event": "pipeline_completed",
-                "doc_id": doc_id,
-                "kb_id": str(kb_obj.id),
-                "classification_level": eff_doc_level,
-                "file_name": file_name,
-                "status": "completed",
-                "chunk_count": len(raw_chunks),
-                "version": target_version,
-                "message": "文档处理完成，已正式入库",
-            })
-
         return state
 
 

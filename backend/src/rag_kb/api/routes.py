@@ -21,7 +21,10 @@ from rag_kb.api.schemas import (
     PipelineSnapshotResponse, RetryPipelineRequest, ReviewSubmitRequest,
     StreamTicketRequest, StreamTicketResponse,
 )
-from rag_kb.api.sse import format_sse, pipeline_manager, recover_pipeline_from_db_and_checkpoint
+from rag_kb.api.sse import (
+    COMPLETED_STATUSES, TERMINAL_DB_STATUSES, TERMINAL_SSE_EVENTS,
+    format_sse, is_terminal_status, pipeline_manager, recover_pipeline_from_db_and_checkpoint,
+)
 from rag_kb.core.authz import (
     apply_document_authz_join_and_filter, assert_doc_access, audit_high_classification_read,
     get_kb_max_clearance, list_accessible_kbs, resolve_authorized_target_kb, validate_requested_kb_ids,
@@ -51,11 +54,9 @@ _RANGE_HEADER_RE = re.compile(r"^bytes=(\d*)-(\d*)$")
 _ACTIVE_EVENT_STATUSES = frozenset({
     IngestStatus.QUEUED.value, "queued", "running", IngestStatus.REVIEW.value, IngestStatus.DUPLICATE_WARNING.value,
 })
-_TERMINAL_SSE_EVENTS = frozenset({"pipeline_completed", "pipeline_failed", "pipeline_cancelled"})
 _RESTART_SSE_EVENTS = frozenset({"pipeline_queued", "pipeline_resumed"})
-_TERMINAL_DB_STATUSES = frozenset({"active", "completed", "failed", "cancelled", "archived"})
 _TERMINAL_EVENT_TO_DB_STATUSES = {
-    "pipeline_completed": frozenset({"active", "completed"}),
+    "pipeline_completed": COMPLETED_STATUSES,
     "pipeline_failed": frozenset({IngestStatus.FAILED.value, "failed"}),
     "pipeline_cancelled": frozenset({"cancelled", "archived"}),
 }
@@ -532,28 +533,28 @@ async def stream_pipeline_events(
                     snapshot = await build_core_document_status_snapshot(db=snap_db, user=user, doc_id=norm_doc_id)
             except HTTPException:
                 return None, True
-            is_terminal = snapshot.overall_status in ("active", "completed", "failed", "cancelled", "archived")
+            is_terminal = is_terminal_status(snapshot.overall_status)
             return format_sse("initial_state", snapshot.model_dump(), sync_id), is_terminal
 
         async def _check_terminal_event_superseded(
             evt_name: str, later_in_batch: List[Dict[str, Any]], poll_since_id: int
         ) -> Tuple[bool, List[Dict[str, Any]]]:
-            if any(e.get("event") in _RESTART_SSE_EVENTS or e.get("event") in _TERMINAL_SSE_EVENTS for e in later_in_batch):
+            if any(e.get("event") in _RESTART_SSE_EVENTS or e.get("event") in TERMINAL_SSE_EVENTS for e in later_in_batch):
                 return True, []
             latest_status = await _get_latest_db_status()
-            allowed_statuses = _TERMINAL_EVENT_TO_DB_STATUSES.get(evt_name, _TERMINAL_DB_STATUSES)
+            allowed_statuses = _TERMINAL_EVENT_TO_DB_STATUSES.get(evt_name, TERMINAL_DB_STATUSES)
             if latest_status is None or latest_status not in allowed_statuses:
                 return True, []
             _, _, next_resync, next_evts = await pipeline_manager.poll_events_async(
                 norm_doc_id, since_id=poll_since_id, expected_epoch=stream_epoch,
             )
-            if next_resync or any(e.get("event") in _RESTART_SSE_EVENTS or e.get("event") in _TERMINAL_SSE_EVENTS for e in next_evts):
+            if next_resync or any(e.get("event") in _RESTART_SSE_EVENTS or e.get("event") in TERMINAL_SSE_EVENTS for e in next_evts):
                 return True, []
             return False, next_evts
 
         async def _is_db_terminal_idle() -> bool:
             latest_status = await _get_latest_db_status()
-            if latest_status is None or latest_status not in _TERMINAL_DB_STATUSES:
+            if latest_status is None or latest_status not in TERMINAL_DB_STATUSES:
                 return False
             _, _, next_resync, next_evts = await pipeline_manager.poll_events_async(
                 norm_doc_id, since_id=last_sent_id, expected_epoch=stream_epoch,
@@ -567,7 +568,7 @@ async def stream_pipeline_events(
                 if evt_id <= last_sent_id:
                     continue
                 evt_name = evt["event"]
-                if evt_name in _TERMINAL_SSE_EVENTS:
+                if evt_name in TERMINAL_SSE_EVENTS:
                     later_in_batch = events[idx + 1:]
                     poll_since_id = max([last_sent_id, evt_id] + [int(e["id"]) for e in later_in_batch])
                     superseded, extra_trailing = await _check_terminal_event_superseded(
@@ -701,7 +702,7 @@ async def stream_pipeline_events(
                     idle_ticks += 1
                     if idle_ticks % 3 == 0:
                         latest_status = await _get_latest_db_status()
-                        if latest_status is not None and latest_status in _TERMINAL_DB_STATUSES:
+                        if latest_status is not None and latest_status in TERMINAL_DB_STATUSES:
                             handled, should_return, frames = await _poll_once()
                             for frame in frames:
                                 yield frame
@@ -1001,9 +1002,7 @@ async def resolve_duplicate(
                 logger.warning("[ResolveDuplicate] 取消入库清理临时文件失败 (doc_id=%s): %s", norm_doc_id, type(tmp_err).__name__)
             await delete_doc_checkpoint(norm_doc_id)
         finally:
-            state["temp_file_path"] = None
-            state["overall_status"] = "cancelled"
-            pipeline_manager.update_state(norm_doc_id, state)
+            pipeline_manager.converge_terminal_state(norm_doc_id, "cancelled", state=state, evict=True)
         await pipeline_manager.broadcast(norm_doc_id, "pipeline_cancelled", {"doc_id": norm_doc_id, "message": "用户取消重复文档入库"})
         return DuplicateResolveResponse(doc_id=norm_doc_id, status="cancelled", message="已取消入库")
 
