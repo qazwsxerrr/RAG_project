@@ -26,7 +26,8 @@ from rag_kb.db.models import (
     UserDepartment,
     UserRoleAssignment,
 )
-from rag_kb.db.session import AsyncSessionLocal, _split_sql_statements, init_db
+from rag_kb.db import session as session_mod
+from rag_kb.db.session import AsyncSessionLocal, init_db
 from rag_kb.graph.edges import can_safely_jump_to_step
 from rag_kb.utils import tokenize
 from rag_search.channels import bm25 as bm25_channel
@@ -116,11 +117,8 @@ async def test_01_pg_search_migration_idempotent_no_tantivy_and_explain_plan():
     bm25_src = (Path(__file__).resolve().parents[1] / "src" / "rag_search" / "channels" / "bm25.py").read_text(encoding="utf-8")
     assert "tantivy" not in bm25_src.lower()
 
-    # 校验 SQL 拆分器跳过纯注释尾段并保留函数体内的 :foo
-    assert _split_sql_statements("SELECT 1;\n-- trailing comment\n/* block */") == ["SELECT 1"]
-    assert _split_sql_statements("CREATE FUNCTION f() RETURNS text AS $fn$ SELECT ':foo'; $fn$ LANGUAGE sql;") == [
-        "CREATE FUNCTION f() RETURNS text AS $fn$ SELECT ':foo'; $fn$ LANGUAGE sql"
-    ]
+    # 校验手写 SQL 拆分器已移除，改为驱动原生多语句执行
+    assert not hasattr(session_mod, "_split_sql_statements")
     # 校验 bm25_text 已标记 deferred=True，普通 select(DocumentChunk) 不回传拼接全文
     assert "rag_document_chunks.bm25_text" not in str(select(DocumentChunk).compile())
     # 校验旧 FTS 分词入口已移除，稀疏向量提取仍正常工作
@@ -133,9 +131,12 @@ async def test_01_pg_search_migration_idempotent_no_tantivy_and_explain_plan():
         11,
     ) is True
 
-    # 幂等执行两次 init_db()
+    # 幂等执行两次 init_db()，并验证常规重启对四张业务表零写入冲突锁（不阻塞 ROW EXCLUSIVE 事务）
     await init_db()
-    await init_db()
+    async with AsyncSessionLocal() as lock_db:
+        await lock_db.execute(text("LOCK TABLE rag_document_chunks, rag_documents, knowledge_bases, kb_grants IN ROW EXCLUSIVE MODE;"))
+        await asyncio.wait_for(init_db(), timeout=3.0)
+        await lock_db.rollback()
 
     async with AsyncSessionLocal() as db:
         ext_ver = (await db.execute(text("SELECT extversion FROM pg_extension WHERE extname = 'pg_search'"))).scalar_one_or_none()

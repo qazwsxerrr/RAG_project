@@ -3,6 +3,7 @@
 严格连接真实 PostgreSQL 16 + pgvector，绝不降级。
 """
 
+import hashlib
 import uuid
 from pathlib import Path
 from typing import AsyncGenerator, List, Optional, Tuple
@@ -235,149 +236,22 @@ async def seed_tenant_defaults(session: AsyncSession, tenant_id: str) -> None:
                 ))
 
 
-def _split_sql_statements(sql_text: str) -> List[str]:
-    """按顶层分号安全拆分 SQL 脚本（跳过注释、处理 E'...'/'...' 字符串与 $tag$...$tag$ 函数体）。"""
-    statements: List[str] = []
-    buf: List[str] = []
-    i, n = 0, len(sql_text)
-    in_single = False
-    in_escape_single = False
-    in_line_comment = False
-    in_block_comment = False
-    dollar_tag: Optional[str] = None
-
-    while i < n:
-        ch = sql_text[i]
-        nxt = sql_text[i + 1] if i + 1 < n else ""
-
-        if in_line_comment:
-            if ch == "\n":
-                in_line_comment = False
-                if buf:
-                    buf.append(" ")
-            i += 1
-            continue
-
-        if in_block_comment:
-            if ch == "*" and nxt == "/":
-                in_block_comment = False
-                if buf:
-                    buf.append(" ")
-                i += 2
-                continue
-            i += 1
-            continue
-
-        if dollar_tag is not None:
-            if sql_text.startswith(dollar_tag, i):
-                buf.append(dollar_tag)
-                i += len(dollar_tag)
-                dollar_tag = None
-                continue
-            buf.append(ch)
-            i += 1
-            continue
-
-        if in_escape_single:
-            if ch == "\\" and i + 1 < n:
-                buf.append(sql_text[i : i + 2])
-                i += 2
-                continue
-            buf.append(ch)
-            if ch == "'" and nxt == "'":
-                buf.append(nxt)
-                i += 2
-                continue
-            if ch == "'":
-                in_escape_single = False
-            i += 1
-            continue
-
-        if in_single:
-            buf.append(ch)
-            if ch == "'" and nxt == "'":
-                buf.append(nxt)
-                i += 2
-                continue
-            if ch == "'":
-                in_single = False
-            i += 1
-            continue
-
-        if ch == "-" and nxt == "-":
-            in_line_comment = True
-            i += 2
-            continue
-        if ch == "/" and nxt == "*":
-            in_block_comment = True
-            i += 2
-            continue
-        if ch == "'":
-            prev = sql_text[i - 1] if i > 0 else ""
-            prev2 = sql_text[i - 2] if i > 1 else ""
-            buf.append(ch)
-            if prev in ("E", "e") and not (prev2.isalnum() or prev2 == "_"):
-                in_escape_single = True
-            else:
-                in_single = True
-            i += 1
-            continue
-        if ch == "$":
-            end_dollar = sql_text.find("$", i + 1)
-            if end_dollar != -1:
-                tag = sql_text[i : end_dollar + 1]
-                inner = tag[1:-1]
-                if inner == "" or (inner[0].isalpha() or inner[0] == "_") and all(c.isalnum() or c == "_" for c in inner):
-                    buf.append(tag)
-                    dollar_tag = tag
-                    i = end_dollar + 1
-                    continue
-        if ch == ";":
-            stmt = "".join(buf).strip()
-            if stmt:
-                statements.append(stmt)
-            buf = []
-            i += 1
-            continue
-
-        buf.append(ch)
-        i += 1
-
-    tail = "".join(buf).strip()
-    if tail:
-        statements.append(tail)
-    return statements
-
-
 _BM25_MIGRATION_PATH = Path(__file__).resolve().parents[3] / "migrations" / "001_pg_search_bm25.sql"
-
-
-async def init_db():
-    """初始化数据库扩展、数据表结构、HNSW/ParadeDB BM25 混合索引及默认租户权限基座"""
-    if not _BM25_MIGRATION_PATH.is_file():
-        raise FileNotFoundError(f"缺少 pg_search BM25 迁移脚本: {_BM25_MIGRATION_PATH}")
-    bm25_sql = _BM25_MIGRATION_PATH.read_text(encoding="utf-8")
-    bm25_statements = _split_sql_statements(bm25_sql)
-
-    async with engine.begin() as conn:
-        await conn.execute(text("SELECT pg_advisory_xact_lock(728190341);"))
-        await conn.execute(text("CREATE EXTENSION IF NOT EXISTS vector;"))
-        await conn.execute(text("CREATE EXTENSION IF NOT EXISTS pgcrypto;"))
-        await conn.execute(text("CREATE EXTENSION IF NOT EXISTS pg_search;"))
-        await conn.run_sync(Base.metadata.create_all)
-        await conn.execute(text(
-            "CREATE INDEX IF NOT EXISTS idx_docs_title_embedding "
-            "ON rag_documents USING hnsw (title_embedding vector_cosine_ops);"
-        ))
-        await conn.execute(text(
-            "CREATE INDEX IF NOT EXISTS idx_chunks_dense "
-            "ON rag_document_chunks USING hnsw (dense_embedding vector_cosine_ops) "
-            "WITH (m = 16, ef_construction = 64);"
-        ))
-        await conn.execute(text(
-            "ALTER TABLE kb_grants DROP CONSTRAINT IF EXISTS uq_kb_grants_rule;"
-        ))
-        await conn.execute(text("""
+_CUSTOM_INDEX_DDL = (
+    (
+        "idx_docs_title_embedding",
+        "CREATE INDEX IF NOT EXISTS idx_docs_title_embedding "
+        "ON rag_documents USING hnsw (title_embedding vector_cosine_ops);",
+    ),
+    (
+        "idx_chunks_dense",
+        "CREATE INDEX IF NOT EXISTS idx_chunks_dense "
+        "ON rag_document_chunks USING hnsw (dense_embedding vector_cosine_ops) "
+        "WITH (m = 16, ef_construction = 64);",
+    ),
+    (
+        "uq_kb_grants_rule_scoped",
+        """
             CREATE UNIQUE INDEX IF NOT EXISTS uq_kb_grants_rule_scoped
             ON kb_grants (
                 tenant_id,
@@ -388,9 +262,56 @@ async def init_db():
                 action,
                 effect
             );
-        """))
-        for stmt in bm25_statements:
-            await conn.exec_driver_sql(stmt)
+        """,
+    ),
+)
+_BM25_TRIGGER_NAMES = (
+    "trg_chunks_sync_bm25_text",
+    "trg_docs_sync_bm25_text",
+    "trg_kb_sync_bm25_text",
+)
+
+
+async def init_db():
+    """初始化数据库扩展、数据表结构、HNSW/ParadeDB BM25 混合索引及默认租户权限基座"""
+    if not _BM25_MIGRATION_PATH.is_file():
+        raise FileNotFoundError(f"缺少 pg_search BM25 初始化脚本: {_BM25_MIGRATION_PATH}")
+    bm25_sql = _BM25_MIGRATION_PATH.read_text(encoding="utf-8")
+    bm25_hash = f"sha256:{hashlib.sha256(bm25_sql.encode('utf-8')).hexdigest()[:16]}"
+
+    async with engine.begin() as conn:
+        await conn.execute(text("SELECT pg_advisory_xact_lock(728190341);"))
+        await conn.execute(text("CREATE EXTENSION IF NOT EXISTS vector;"))
+        await conn.execute(text("CREATE EXTENSION IF NOT EXISTS pgcrypto;"))
+        await conn.execute(text("CREATE EXTENSION IF NOT EXISTS pg_search;"))
+        await conn.run_sync(Base.metadata.create_all)
+
+        existing_indexes = set((await conn.execute(text(
+            "SELECT indexname FROM pg_indexes "
+            "WHERE schemaname = current_schema() "
+            "AND indexname IN ('idx_docs_title_embedding', 'idx_chunks_dense', 'uq_kb_grants_rule_scoped')"
+        ))).scalars().all())
+        for idx_name, idx_ddl in _CUSTOM_INDEX_DDL:
+            if idx_name not in existing_indexes:
+                await conn.execute(text(idx_ddl))
+
+        bm25_meta = (await conn.execute(text("""
+            SELECT
+                obj_description(to_regclass('idx_chunks_bm25'), 'pg_class') AS idx_comment,
+                (
+                    SELECT COUNT(*)
+                    FROM pg_trigger t
+                    JOIN pg_class c ON c.oid = t.tgrelid
+                    JOIN pg_namespace n ON n.oid = c.relnamespace
+                    WHERE NOT t.tgisinternal
+                      AND n.nspname = current_schema()
+                      AND t.tgname IN ('trg_chunks_sync_bm25_text', 'trg_docs_sync_bm25_text', 'trg_kb_sync_bm25_text')
+                ) AS trg_count
+        """))).one()
+        if bm25_meta.idx_comment != bm25_hash or bm25_meta.trg_count != len(_BM25_TRIGGER_NAMES):
+            raw_conn = await conn.get_raw_connection()
+            await raw_conn.driver_connection.execute(bm25_sql)
+            await conn.exec_driver_sql(f"COMMENT ON INDEX idx_chunks_bm25 IS '{bm25_hash}';")
 
     async with AsyncSessionLocal() as session:
         await seed_tenant_defaults(session, settings.DEFAULT_TENANT_ID)

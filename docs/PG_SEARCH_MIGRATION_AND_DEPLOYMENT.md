@@ -9,7 +9,7 @@
 - **其他必需扩展**：`pgvector`（镜像内置 `0.8.7`）、`pgcrypto`
 - **`postgresql.conf`**：`shared_preload_libraries` 必须包含 `pg_search`（更改后需重启 PostgreSQL）。
 
-> **重要**：`init_db()` 会直接执行 `CREATE EXTENSION IF NOT EXISTS pg_search;` 并串行执行 [001_pg_search_bm25.sql](../backend/migrations/001_pg_search_bm25.sql)。若目标数据库未安装或未预加载 `pg_search`，后端启动将**快速失败**（无降级或回退逻辑）。
+> **重要**：`init_db()` 会直接执行 `CREATE EXTENSION IF NOT EXISTS pg_search;`，并在首次初始化、对象缺失或脚本哈希变更时通过 `asyncpg` 原生执行 [001_pg_search_bm25.sql](../backend/migrations/001_pg_search_bm25.sql)；常规重启在索引与触发器已就绪且脚本哈希一致时直接跳过，避免对业务表重复加写入冲突锁。若目标数据库未安装或未预加载 `pg_search`，后端启动将**快速失败**（无降级或回退逻辑）。
 
 ## 二、部署方案
 
@@ -46,7 +46,7 @@
 
 有两种方式（可重复执行，完全幂等）：
 
-1. **后端启动自动执行**：启动 `rag-backend` 时，`init_db()` 会在事务级 Advisory Lock 保护下先创建扩展与表结构（含 `rag_document_chunks.bm25_text` 列），再逐条串行执行 `backend/migrations/001_pg_search_bm25.sql`。
+1. **后端启动自动执行**：启动 `rag-backend` 时，`init_db()` 会在事务级 Advisory Lock 保护下先创建扩展与表结构（含 `rag_document_chunks.bm25_text` 列），仅在缺失自定义索引或 BM25 索引/触发器未就绪、脚本哈希变更时通过 `asyncpg` 原生执行 `backend/migrations/001_pg_search_bm25.sql` 并写入 `COMMENT ON INDEX idx_chunks_bm25` 指纹；常规重启直接跳过，避免对业务表加写入冲突锁。
 2. **手动提前执行**（须在 `init_db()` 已创建 `knowledge_bases`、`rag_documents`、`rag_document_chunks`（含 `bm25_text` 列）基础表之后执行；务必加 `-1` 单事务执行）：
    ```bash
    psql "$PG_CONNINFO" -1 -v ON_ERROR_STOP=1 -f backend/migrations/001_pg_search_bm25.sql
