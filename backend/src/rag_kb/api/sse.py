@@ -410,15 +410,11 @@ class IngestPipelineManager:
     ) -> Optional[Dict[str, Any]]:
         """统一收敛本地终态：对齐完成步序、清空临时路径、压缩摘要/历史强引用并按需 LRU 淘汰。"""
         norm_status = IngestStatus.COMPLETED.value if status == "active" else status
-        if state is not None:
-            cur: Optional[Dict[str, Any]] = state
-            self._active_states[doc_id] = cur  # type: ignore[assignment]
-        else:
-            cur = self._active_states.get(doc_id)
+        cur: Optional[Dict[str, Any]] = state if state is not None else self._active_states.get(doc_id)
 
         matched = True
         if cur is not None and (match_states or match_statuses is not None):
-            matched = (cur in match_states) or (
+            matched = any(cur is s for s in match_states) or (
                 match_statuses is not None and cur.get("overall_status") in match_statuses
             )
 
@@ -434,7 +430,7 @@ class IngestPipelineManager:
             if norm_status in COMPACTABLE_STATUSES:
                 cur["temp_file_path"] = None
                 result = compact_terminal_state(cur)
-                self._active_states[doc_id] = result  # type: ignore[assignment]
+            self._active_states[doc_id] = result  # type: ignore[assignment]
             self._active_states.move_to_end(doc_id)
 
         if norm_status in COMPACTABLE_STATUSES and (cur is None or matched):

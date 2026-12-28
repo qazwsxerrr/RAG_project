@@ -540,9 +540,22 @@ async def test_02_completed_and_cancelled_ingest_compacts_large_objects_without_
                     for did in (rev_keep_id, *done_ids):
                         await bounded_mgr.remove_pipeline_async(did)
 
-                # 2j-2. StoreNode 不直接发早产 pipeline_completed
+                # 2j-2. StoreNode 不直接发早产 pipeline_completed；converge_terminal_state 按对象身份 is 匹配 match_states
                 store_src = (Path(__file__).resolve().parents[1] / "src" / "rag_kb" / "nodes" / "store.py").read_text(encoding="utf-8")
                 assert "pipeline_completed" not in store_src
+                id_guard_mgr = IngestPipelineManager()
+                orig_review = {"doc_id": "id-guard", "overall_status": IngestStatus.REVIEW.value, "temp_file_path": "/tmp/keep", "raw_chunks": [1, 2]}
+                distinct_review = dict(orig_review)
+                id_guard_mgr._active_states["id-guard"] = distinct_review  # type: ignore[assignment]
+                id_guard_mgr.converge_terminal_state(
+                    "id-guard", IngestStatus.COMPLETED.value,
+                    match_states=(orig_review,),
+                    match_statuses=frozenset({"running", "completed", "active"}),
+                    evict=False,
+                )
+                assert distinct_review["overall_status"] == IngestStatus.REVIEW.value
+                assert distinct_review["temp_file_path"] == "/tmp/keep"
+                assert id_guard_mgr.get_state("id-guard") is distinct_review
 
                 # 2k. 临时目录 Path.is_dir() 抛 OSError 时文件清理仅执行 1 次、不跳过 Checkpoint 删除且不覆盖外层 CancelledError
                 from rag_kb.services.pipeline import ingest_queue as iq_mod
