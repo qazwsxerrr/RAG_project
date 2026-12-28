@@ -1291,7 +1291,7 @@ async def test_06_sse_pipeline_completed_not_dropped_and_idle_converges():
                     raw_oss_url="https://oss.invalid/t2.md", enhanced_md_oss_url=None,
                     department_id=dept_id, department_path=dept_path, category="技术规范", tags=[],
                     title_embedding=vec1024, chunks=[raw_chunk], dense_embeddings=[vec1024],
-                    sparse_vectors=[{"t": 1.0}], tsv_strings=["task1 regression"],
+                    sparse_vectors=[{"t": 1.0}],
                     tenant_id=t_id, kb_id=kb_id, classification_level=2, created_by=str(uid),
                     uploader_clearance=2, target_version=2, old_doc_id=doc_v1_old_id, expected_old_version=1,
                     pipeline_steps=real_steps,

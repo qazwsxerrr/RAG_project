@@ -32,7 +32,7 @@
 | **Node.js** | >= 18.0.0（推荐 20 LTS） | 前端构建与开发运行环境（支持 npm / pnpm） |
 | **JDK** | **OpenJDK 21** | 运行 Keycloak 与 java-admin-service（`pom.xml` 指定 Java 21） |
 | **Maven** | 3.8+ | 编译与启动 java-admin-service |
-| **数据库** | PostgreSQL 16 | 需安装并预加载 `pgvector`、`pgcrypto` 与 ParadeDB `pg_search`（详见 [PG_SEARCH_MIGRATION_AND_DEPLOYMENT.md](docs/PG_SEARCH_MIGRATION_AND_DEPLOYMENT.md)）；数据表与索引由启动流程自动幂等迁移 |
+| **数据库** | PostgreSQL 16 | 需安装并预加载 `pgvector`、`pgcrypto` 与 ParadeDB `pg_search`（详见 [PG_SEARCH_MIGRATION_AND_DEPLOYMENT.md](docs/PG_SEARCH_MIGRATION_AND_DEPLOYMENT.md)）；数据表与索引由启动流程自动初始化 |
 | **缓存/队列** | **Redis 7+** | 高并发限流、单用户并发流护栏与异步削峰 Streams 队列（启动强校验） |
 
 ---

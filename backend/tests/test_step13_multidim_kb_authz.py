@@ -262,7 +262,7 @@ async def test_01_real_corpus_ingestion_integrity():
                             COUNT(*)::int AS total,
                             COUNT(*) FILTER (WHERE dense_embedding IS NOT NULL AND vector_dims(dense_embedding) = 1024)::int AS d1024,
                             COUNT(*) FILTER (WHERE sparse_vector IS NOT NULL)::int AS sp,
-                            COUNT(*) FILTER (WHERE tsv_content IS NOT NULL)::int AS fts
+                            COUNT(*) FILTER (WHERE bm25_text <> '')::int AS bm25
                         FROM rag_document_chunks
                         WHERE document_id = :doc_id
                         """
@@ -273,7 +273,7 @@ async def test_01_real_corpus_ingestion_integrity():
             assert stats["total"] > 0
             assert stats["d1024"] == stats["total"]
             assert stats["sp"] == stats["total"]
-            assert stats["fts"] == stats["total"]
+            assert stats["bm25"] == stats["total"]
 
         # 确认未污染 default_tenant 原有角色
         emp_role = await db.get(Role, ("default_tenant", "employee"))
@@ -1373,7 +1373,6 @@ async def test_08_review_security_hardening_regressions():
                 chunks=[dummy_chunk],
                 dense_embeddings=[dummy_vec],
                 sparse_vectors=[{"1": 1.0}],
-                tsv_strings=["回归 测试"],
                 tenant_id=tenant_id,
                 kb_id=uuid.UUID(tech_kb_id),
                 classification_level=2,  # 旧队列消息中的 L2
@@ -1400,7 +1399,6 @@ async def test_08_review_security_hardening_regressions():
                     chunks=[dummy_chunk],
                     dense_embeddings=[dummy_vec],
                     sparse_vectors=[{"1": 1.0}],
-                    tsv_strings=["覆盖 测试"],
                     tenant_id=tenant_id,
                     kb_id=uuid.UUID(tech_kb_id),
                     classification_level=2,
@@ -1939,7 +1937,6 @@ async def test_09_second_review_fixes_regression(local_rsa_jwt_env):
     store_state["raw_chunks"] = [dummy_chunk]
     store_state["dense_embeddings"] = [dummy_vec]
     store_state["sparse_vectors"] = [{"1": 1.0}]
-    store_state["tsv_strings"] = ["测试 切片"]
 
     with pytest.raises(RuntimeError, match="已被删除"):
         await StoreNode().process(store_state)
@@ -1962,7 +1959,6 @@ async def test_09_second_review_fixes_regression(local_rsa_jwt_env):
                 chunks=[dummy_chunk],
                 dense_embeddings=[dummy_vec],
                 sparse_vectors=[{"1": 1.0}],
-                tsv_strings=["测试 切片"],
                 tenant_id=tenant_id,
                 kb_id=tech_kb_id,
                 classification_level=2,
@@ -3834,7 +3830,6 @@ async def test_16_stage1_dual_worker_stale_cache_override_and_deleted_list():
             ]
             dup_state["dense_embeddings"] = [unit_vec]
             dup_state["sparse_vectors"] = [{"测试": 1.0}]
-            dup_state["tsv_strings"] = ["双进程 防重 测试"]
 
             async with AsyncSessionLocal() as db:
                 db.add_all([
@@ -4416,7 +4411,6 @@ async def test_19_stage1_dedup_overwrite_target_validation_and_drift_reconfirm()
             ]
             dup_state["dense_embeddings"] = [vec_new]
             dup_state["sparse_vectors"] = [{"防重": 1.0}]
-            dup_state["tsv_strings"] = ["防重 覆盖 漂移"]
 
             def _make_doc_a() -> Document:
                 return Document(
@@ -4702,7 +4696,6 @@ async def test_19_stage1_dedup_overwrite_target_validation_and_drift_reconfirm()
                         ]
                         crash_dup_state["dense_embeddings"] = [vec_new]
                         crash_dup_state["sparse_vectors"] = [{"防重": 1.0}]
-                        crash_dup_state["tsv_strings"] = ["防重 崩溃 收口"]
                         db.add(
                             Document(
                                 id=doc_crash_dup_id, tenant_id=t_id, kb_id=kb_id, classification_level=2, created_by=str(uid),
@@ -4904,7 +4897,6 @@ async def test_19_stage1_dedup_overwrite_target_validation_and_drift_reconfirm()
                     ]
                     entry_state["dense_embeddings"] = [vec_ortho]
                     entry_state["sparse_vectors"] = [{"续跑": 1.0}]
-                    entry_state["tsv_strings"] = ["续跑 覆盖 入库"]
 
                     async with AsyncSessionLocal() as db:
                         db.add_all([
@@ -6003,7 +5995,6 @@ async def test_22_stage2_pg_search_bm25_four_channel_fail_closed_and_dual_stream
                     chunks=[chunk],
                     dense_embeddings=[dummy_vec],
                     sparse_vectors=[{"词": 1.0}],
-                    tsv_strings=[tokenize.cut_for_index(content)],
                     tenant_id=t_id,
                     kb_id=kb_id,
                     classification_level=level,
@@ -6070,7 +6061,6 @@ async def test_22_stage2_pg_search_bm25_four_channel_fail_closed_and_dual_stream
                     id=uuid.uuid4(), document_id=l2_id, chunk_index=0, chunk_label="正文1",
                     content=starv_phrase, page_idx=0, department_path=dept_path,
                     dense_embedding=dummy_vec, sparse_vector={"词": 1.0},
-                    tsv_content=func.to_tsvector("simple", tokenize.cut_for_index(starv_phrase)),
                 ))
             for l4_id in l4_starv_ids:
                 l4_text = f"{starv_phrase} {starv_phrase} {starv_phrase}"
@@ -6078,7 +6068,6 @@ async def test_22_stage2_pg_search_bm25_four_channel_fail_closed_and_dual_stream
                     id=uuid.uuid4(), document_id=l4_id, chunk_index=0, chunk_label="正文1",
                     content=l4_text, page_idx=0, department_path=dept_path,
                     dense_embedding=dummy_vec, sparse_vector={"词": 1.0},
-                    tsv_content=func.to_tsvector("simple", tokenize.cut_for_index(l4_text)),
                 ))
             await db.commit()
 
@@ -6316,7 +6305,6 @@ async def test_23_stage2_pg_search_bm25_tx_isolation_and_backfill():
                 id=uuid.uuid4(), document_id=base_doc_id, chunk_index=0, chunk_label="正文1",
                 content="分布式存储 Raft 共识日志压缩 稳定基线", page_idx=0, department_path=dept_path,
                 dense_embedding=dummy_vec, sparse_vector={"词": 1.0},
-                tsv_content=func.to_tsvector("simple", tokenize.cut_for_index("分布式存储 Raft 共识日志压缩 稳定基线")),
             ))
             await db.commit()
 
@@ -6336,7 +6324,6 @@ async def test_23_stage2_pg_search_bm25_tx_isolation_and_backfill():
                 id=uuid.uuid4(), document_id=ghost_doc_id, chunk_index=0, chunk_label="正文1",
                 content=ghost_phrase, page_idx=0, department_path=dept_path,
                 dense_embedding=dummy_vec, sparse_vector={"词": 1.0},
-                tsv_content=func.to_tsvector("simple", tokenize.cut_for_index(ghost_phrase)),
             ))
             await tx_db.flush()
             async with AsyncSessionLocal() as other_db:
@@ -6364,7 +6351,6 @@ async def test_23_stage2_pg_search_bm25_tx_isolation_and_backfill():
                     id=uuid.uuid4(), document_id=did, chunk_index=0, chunk_label="正文1",
                     content=f"分布式存储 Raft 共识日志压缩 并发文档{idx}", page_idx=0, department_path=dept_path,
                     dense_embedding=dummy_vec, sparse_vector={"词": 1.0},
-                    tsv_content=func.to_tsvector("simple", tokenize.cut_for_index(f"分布式存储 Raft 并发文档{idx}")),
                 ))
                 await wdb.commit()
             return str(did)
@@ -6406,7 +6392,7 @@ async def test_23_stage2_pg_search_bm25_tx_isolation_and_backfill():
                     """
                     INSERT INTO rag_document_chunks (
                         id, document_id, chunk_index, chunk_label, content,
-                        is_code, is_table, dense_embedding, sparse_vector, tsv_content,
+                        is_code, is_table, dense_embedding, sparse_vector,
                         page_idx, bbox, breadcrumb, department_path, created_at
                     )
                     SELECT
@@ -6415,7 +6401,6 @@ async def test_23_stage2_pg_search_bm25_tx_isolation_and_backfill():
                         0, '正文1',
                         CASE WHEN i <= 200 THEN '量子密钥分发网关 量子密钥分发网关 量子密钥分发网关' ELSE '量子密钥分发网关' END,
                         FALSE, FALSE, array_fill(0::real, ARRAY[1024])::vector(1024), '{}'::jsonb,
-                        to_tsvector('simple', CASE WHEN i <= 200 THEN '量子密钥分发网关 量子密钥分发网关 量子密钥分发网关' ELSE '量子密钥分发网关' END),
                         0, '[]'::jsonb, '[]'::jsonb, :dept_path, NOW()
                     FROM generate_series(1, 205) AS i
                     """

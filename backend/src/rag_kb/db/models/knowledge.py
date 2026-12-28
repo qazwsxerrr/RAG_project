@@ -2,10 +2,10 @@
 
 import uuid
 from datetime import datetime
-from typing import Any, Dict, List, Optional
+from typing import Dict, List, Optional
 from pgvector.sqlalchemy import Vector
 from sqlalchemy import Boolean, CheckConstraint, DateTime, ForeignKey, ForeignKeyConstraint, Index, Integer, SmallInteger, String, Text, UniqueConstraint
-from sqlalchemy.dialects.postgresql import JSONB, TSVECTOR, UUID
+from sqlalchemy.dialects.postgresql import JSONB, UUID
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 from rag_kb.db.base import Base
 from rag_kb.db.models.org_authz import _created_col, _updated_col
@@ -145,7 +145,6 @@ class DocumentChunk(Base):
     table_html: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
     dense_embedding: Mapped[List[float]] = mapped_column(Vector(1024), nullable=False)
     sparse_vector: Mapped[Dict[str, float]] = mapped_column(JSONB, nullable=False)
-    tsv_content: Mapped[Any] = mapped_column(TSVECTOR, nullable=False)
     bm25_text: Mapped[str] = mapped_column(Text, nullable=False, default="", server_default="", deferred=True)
     page_idx: Mapped[int] = mapped_column(Integer, nullable=False)
     bbox: Mapped[List[int]] = mapped_column(JSONB, default=list)

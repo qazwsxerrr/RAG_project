@@ -27,6 +27,7 @@ from rag_kb.db.models import (
     UserRoleAssignment,
 )
 from rag_kb.db.session import AsyncSessionLocal, _split_sql_statements, init_db
+from rag_kb.graph.edges import can_safely_jump_to_step
 from rag_kb.utils import tokenize
 from rag_search.channels import bm25 as bm25_channel
 from rag_search.channels.base import build_chunk_projection_stmt
@@ -106,7 +107,6 @@ def _make_chunk(
         department_path=dept_path,
         dense_embedding=_UNIT_VEC,
         sparse_vector={"词": 1.0},
-        tsv_content=func.to_tsvector("simple", tokenize.cut_for_index(content)),
     )
 
 
@@ -123,6 +123,15 @@ async def test_01_pg_search_migration_idempotent_no_tantivy_and_explain_plan():
     ]
     # 校验 bm25_text 已标记 deferred=True，普通 select(DocumentChunk) 不回传拼接全文
     assert "rag_document_chunks.bm25_text" not in str(select(DocumentChunk).compile())
+    # 校验旧 FTS 分词入口已移除，稀疏向量提取仍正常工作
+    assert not hasattr(tokenize, "cut_for_index")
+    sp_vec = tokenize.extract_sparse_vector("分布式事务")
+    assert sp_vec and math.isclose(sum(v * v for v in sp_vec.values()), 1.0, rel_tol=1e-4)
+    # 校验无 tsv_strings 时断点恢复可仅凭 raw_chunks/dense_embeddings/sparse_vectors 安全跳转第 11 步
+    assert can_safely_jump_to_step(
+        {"raw_chunks": ["c"], "dense_embeddings": [_UNIT_VEC], "sparse_vectors": [{"词": 1.0}]},
+        11,
+    ) is True
 
     # 幂等执行两次 init_db()
     await init_db()
@@ -131,6 +140,18 @@ async def test_01_pg_search_migration_idempotent_no_tantivy_and_explain_plan():
     async with AsyncSessionLocal() as db:
         ext_ver = (await db.execute(text("SELECT extversion FROM pg_extension WHERE extname = 'pg_search'"))).scalar_one_or_none()
         assert ext_ver is not None, "pg_search 扩展必须已安装"
+
+        tsv_col = (await db.execute(text(
+            "SELECT column_name FROM information_schema.columns "
+            "WHERE table_name = 'rag_document_chunks' AND column_name = 'tsv_content'"
+        ))).scalar_one_or_none()
+        assert tsv_col is None, "tsv_content 旧列必须已移除"
+
+        gin_idx = (await db.execute(text(
+            "SELECT indexname FROM pg_indexes "
+            "WHERE tablename = 'rag_document_chunks' AND indexname = 'idx_chunks_gin_tsv'"
+        ))).scalar_one_or_none()
+        assert gin_idx is None, "idx_chunks_gin_tsv 旧索引必须已移除"
 
         idx_def = (await db.execute(text(
             "SELECT indexdef FROM pg_indexes WHERE tablename = 'rag_document_chunks' AND indexname = 'idx_chunks_bm25'"

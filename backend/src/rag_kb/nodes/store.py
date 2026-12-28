@@ -47,7 +47,6 @@ class StoreNode(BaseNode):
         raw_chunks = state.get("raw_chunks", [])
         dense_embeddings = state.get("dense_embeddings", [])
         sparse_vectors = state.get("sparse_vectors", [])
-        tsv_strings = state.get("tsv_strings", [])
         force_overwrite = bool(state.get("force_overwrite", False))
         allow_duplicate = bool(state.get("allow_duplicate", False))
 
@@ -274,7 +273,6 @@ class StoreNode(BaseNode):
                 chunks=raw_chunks,
                 dense_embeddings=dense_embeddings,
                 sparse_vectors=sparse_vectors,
-                tsv_strings=tsv_strings,
                 tenant_id=tenant_id,
                 kb_id=kb_obj.id,
                 classification_level=eff_doc_level,

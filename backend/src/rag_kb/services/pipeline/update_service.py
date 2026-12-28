@@ -38,7 +38,7 @@ class BlueGreenUpdateService:
         self, session: AsyncSession, doc_id: uuid.UUID, file_name: str, file_hash: str, raw_oss_url: str,
         enhanced_md_oss_url: Optional[str], department_id: uuid.UUID, department_path: str, category: str,
         tags: List[str], title_embedding: List[float], chunks: List[RawChunkData],
-        dense_embeddings: List[List[float]], sparse_vectors: List[Dict[str, float]], tsv_strings: List[str],
+        dense_embeddings: List[List[float]], sparse_vectors: List[Dict[str, float]],
         tenant_id: str = "default_tenant", kb_id: Optional[uuid.UUID] = None,
         classification_level: Optional[int] = None, created_by: Optional[str] = None,
         uploader_clearance: Optional[int] = None, target_version: int = 1, old_doc_id: Optional[uuid.UUID] = None,
@@ -50,18 +50,16 @@ class BlueGreenUpdateService:
         total_chunks = len(chunks)
         if total_chunks == 0:
             raise RuntimeError("【入库红线阻断】待入库切片数量为 0，拒绝提交空数据！")
-        if not (total_chunks == len(dense_embeddings) == len(sparse_vectors) == len(tsv_strings)):
+        if not (total_chunks == len(dense_embeddings) == len(sparse_vectors)):
             raise RuntimeError(
-                f"【入库特征不一致】切片数 ({total_chunks})、稠密向量数 ({len(dense_embeddings)})、"
-                f"稀疏向量数 ({len(sparse_vectors)}) 与分词数 ({len(tsv_strings)}) 不匹配！"
+                f"【入库特征不一致】切片数 ({total_chunks})、稠密向量数 ({len(dense_embeddings)}) "
+                f"与稀疏向量数 ({len(sparse_vectors)}) 不匹配！"
             )
         for idx in range(total_chunks):
             if len(dense_embeddings[idx]) != 1024:
                 raise RuntimeError(f"【向量异常】第 {idx} 个切片的稠密向量非 1024 维！")
             if not sparse_vectors[idx]:
                 raise RuntimeError(f"【向量异常】第 {idx} 个切片的稀疏向量字典为空！")
-            if not tsv_strings[idx].strip():
-                raise RuntimeError(f"【分词异常】第 {idx} 个切片的 TSVector 分词序列为空！")
         if kb_id is None:
             raise RuntimeError("【入库红线阻断】缺少归属知识库标识 kb_id！")
 
@@ -131,7 +129,7 @@ class BlueGreenUpdateService:
                     id=uuid.uuid4(), document_id=doc_id, chunk_index=c.chunk_index, chunk_label=c.chunk_label,
                     content=c.content, is_code=c.is_code, is_table=c.is_table, table_html=c.table_html,
                     dense_embedding=dense_embeddings[idx], sparse_vector=sparse_vectors[idx],
-                    tsv_content=func.to_tsvector("simple", tsv_strings[idx]), page_idx=c.page_idx,
+                    page_idx=c.page_idx,
                     bbox=c.bbox, breadcrumb=c.breadcrumb, asset_url=c.asset_url, department_path=department_path,
                 ))
             oss_map = review_asset_oss_map or {}

@@ -107,12 +107,11 @@ def can_safely_jump_to_step(state: IngestState, target_step: int) -> bool:
     if target_step == 10:
         return bool(state.get("raw_chunks"))
     if target_step == 11:
-        # 要求 raw_chunks、dense_embeddings、sparse_vectors、tsv_strings 均非空且长度完全一致
+        # 要求 raw_chunks、dense_embeddings、sparse_vectors 均非空且长度完全一致
         rc = state.get("raw_chunks") or []
         de = state.get("dense_embeddings") or []
         sv = state.get("sparse_vectors") or []
-        ts = state.get("tsv_strings") or []
-        return bool(rc and len(rc) == len(de) == len(sv) == len(ts))
+        return bool(rc and len(rc) == len(de) == len(sv))
     return False
 
 def route_from_start(state: IngestState) -> str:

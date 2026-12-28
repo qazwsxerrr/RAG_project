@@ -71,11 +71,10 @@ async def test_01_sse_and_streaming_endpoints_do_not_hold_db_pool_connections():
                 is_active=False,
             ))
             await db.flush()
-            from sqlalchemy import func as _func
             db.add(DocumentChunk(
                 id=chunk_id, document_id=doc_id, chunk_index=0, chunk_label="sec_0", content="连接池测试切片",
                 is_code=False, is_table=False, table_html=None, dense_embedding=[0.01] * 1024,
-                sparse_vector={"t": 1.0}, tsv_content=_func.to_tsvector("simple", "pool test"),
+                sparse_vector={"t": 1.0},
                 page_idx=0, bbox=[], breadcrumb=["p"], asset_url="https://oss.invalid/img.png",
                 department_path=dept_path,
             ))
@@ -235,7 +234,6 @@ async def test_02_completed_and_cancelled_ingest_compacts_large_objects_without_
                 "content_list": [{"text": "c" * 2048}],
                 "dense_embeddings": dense,
                 "sparse_vectors": [{"k": 1.0} for _ in range(4)],
-                "tsv_strings": ["tok"] * 4,
                 "raw_chunks": chunks,
                 "parse_res": parse_res,
                 "pending_reviews": pending,

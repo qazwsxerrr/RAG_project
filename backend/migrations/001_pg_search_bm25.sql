@@ -1,27 +1,12 @@
 -- backend/migrations/001_pg_search_bm25.sql
--- 幂等迁移脚本：将 BM25 倒排检索迁移至 PostgreSQL 16 + ParadeDB pg_search (验证版本: 0.28.4)
+-- 幂等初始化 DDL 脚本：为 PostgreSQL 16 + ParadeDB pg_search (验证版本: 0.28.4) 配置 BM25 倒排检索
 -- 前置条件：
 --   1. PostgreSQL 已安装 pg_search 扩展且 shared_preload_libraries 包含 pg_search；
---   2. 基础表 rag_documents、rag_document_chunks、knowledge_bases 已由 init_db() 创建。
+--   2. 基础表 rag_documents、rag_document_chunks（含 bm25_text 列）、knowledge_bases 已由 init_db() / Base.metadata.create_all 创建；
+--   3. 仅面向新库初始化，不包含旧库补列或存量数据回填。
 -- 手动执行请加 -1 (--single-transaction)：psql "$PG_CONNINFO" -1 -v ON_ERROR_STOP=1 -f backend/migrations/001_pg_search_bm25.sql
 
 CREATE EXTENSION IF NOT EXISTS pg_search;
-
--- 仅在列不存在时执行 ALTER TABLE，避免常规重启反复对 rag_document_chunks 加 AccessExclusiveLock
-DO $do$
-BEGIN
-    IF NOT EXISTS (
-        SELECT 1
-        FROM pg_attribute
-        WHERE attrelid = 'rag_document_chunks'::regclass
-          AND attname = 'bm25_text'
-          AND NOT attisdropped
-    ) THEN
-        ALTER TABLE rag_document_chunks
-            ADD COLUMN bm25_text TEXT NOT NULL DEFAULT '';
-    END IF;
-END
-$do$;
 
 -- 归一化 BM25 文本：使用与 locale 无关的 Unicode 区间将空白、中英文/全角标点与零宽字符折叠为单空格，
 -- 避免 pdb.jieba('trim=true') 在 ||| (OR) 语义下将纯符号或不可见字符索引/命中为无关结果
@@ -174,34 +159,6 @@ AFTER UPDATE OF name, owner_dept_path ON knowledge_bases
 FOR EACH ROW
 WHEN (OLD.name IS DISTINCT FROM NEW.name OR OLD.owner_dept_path IS DISTINCT FROM NEW.owner_dept_path)
 EXECUTE FUNCTION rag_sync_kb_bm25_text_trigger();
-
--- 门控回填：仅在索引尚未创建时执行全量对账回填，常规重启仅补齐 bm25_text='' 的遗漏行
-DO $do$
-BEGIN
-    IF NOT EXISTS (
-        SELECT 1
-        FROM pg_indexes
-        WHERE schemaname = current_schema()
-          AND tablename = 'rag_document_chunks'
-          AND indexname = 'idx_chunks_bm25'
-    ) THEN
-        UPDATE rag_document_chunks c
-        SET bm25_text = rag_compose_chunk_bm25_text(kb.owner_dept_path, kb.name, d.title, c.content)
-        FROM rag_documents d
-        JOIN knowledge_bases kb ON kb.id = d.kb_id
-        WHERE c.document_id = d.id
-          AND c.bm25_text IS DISTINCT FROM rag_compose_chunk_bm25_text(kb.owner_dept_path, kb.name, d.title, c.content);
-    ELSE
-        UPDATE rag_document_chunks c
-        SET bm25_text = rag_compose_chunk_bm25_text(kb.owner_dept_path, kb.name, d.title, c.content)
-        FROM rag_documents d
-        JOIN knowledge_bases kb ON kb.id = d.kb_id
-        WHERE c.document_id = d.id
-          AND c.bm25_text = ''
-          AND rag_compose_chunk_bm25_text(kb.owner_dept_path, kb.name, d.title, c.content) <> '';
-    END IF;
-END
-$do$;
 
 -- ParadeDB V2 BM25 索引（使用 pdb.jieba('trim=true') 实现中文分词并剔除空白词项）
 CREATE INDEX IF NOT EXISTS idx_chunks_bm25

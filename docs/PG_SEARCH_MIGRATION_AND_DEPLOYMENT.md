@@ -17,7 +17,7 @@
 
 `paradedb/paradedb:0.28.4-pg16` 已内置 PostgreSQL 16、`pg_search 0.28.4`、`pgvector 0.8.7`、`pgcrypto`，并默认在 `shared_preload_libraries` 中预加载 `pg_search`。
 
-- **本地开发/共享数据库（`ai-postgres`）**：将数据库容器镜像从 `pgvector/pgvector:pg16` 升级为 `paradedb/paradedb:0.28.4-pg16`（保持原有数据卷备份后再切换，大版本均为 PG 16，仍建议先 `pg_dump` 备份）。
+- **本地开发/共享数据库（`ai-postgres`）**：直接使用 `paradedb/paradedb:0.28.4-pg16` 配空数据卷重建数据库，启动后端时由 `init_db()` 自动初始化表结构、触发器与 BM25 索引。
 - **独立验证示例（不触碰现有 5432 实例）**：
   ```bash
   docker run -d --name rag-pg-search-test \
@@ -27,7 +27,7 @@
     -p 127.0.0.1:5433:5432 \
     paradedb/paradedb:0.28.4-pg16
   ```
-- **腾讯云 Lighthouse（`pg-rag`）**：先对 `pg-rag` 执行全库备份（`pg_dumpall` 或 `pg_dump -Fc`），将 `pg-rag` 镜像切换为 `paradedb/paradedb:0.28.4-pg16` 并重启，确认 `shared_preload_libraries` 包含 `pg_search`。
+- **腾讯云 Lighthouse（`pg-rag`）**：直接使用 `paradedb/paradedb:0.28.4-pg16` 配空数据卷重建 `pg-rag`，确认 `shared_preload_libraries` 包含 `pg_search` 后启动后端，由 `init_db()` 自动完成表结构、触发器与 BM25 索引初始化。
 
 ### 方案 B：在现有 PostgreSQL 16 实例安装 `pg_search`
 
@@ -42,21 +42,20 @@
    CREATE EXTENSION IF NOT EXISTS pg_search;
    ```
 
-## 三、执行幂等迁移
+## 三、执行幂等初始化
 
 有两种方式（可重复执行，完全幂等）：
 
-1. **后端启动自动执行**：启动 `rag-backend` 时，`init_db()` 会在事务级 Advisory Lock 保护下先创建扩展与表结构，再逐条串行执行 `backend/migrations/001_pg_search_bm25.sql`。
-2. **手动提前执行**（须在 `init_db()` 已创建 `knowledge_bases`、`rag_documents`、`rag_document_chunks` 基础表之后执行；务必加 `-1` 单事务执行）：
+1. **后端启动自动执行**：启动 `rag-backend` 时，`init_db()` 会在事务级 Advisory Lock 保护下先创建扩展与表结构（含 `rag_document_chunks.bm25_text` 列），再逐条串行执行 `backend/migrations/001_pg_search_bm25.sql`。
+2. **手动提前执行**（须在 `init_db()` 已创建 `knowledge_bases`、`rag_documents`、`rag_document_chunks`（含 `bm25_text` 列）基础表之后执行；务必加 `-1` 单事务执行）：
    ```bash
    psql "$PG_CONNINFO" -1 -v ON_ERROR_STOP=1 -f backend/migrations/001_pg_search_bm25.sql
    ```
 
-迁移脚本完成以下事项：
-- 通过 `pg_attribute` 守卫按需新增 `rag_document_chunks.bm25_text TEXT NOT NULL DEFAULT ''`（列已存在时不执行 `ALTER TABLE`，避免常规重启持有 `AccessExclusiveLock`）；
+初始化脚本完成以下事项（`bm25_text` 列由 `Base.metadata.create_all` 直接建表生成，脚本不含旧库补列或存量回填）：
+- 启用 `pg_search` 扩展；
 - 创建归一化函数 `rag_normalize_bm25_text` 与拼接函数 `rag_compose_chunk_bm25_text`（覆盖 Unicode CJK/通用/全角标点与零宽不可见字符，纳入 `knowledge_bases.owner_dept_path`、`knowledge_bases.name`、`rag_documents.title`、`rag_document_chunks.content`）；
 - 使用 PG 16 原子 `CREATE OR REPLACE TRIGGER` 创建 3 个事务一致触发器（`trg_chunks_sync_bm25_text`、`trg_docs_sync_bm25_text`、`trg_kb_sync_bm25_text`），禁止原地修改 `rag_document_chunks.document_id` 并通过固定锁序防止并发父表改名与子表插入竞态；
-- 门控回填存量切片 `bm25_text`（仅在 `idx_chunks_bm25` 尚未创建时全量回填，常规重启仅补齐 `bm25_text = ''` 的遗漏行）；
 - 创建 ParadeDB V2 索引 `idx_chunks_bm25`（`USING paradedb (id, (bm25_text::pdb.jieba('trim=true')))`）。
 
 ## 四、迁移后核验
@@ -91,19 +90,17 @@ LIMIT 10;
   ```
 - **列延迟加载与多租户扩展**：`DocumentChunk.bm25_text` 已配置 `deferred=True`，避免四路召回（`dense`/`sparse`/`bm25`/`hyde`）将拼接全文无谓回传应用层。若后续多租户数据规模大幅增长，`NormalScanExecState` 跨租户扫描开销上升时，可评估将 `tenant_id` 冗余纳入 `idx_chunks_bm25` 并在索引层前置过滤。
 
-## 六、回滚说明
+## 六、清理 BM25 数据库对象
 
-- 若仅需撤销数据库对象（保留 `pg_search` 扩展）：
-  ```sql
-  DROP INDEX IF EXISTS idx_chunks_bm25;
-  DROP TRIGGER IF EXISTS trg_chunks_sync_bm25_text ON rag_document_chunks;
-  DROP TRIGGER IF EXISTS trg_docs_sync_bm25_text ON rag_documents;
-  DROP TRIGGER IF EXISTS trg_kb_sync_bm25_text ON knowledge_bases;
-  DROP FUNCTION IF EXISTS rag_sync_chunk_bm25_text_trigger();
-  DROP FUNCTION IF EXISTS rag_sync_doc_bm25_text_trigger();
-  DROP FUNCTION IF EXISTS rag_sync_kb_bm25_text_trigger();
-  DROP FUNCTION IF EXISTS rag_compose_chunk_bm25_text(TEXT, TEXT, TEXT, TEXT);
-  DROP FUNCTION IF EXISTS rag_normalize_bm25_text(TEXT);
-  ALTER TABLE rag_document_chunks DROP COLUMN IF EXISTS bm25_text;
-  ```
-- 若需回退至旧版 Tantivy 应用代码，请在部署前保留对应 Git 提交与数据库快照；切换回旧镜像后恢复挂载 `./data/bm25_index` 并由启动流程重建索引。
+若需单独清理 BM25 索引、触发器与函数（保留 `pg_search` 扩展及表结构）：
+```sql
+DROP INDEX IF EXISTS idx_chunks_bm25;
+DROP TRIGGER IF EXISTS trg_chunks_sync_bm25_text ON rag_document_chunks;
+DROP TRIGGER IF EXISTS trg_docs_sync_bm25_text ON rag_documents;
+DROP TRIGGER IF EXISTS trg_kb_sync_bm25_text ON knowledge_bases;
+DROP FUNCTION IF EXISTS rag_sync_chunk_bm25_text_trigger();
+DROP FUNCTION IF EXISTS rag_sync_doc_bm25_text_trigger();
+DROP FUNCTION IF EXISTS rag_sync_kb_bm25_text_trigger();
+DROP FUNCTION IF EXISTS rag_compose_chunk_bm25_text(TEXT, TEXT, TEXT, TEXT);
+DROP FUNCTION IF EXISTS rag_normalize_bm25_text(TEXT);
+```

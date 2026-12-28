@@ -16,7 +16,6 @@ from rag_kb.core.constants import IngestStatus
 from rag_kb.graph.state import IngestState
 from rag_kb.nodes.base import BaseNode
 from rag_kb.services.mcp.server import execute_core_embeddings_extraction
-from rag_kb.utils.tokenize import cut_for_index
 
 logger = logging.getLogger(__name__)
 
@@ -57,22 +56,13 @@ class EmbedderNode(BaseNode):
             batch_size=16,
         )
 
-        # 2. 计算用于 PostgreSQL GIN to_tsvector('simple', text) 的中文切词序列（同步纳入归属路径与文档名）
-        tsv_strings = [
-            cut_for_index(f"{kb_full_path} {doc_title} {c.content}".strip()) if kb_full_path else cut_for_index(c.content)
-            for c in raw_chunks
-        ]
-
-        # 确保每个切片的分词序列和稀疏字典非空，防止校验拦截
-        for idx, (sp, tsv) in enumerate(zip(sparse_vectors, tsv_strings)):
+        # 确保每个切片的稀疏字典非空，防止校验拦截
+        for idx, sp in enumerate(sparse_vectors):
             if not sp:
                 sparse_vectors[idx] = {"default": 1.0}
-            if not tsv.strip():
-                tsv_strings[idx] = "空切片"
 
         state["dense_embeddings"] = dense_embeddings
         state["sparse_vectors"] = sparse_vectors
-        state["tsv_strings"] = tsv_strings
         state["overall_status"] = IngestStatus.EMBEDDER.value
 
         if writer and callable(writer):

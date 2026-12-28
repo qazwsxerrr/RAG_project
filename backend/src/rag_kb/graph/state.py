@@ -59,7 +59,6 @@ class IngestState(TypedDict):
     raw_chunks: List[Any]
     dense_embeddings: List[List[float]]
     sparse_vectors: List[Dict[str, float]]
-    tsv_strings: List[str]
 
     # 异常中断与诊断
     error: Optional[str]
@@ -150,7 +149,6 @@ def get_default_state(
         "raw_chunks": [],
         "dense_embeddings": [],
         "sparse_vectors": [],
-        "tsv_strings": [],
 
         "error": None,
         "failed_step": None,

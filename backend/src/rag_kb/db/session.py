@@ -353,7 +353,7 @@ _BM25_MIGRATION_PATH = Path(__file__).resolve().parents[3] / "migrations" / "001
 
 
 async def init_db():
-    """初始化数据库扩展、数据表结构、HNSW/GIN/ParadeDB BM25 混合索引及默认租户权限基座"""
+    """初始化数据库扩展、数据表结构、HNSW/ParadeDB BM25 混合索引及默认租户权限基座"""
     if not _BM25_MIGRATION_PATH.is_file():
         raise FileNotFoundError(f"缺少 pg_search BM25 迁移脚本: {_BM25_MIGRATION_PATH}")
     bm25_sql = _BM25_MIGRATION_PATH.read_text(encoding="utf-8")
@@ -373,10 +373,6 @@ async def init_db():
             "CREATE INDEX IF NOT EXISTS idx_chunks_dense "
             "ON rag_document_chunks USING hnsw (dense_embedding vector_cosine_ops) "
             "WITH (m = 16, ef_construction = 64);"
-        ))
-        await conn.execute(text(
-            "CREATE INDEX IF NOT EXISTS idx_chunks_gin_tsv "
-            "ON rag_document_chunks USING gin(tsv_content);"
         ))
         await conn.execute(text(
             "ALTER TABLE kb_grants DROP CONSTRAINT IF EXISTS uq_kb_grants_rule;"
