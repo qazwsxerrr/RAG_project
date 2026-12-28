@@ -108,20 +108,6 @@ async def _run_shielded(coro: Any, timeout: float = 2.0) -> bool:
     return cancelled
 
 
-async def _audit_chat_auth_revoked(
-    conversation_id: Optional[str], t0: float, auth_error: str, query: str, aborted_chars: Optional[int] = None,
-) -> bool:
-    details: Dict[str, object] = {"query": query}
-    if aborted_chars is not None:
-        details["aborted_chars"] = aborted_chars
-    return await _run_shielded(record_audit_log(
-        action="RETRIEVAL_CHAT", resource_id=conversation_id,
-        duration_ms=int((time.perf_counter() - t0) * 1000),
-        status="EXPIRED" if auth_error == "auth_expired" else "REVOKED",
-        error_msg=SESSION_AUTH_ERROR_DETAILS[auth_error], details=details,
-    ))
-
-
 class ThinkingProcessBuilder:
     def __init__(self):
         self.active_order: List[str] = []
@@ -287,71 +273,29 @@ async def chat_endpoint(
                 history_dicts = await chat_store.build_authorized_history(request.conversation_id, user, max_messages=6, db=pre_db)
 
     active_stream_slot = await acquire_chat_stream_slot(tenant_id=user.tenant_id, user_id=user.user_id)
+    slot_released = False
+
+    async def _release_slot_once() -> None:
+        nonlocal slot_released
+        if slot_released:
+            return
+        slot_released = True
+        await _run_shielded(release_chat_stream_slot(user.tenant_id, user.user_id, active_stream_slot))
+
     try:
+        is_safe, error_msg = validate_prompt_security(request.query)
         initial_state = get_default_state(
             query=request.query, conversation_id=request.conversation_id, history=history_dicts,
             authz_filter_spec=user, kb_ids=authorized_kb_ids, category_scope=request.category_scope,
             tags_scope=request.tags_scope, scene_type=request.scene_type, enable_hyde=request.enable_hyde,
-        )
-
-        is_safe, error_msg = validate_prompt_security(request.query)
-        if not is_safe:
-            async def blocked_stream() -> AsyncGenerator[str, None]:
-                t0 = time.perf_counter()
-                stream_finished = False
-                try:
-                    block_reply = f"【安全合规拦截】{error_msg}"
-                    if request.conversation_id:
-                        await chat_store.append_turn(
-                            request.conversation_id,
-                            user_content=request.query,
-                            assistant_content=block_reply,
-                            source_doc_ids=[],
-                            tenant_id=user.tenant_id,
-                            user_id=user.user_id,
-                            require_existing=session_existed,
-                        )
-                    cancelled = await _run_shielded(record_audit_log(
-                        action="RETRIEVAL_CHAT_BLOCKED", resource_id=request.conversation_id,
-                        status="BLOCKED", error_msg=error_msg, details={"query": request.query},
-                    ))
-                    stream_finished = True
-                    if cancelled:
-                        raise asyncio.CancelledError()
-                    yield format_sse("message", {"content": block_reply})
-                    yield format_sse("done", {"total_overall_ms": 1, "total_retrieve_ms": 0})
-                except asyncio.CancelledError:
-                    raise
-                except Exception as err:
-                    client_msg, audit_msg = _sanitize_chat_error(err)
-                    logger.error("记录合规拒绝轮次失败: %s", audit_msg)
-                    cancelled = await _run_shielded(record_audit_log(
-                        action="RETRIEVAL_CHAT", resource_id=request.conversation_id,
-                        duration_ms=int((time.perf_counter() - t0) * 1000),
-                        status="FAILED", error_msg=audit_msg,
-                        details={"query": request.query, "blocked_stage": True},
-                    ))
-                    stream_finished = True
-                    if cancelled:
-                        raise asyncio.CancelledError()
-                    yield format_sse("error", {"error": client_msg})
-                finally:
-                    if not stream_finished:
-                        await _run_shielded(record_audit_log(
-                            action="RETRIEVAL_CHAT", resource_id=request.conversation_id,
-                            duration_ms=int((time.perf_counter() - t0) * 1000),
-                            status="ABORTED", error_msg="客户端断开连接，合规拦截响应已中止",
-                            details={"query": request.query, "blocked_stage": True},
-                        ))
-                    await _run_shielded(release_chat_stream_slot(user.tenant_id, user.user_id, active_stream_slot))
-
-            return StreamingResponse(blocked_stream(), media_type="text/event-stream", headers=_SSE_HEADERS)
+        ) if is_safe else None
     except BaseException:
-        await _run_shielded(release_chat_stream_slot(user.tenant_id, user.user_id, active_stream_slot))
+        await _release_slot_once()
         raise
 
     async def chat_event_stream() -> AsyncGenerator[str, None]:
         t0 = time.perf_counter()
+        blocked_stage = not is_safe
         citations: List[dict] = []
         final_chunks: List[dict] = []
         used_doc_ids: List[str] = []
@@ -363,38 +307,95 @@ async def chat_endpoint(
         last_revocation_check = t0
         stream_finished = False
 
-        async def _get_auth_error(force: bool = False) -> Optional[str]:
+        def _elapsed_ms() -> int:
+            return int((time.perf_counter() - t0) * 1000)
+
+        def _base_details(*, partial: bool = False) -> Dict[str, Any]:
+            if blocked_stage:
+                return {"query": request.query, "blocked_stage": True}
+            details: Dict[str, Any] = {
+                "query": request.query,
+                "citations_count": len(citations),
+                "source_doc_ids": used_doc_ids,
+            }
+            if partial:
+                details["partial_answer_length"] = len("".join(full_answer_parts))
+            return details
+
+        async def _finish_with_audit(
+            *,
+            status: str,
+            details: Dict[str, Any],
+            action: str = "RETRIEVAL_CHAT",
+            duration_ms: Optional[int] = None,
+            error_msg: Optional[str] = None,
+        ) -> None:
+            nonlocal stream_finished
+            cancelled = await _run_shielded(record_audit_log(
+                action=action, resource_id=request.conversation_id, duration_ms=duration_ms,
+                status=status, error_msg=error_msg, details=details,
+            ))
+            stream_finished = True
+            if cancelled:
+                raise asyncio.CancelledError()
+
+        async def _check_auth_revoked(force: bool = False, aborted_chars: Optional[int] = None) -> Optional[str]:
             nonlocal last_revocation_check
             now_mono = time.perf_counter()
             if not force and (now_mono - last_revocation_check) < 0.8:
                 return None
             last_revocation_check = now_mono
-            return await get_session_auth_error(
+            auth_error = await get_session_auth_error(
                 user, token_iat_ms=user.token_iat_ms, token_exp=user.token_exp,
                 watched_doc_ids=watched_doc_uuids or None,
             )
+            if not auth_error:
+                return None
+            details: Dict[str, Any] = {"query": request.query}
+            if aborted_chars is not None:
+                details["aborted_chars"] = aborted_chars
+            await _finish_with_audit(
+                status="EXPIRED" if auth_error == "auth_expired" else "REVOKED",
+                duration_ms=_elapsed_ms(),
+                error_msg=SESSION_AUTH_ERROR_DETAILS[auth_error],
+                details=details,
+            )
+            return format_sse(auth_error, {"detail": SESSION_AUTH_ERROR_DETAILS[auth_error]})
 
         try:
-            auth_error = await _get_auth_error(force=True)
-            if auth_error:
-                cancelled = await _audit_chat_auth_revoked(request.conversation_id, t0, auth_error, request.query)
-                stream_finished = True
-                if cancelled:
-                    raise asyncio.CancelledError()
-                yield format_sse(auth_error, {"detail": SESSION_AUTH_ERROR_DETAILS[auth_error]})
+            if blocked_stage:
+                block_reply = f"【安全合规拦截】{error_msg}"
+                if request.conversation_id:
+                    await chat_store.append_turn(
+                        request.conversation_id,
+                        user_content=request.query,
+                        assistant_content=block_reply,
+                        source_doc_ids=[],
+                        tenant_id=user.tenant_id,
+                        user_id=user.user_id,
+                        require_existing=session_existed,
+                    )
+                await _finish_with_audit(
+                    action="RETRIEVAL_CHAT_BLOCKED", status="BLOCKED",
+                    error_msg=error_msg, details={"query": request.query},
+                )
+                yield format_sse("message", {"content": block_reply})
+                yield format_sse("done", {"total_overall_ms": 1, "total_retrieve_ms": 0})
+                return
+
+            assert initial_state is not None
+            revoked_frame = await _check_auth_revoked(force=True)
+            if revoked_frame:
+                yield revoked_frame
                 return
 
             graph = get_retrieval_graph()
             latest_state = initial_state
             pending_citations_to_emit: Optional[List[dict]] = None
             async for mode, chunk in graph.astream(initial_state, stream_mode=["custom", "values"]):
-                auth_error = await _get_auth_error()
-                if auth_error:
-                    cancelled = await _audit_chat_auth_revoked(request.conversation_id, t0, auth_error, request.query)
-                    stream_finished = True
-                    if cancelled:
-                        raise asyncio.CancelledError()
-                    yield format_sse(auth_error, {"detail": SESSION_AUTH_ERROR_DETAILS[auth_error]})
+                revoked_frame = await _check_auth_revoked()
+                if revoked_frame:
+                    yield revoked_frame
                     return
                 if mode == "custom" and isinstance(chunk, dict):
                     if chunk.get("type") == "thinking_step" and "step" in chunk:
@@ -406,7 +407,7 @@ async def chat_endpoint(
                 elif mode == "values" and isinstance(chunk, dict):
                     latest_state = chunk
 
-            builder.retrieve_ms = int((time.perf_counter() - t0) * 1000)
+            builder.retrieve_ms = _elapsed_ms()
             final_chunks = latest_state.get("results") or latest_state.get("final_chunks", [])
             citations = pending_citations_to_emit or _strip_raw_oss(latest_state.get("citations") or [])
             used_doc_ids = sorted({str(c["document_id"]) for c in final_chunks if c.get("document_id")})
@@ -417,13 +418,9 @@ async def chat_endpoint(
                     pass
 
             # 交付 citations 与首字前：先复核权限版本/自然到期 + 强制落盘 L3/L4 高密访问审计
-            auth_error = await _get_auth_error(force=True)
-            if auth_error:
-                cancelled = await _audit_chat_auth_revoked(request.conversation_id, t0, auth_error, request.query)
-                stream_finished = True
-                if cancelled:
-                    raise asyncio.CancelledError()
-                yield format_sse(auth_error, {"detail": SESSION_AUTH_ERROR_DETAILS[auth_error]})
+            revoked_frame = await _check_auth_revoked(force=True)
+            if revoked_frame:
+                yield revoked_frame
                 return
             await _audit_retrieved_high_classification_docs(
                 ctx=user, action="HIGH_CLASSIFICATION_CHAT_READ", final_chunks=final_chunks, query=request.query,
@@ -434,16 +431,9 @@ async def chat_endpoint(
             async for evt_type, token in stream_answer(
                 request.query, final_chunks, citations, moderation_meta=moderation_meta,
             ):
-                auth_error = await _get_auth_error()
-                if auth_error:
-                    cancelled = await _audit_chat_auth_revoked(
-                        request.conversation_id, t0, auth_error, request.query,
-                        aborted_chars=len("".join(full_answer_parts)),
-                    )
-                    stream_finished = True
-                    if cancelled:
-                        raise asyncio.CancelledError()
-                    yield format_sse(auth_error, {"detail": SESSION_AUTH_ERROR_DETAILS[auth_error]})
+                revoked_frame = await _check_auth_revoked(aborted_chars=len("".join(full_answer_parts)))
+                if revoked_frame:
+                    yield revoked_frame
                     return
                 if evt_type == "reasoning":
                     full_reasoning_parts.append(token)
@@ -453,21 +443,14 @@ async def chat_endpoint(
                     yield format_sse("message", {"content": token})
 
             full_answer, full_reasoning = "".join(full_answer_parts), "".join(full_reasoning_parts)
-            total_overall_ms = int((time.perf_counter() - t0) * 1000)
+            total_overall_ms = _elapsed_ms()
 
             if moderation_meta.get("fused"):
-                cancelled = await _run_shielded(record_audit_log(
-                    action="RETRIEVAL_CHAT", resource_id=request.conversation_id, duration_ms=total_overall_ms,
-                    status="BLOCKED", error_msg=moderation_meta.get("fuse_message"),
-                    details={
-                        "query": request.query, "partial_answer_length": len(full_answer),
-                        "citations_count": len(citations), "source_doc_ids": used_doc_ids,
-                        "moderated_fuse": True,
-                    },
-                ))
-                stream_finished = True
-                if cancelled:
-                    raise asyncio.CancelledError()
+                await _finish_with_audit(
+                    status="BLOCKED", duration_ms=total_overall_ms,
+                    error_msg=moderation_meta.get("fuse_message"),
+                    details={**_base_details(), "partial_answer_length": len(full_answer), "moderated_fuse": True},
+                )
                 yield format_sse("done", {"total_overall_ms": total_overall_ms, "total_retrieve_ms": builder.retrieve_ms})
                 return
 
@@ -475,16 +458,9 @@ async def chat_endpoint(
                 raise RuntimeError("模型未输出有效回答内容")
 
             # 落库与交付 done 前最终强复核权限版本/自然到期
-            auth_error = await _get_auth_error(force=True)
-            if auth_error:
-                cancelled = await _audit_chat_auth_revoked(
-                    request.conversation_id, t0, auth_error, request.query,
-                    aborted_chars=len(full_answer),
-                )
-                stream_finished = True
-                if cancelled:
-                    raise asyncio.CancelledError()
-                yield format_sse(auth_error, {"detail": SESSION_AUTH_ERROR_DETAILS[auth_error]})
+            revoked_frame = await _check_auth_revoked(force=True, aborted_chars=len(full_answer))
+            if revoked_frame:
+                yield revoked_frame
                 return
 
             thinking_payload = builder.to_thinking_process(total_overall_ms=total_overall_ms).model_dump()
@@ -502,64 +478,33 @@ async def chat_endpoint(
                     require_existing=session_existed,
                 )
 
-            cancelled = await _run_shielded(record_audit_log(
-                action="RETRIEVAL_CHAT", resource_id=request.conversation_id, duration_ms=total_overall_ms,
-                status="SUCCESS",
-                details={
-                    "query": request.query, "answer_length": len(full_answer),
-                    "citations_count": len(citations), "source_doc_ids": used_doc_ids,
-                },
-            ))
-            stream_finished = True
-            if cancelled:
-                raise asyncio.CancelledError()
+            await _finish_with_audit(
+                status="SUCCESS", duration_ms=total_overall_ms,
+                details={**_base_details(), "answer_length": len(full_answer)},
+            )
             yield format_sse("done", {"total_overall_ms": total_overall_ms, "total_retrieve_ms": builder.retrieve_ms})
         except asyncio.CancelledError:
             raise
-        except HTTPException as http_err:
-            client_msg, audit_msg = _sanitize_chat_error(http_err)
-            cancelled = await _run_shielded(record_audit_log(
-                action="RETRIEVAL_CHAT", resource_id=request.conversation_id,
-                duration_ms=int((time.perf_counter() - t0) * 1000),
-                status="FAILED", error_msg=audit_msg,
-                details={
-                    "query": request.query, "partial_answer_length": len("".join(full_answer_parts)),
-                    "citations_count": len(citations), "source_doc_ids": used_doc_ids,
-                    "http_status": http_err.status_code,
-                },
-            ))
-            stream_finished = True
-            if cancelled:
-                raise asyncio.CancelledError()
-            yield format_sse("error", {"error": client_msg})
         except Exception as err:
             client_msg, audit_msg = _sanitize_chat_error(err)
-            logger.error("问答推流异常: %s", audit_msg)
-            cancelled = await _run_shielded(record_audit_log(
-                action="RETRIEVAL_CHAT", resource_id=request.conversation_id,
-                duration_ms=int((time.perf_counter() - t0) * 1000),
-                status="FAILED", error_msg=audit_msg,
-                details={
-                    "query": request.query, "partial_answer_length": len("".join(full_answer_parts)),
-                    "citations_count": len(citations), "source_doc_ids": used_doc_ids,
-                    "truncated": isinstance(err, LLMStreamTruncatedError),
-                },
-            ))
-            stream_finished = True
-            if cancelled:
-                raise asyncio.CancelledError()
+            details = _base_details(partial=True)
+            if blocked_stage:
+                logger.error("记录合规拒绝轮次失败: %s", audit_msg)
+            elif isinstance(err, HTTPException):
+                details["http_status"] = err.status_code
+            else:
+                logger.error("问答推流异常: %s", audit_msg)
+                details["truncated"] = isinstance(err, LLMStreamTruncatedError)
+            await _finish_with_audit(status="FAILED", duration_ms=_elapsed_ms(), error_msg=audit_msg, details=details)
             yield format_sse("error", {"error": client_msg})
         finally:
             if not stream_finished:
+                abort_msg = "客户端断开连接，合规拦截响应已中止" if blocked_stage else "客户端断开连接，流式回答已中止"
                 await _run_shielded(record_audit_log(
                     action="RETRIEVAL_CHAT", resource_id=request.conversation_id,
-                    duration_ms=int((time.perf_counter() - t0) * 1000),
-                    status="ABORTED", error_msg="客户端断开连接，流式回答已中止",
-                    details={
-                        "query": request.query, "partial_answer_length": len("".join(full_answer_parts)),
-                        "citations_count": len(citations), "source_doc_ids": used_doc_ids,
-                    },
+                    duration_ms=_elapsed_ms(), status="ABORTED",
+                    error_msg=abort_msg, details=_base_details(partial=True),
                 ))
-            await _run_shielded(release_chat_stream_slot(user.tenant_id, user.user_id, active_stream_slot))
+            await _release_slot_once()
 
     return StreamingResponse(chat_event_stream(), media_type="text/event-stream", headers=_SSE_HEADERS)

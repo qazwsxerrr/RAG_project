@@ -920,18 +920,35 @@ async def test_05_retrieval_chat_audit_history_atomicity_and_ownership():
                 patch("rag_kb.api.retrieval.get_retrieval_graph", return_value=_FakeRetrievalGraph()),
                 patch("rag_kb.api.retrieval.stream_answer", side_effect=_http_exc_stream),
                 patch("rag_kb.api.retrieval.acquire_chat_stream_slot", new=AsyncMock(return_value="slot-8")),
-                patch("rag_kb.api.retrieval.release_chat_stream_slot", new=AsyncMock()),
+                patch("rag_kb.api.retrieval.release_chat_stream_slot", new=AsyncMock()) as mock_rel_he,
             ):
                 st_he, frames_he = await _stream_asgi_sse(
                     app, "POST", "/api/v1/retrieval/chat", headers,
                     json_body={"query": "HTTP异常测试", "conversation_id": sess_http_err},
                 )
-            assert st_he == 200 and frames_he[-1]["event"] == "error"
+            assert st_he == 200 and frames_he[-1]["event"] == "error" and mock_rel_he.await_count == 1
             async with AsyncSessionLocal() as db:
                 he_row = (await db.execute(
                     select(AuditLog).where(AuditLog.action == "RETRIEVAL_CHAT", AuditLog.resource_id == sess_http_err).order_by(AuditLog.created_at.desc()).limit(1)
                 )).scalar_one()
                 assert he_row.status == "FAILED" and he_row.details.get("http_status") == 403
+
+            # 5g-2. 合规拦截成功路径：写 RETRIEVAL_CHAT_BLOCKED(BLOCKED)、发 message + done 且槽位仅释放 1 次
+            with (
+                patch("rag_kb.api.retrieval.validate_prompt_security", return_value=(False, "合规拒绝正常")),
+                patch("rag_kb.api.retrieval.acquire_chat_stream_slot", new=AsyncMock(return_value="slot-8b")),
+                patch("rag_kb.api.retrieval.release_chat_stream_slot", new=AsyncMock()) as mock_rel_blk_ok,
+            ):
+                st_bo, frames_bo = await _stream_asgi_sse(
+                    app, "POST", "/api/v1/retrieval/chat", headers,
+                    json_body={"query": "合规拦截正常", "conversation_id": sess_blocked_fail},
+                )
+            assert st_bo == 200 and [f["event"] for f in frames_bo] == ["message", "done"] and mock_rel_blk_ok.await_count == 1
+            async with AsyncSessionLocal() as db:
+                bo_row = (await db.execute(
+                    select(AuditLog).where(AuditLog.action == "RETRIEVAL_CHAT_BLOCKED", AuditLog.resource_id == sess_blocked_fail).order_by(AuditLog.created_at.desc()).limit(1)
+                )).scalar_one()
+                assert bo_row.status == "BLOCKED" and bo_row.error_msg == "合规拒绝正常"
 
             # 5h. AnyIO 取消与生成器 aclose 均须在屏蔽作用域内记录 ABORTED 并释放槽位
             import anyio
